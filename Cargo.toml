@@ -15,7 +15,7 @@ license = "MIT"
 ureq = { version = "3", features = ["win-system-proxy"] }
 # Bern 0.2.1+, at the same immutable revision as the build tool
 # (docs/dependencies.md).
-bern = { git = "https://github.com/AimesSoft/Bern", rev = "eb2b0fd89989c836ab63b48aa3cd06e547123b39" }
+bern = { git = "https://github.com/AimesSoft/Bern", rev = "65e322926c2fc1097eea166ae8634da5e5261a8b" }
 erika-protocol = { path = "erika-protocol", default-features = false }
 erika-store = { path = "erika-store" }
 erika-catalog = { path = "erika-catalog" }
