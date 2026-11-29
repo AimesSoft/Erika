@@ -946,6 +946,16 @@ pub fn main_shell(
                 Stack(variant: media_detail_page, appearance: dark, tint: text.primary, align: top_leading, appear: detail_in, disappear: detail_out) {
                     detail_toolbar(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
                     details(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
+                    if !window.menu_bar && !window.fullscreen {
+                        Row(gap: 0, align: top) {
+                            Spacer
+                            Stack(variant: player_buttons_ambient) {
+                                Stack(variant: player_buttons) {
+                                    WindowButtons(edge: trailing)
+                                }
+                            }
+                        }
+                    }
                 }
             }
             }
@@ -1008,7 +1018,13 @@ pub fn detail_toolbar(
     ui! {
         Toolbar {
             if build.modules.anime {
-                IconButton(id: back, icon: "chevron.left", label: anime.back, shortcut: app.keys.back) => anime.close()
+                if window.menu_bar {
+                    ControlGroup(height: 36) {
+                        IconButton(id: back, icon: "chevron.left", font_size: 16, label: anime.back, shortcut: app.keys.back) => anime.close()
+                    }
+                } else {
+                    IconButton(id: back_plain, icon: "chevron.left", label: anime.back, shortcut: app.keys.back) => anime.close()
+                }
             }
             Spacer
         }
