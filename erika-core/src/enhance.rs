@@ -7,9 +7,7 @@
 //! enabled picture plugins.
 
 use crate::ErikaEngine;
-use crate::kernel::{
-    FilterTarget, KernelShaderStatus, KernelUpscalerCapabilities, UpscalerTarget,
-};
+use crate::kernel::{FilterTarget, KernelShaderStatus, KernelUpscalerCapabilities, UpscalerTarget};
 use erika_protocol::erika::{EnhancementGroup, EnhancementOption, EnhancementStatus};
 
 pub const OFF_ID: &str = "off";

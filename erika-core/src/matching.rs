@@ -533,33 +533,27 @@ impl ErikaEngine {
         }) {
             return Ok(None);
         }
-        let job = match previous
-            .filter(|j| j.state == "queued" && j.input_revision == input_revision)
-        {
-            Some(job) => job,
-            None => {
-                let job = erika_store::catalog::CatalogJob {
-                    id: erika_catalog::MediaId::new().0,
-                    file: Some(file),
-                    input_revision,
-                    phase: "recognition".into(),
-                    state: "queued".into(),
-                    payload: serde_json::json!({"name":name,"directory":directory}).to_string(),
-                    error: String::new(),
-                    next_attempt: 0,
-                };
-                self.db.catalog_job_enqueue(&job)?;
-                job
-            }
-        };
-        let claimed = self.db.catalog_job_transition(
-            &job.id,
-            "queued",
-            "running",
-            "recognition",
-            "",
-            0,
-        )?;
+        let job =
+            match previous.filter(|j| j.state == "queued" && j.input_revision == input_revision) {
+                Some(job) => job,
+                None => {
+                    let job = erika_store::catalog::CatalogJob {
+                        id: erika_catalog::MediaId::new().0,
+                        file: Some(file),
+                        input_revision,
+                        phase: "recognition".into(),
+                        state: "queued".into(),
+                        payload: serde_json::json!({"name":name,"directory":directory}).to_string(),
+                        error: String::new(),
+                        next_attempt: 0,
+                    };
+                    self.db.catalog_job_enqueue(&job)?;
+                    job
+                }
+            };
+        let claimed =
+            self.db
+                .catalog_job_transition(&job.id, "queued", "running", "recognition", "", 0)?;
         if claimed.state != "running" {
             return Ok(None);
         }
@@ -593,7 +587,10 @@ impl ErikaEngine {
             if changed {
                 let track_changed = self.set_file_danmaku(danmaku.clone());
                 self.episode_playing = danmaku_episode_id(&danmaku);
-                if allow_online_fetch && track_changed && let Some(id) = self.episode_playing {
+                if allow_online_fetch
+                    && track_changed
+                    && let Some(id) = self.episode_playing
+                {
                     self.fetch_online_danmaku(id);
                 }
             }

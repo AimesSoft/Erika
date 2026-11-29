@@ -47,6 +47,7 @@ impl Error {
     }
     fn status(status: u16, retry_after: Option<u64>) -> Self {
         let (code, message) = match status {
+            400 => (ErrorCode::InvalidPayload, "元数据请求参数不正确"),
             401 | 403 => (ErrorCode::Unauthorized, "媒体资料服务暂不可访问"),
             404 => (ErrorCode::NotFound, "没有找到这条媒体资料"),
             429 => (ErrorCode::RateLimited, "媒体资料请求过于频繁，稍后重试"),
@@ -245,9 +246,76 @@ impl Client {
         let body = self
             .get("season", &[("language", self.language.clone())])
             .await?;
-        let mut bundle: tmdb::SeasonBundle =
+        let bundle: tmdb::SeasonBundle =
             serde_json::from_value(body).map_err(|_| Error::invalid("新番缓存响应格式不正确"))?;
+        let mut bundle = bundle;
         bundle.items.retain(|item| item.validate().is_ok());
+        Ok(bundle)
+    }
+    pub async fn detail(
+        &self,
+        reference: &ProviderRef,
+        season: Option<u32>,
+        merge_seasons: bool,
+    ) -> Result<tmdb::DetailBundle> {
+        reference.validate()?;
+        if reference.provider != crate::Provider::Tmdb
+            || !matches!(reference.kind, Kind::Tv | Kind::Movie)
+        {
+            return Err(Error::invalid("需要TMDB作品标识"));
+        }
+        if reference.kind == Kind::Movie && season.is_some() {
+            return Err(Error::invalid("电影没有季"));
+        }
+        if season.is_some_and(|n| n > 10000) {
+            return Err(Error::invalid("季号不正确"));
+        }
+        let path = format!("detail/{}/{}", reference.kind.as_str(), reference.id);
+        let mut params = vec![("language", self.language.clone())];
+        if let Some(n) = season {
+            params.push(("season", n.to_string()));
+        }
+        if merge_seasons {
+            params.push(("merge_seasons", "1".into()));
+        }
+        match self.get(&path, &params).await {
+            Ok(body) => {
+                let bundle: tmdb::DetailBundle = serde_json::from_value(body)
+                    .map_err(|_| Error::invalid("媒体详情响应格式不正确"))?;
+                bundle.validate()?;
+                return Ok(bundle);
+            }
+            Err(err) if matches!(err.code, ErrorCode::NotFound | ErrorCode::InvalidPayload) => {}
+            Err(err) => return Err(err),
+        }
+        let mut work = self.with_artwork(self.work(reference).await?).await;
+        let season_detail = match season {
+            Some(n) if work.node.kind == Kind::Tv => Some(self.season(&work, n).await?),
+            _ => None,
+        };
+        if merge_seasons && work.node.kind == Kind::Tv && work.split_seasons.is_empty() {
+            let regular_numbers: Vec<u32> = work
+                .seasons
+                .iter()
+                .filter_map(|s| s.season_number.filter(|n| *n > 0))
+                .collect();
+            if regular_numbers.len() > 1 {
+                for n in regular_numbers.into_iter().take(12) {
+                    if Some(n) == season {
+                        continue;
+                    }
+                    if let Ok(extra) = self.season(&work, n).await {
+                        work.split_seasons.push(extra);
+                    }
+                }
+                work.split_seasons.sort_by_key(|s| s.node.season_number);
+            }
+        }
+        let bundle = tmdb::DetailBundle {
+            work,
+            season: season_detail,
+        };
+        bundle.validate()?;
         Ok(bundle)
     }
     pub async fn with_artwork(&self, work: tmdb::Work) -> tmdb::Work {
@@ -352,10 +420,162 @@ mod tests {
     use super::*;
     #[test]
     fn transport_errors_are_not_empty_catalogues() {
+        assert_eq!(Error::status(400, None).code, ErrorCode::InvalidPayload);
         assert_eq!(Error::status(429, Some(60)).code, ErrorCode::RateLimited);
         assert_eq!(Error::status(503, None).code, ErrorCode::Unavailable);
         assert_eq!(Error::status(404, None).code, ErrorCode::NotFound);
         assert!(Client::new("https://user:secret@example.com", "zh-CN").is_err());
         assert!(Client::new("file:///etc/passwd", "zh-CN").is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_mock_server(
+        handler: impl Fn(&str) -> (u16, String, Value) + Send + Sync + 'static,
+    ) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let handler = Arc::clone(&handler);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf) else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, extra_headers, body) = handler(target);
+                    let json = body.to_string();
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        404 => "Not Found",
+                        429 => "Too Many Requests",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+        format!("http://{addr}/metadata/v1/")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn detail_falls_back_on_legacy_gateway_and_does_not_swallow_rate_limit() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_legacy = Arc::clone(&seen);
+        let legacy_base = spawn_mock_server(move |target| {
+            seen_legacy.lock().unwrap().push(target.to_string());
+            let path = target.split('?').next().unwrap_or(target);
+            match path {
+                "/metadata/v1/detail/tv/10" => (
+                    400,
+                    String::new(),
+                    json!({"schema_version":1,"error":{"code":"invalid_request","retry_after":null}}),
+                ),
+                "/metadata/v1/tmdb/tv/10" => (
+                    200,
+                    String::new(),
+                    json!({
+                        "schema_version": 1,
+                        "data": {
+                            "id": 10,
+                            "name": "旧网关番剧",
+                            "original_language": "ja",
+                            "overview": "简介",
+                            "seasons": [
+                                {"id": 101, "season_number": 1, "name": "第 1 季"},
+                                {"id": 102, "season_number": 2, "name": "第 2 季"}
+                            ]
+                        }
+                    }),
+                ),
+                "/metadata/v1/tmdb/tv/10/images" => (
+                    200,
+                    String::new(),
+                    json!({
+                        "schema_version": 1,
+                        "data": {
+                            "id": 10,
+                            "posters": [{"file_path": "/p.jpg", "iso_639_1": "ja", "width": 800}],
+                            "backdrops": [],
+                            "logos": []
+                        }
+                    }),
+                ),
+                "/metadata/v1/tmdb/tv/10/seasons/1" => (
+                    200,
+                    String::new(),
+                    json!({
+                        "schema_version": 1,
+                        "data": {
+                            "id": 101,
+                            "name": "第 1 季",
+                            "season_number": 1,
+                            "episodes": [{"id": 1001, "name": "E1", "season_number": 1, "episode_number": 1, "show_id": 10}]
+                        }
+                    }),
+                ),
+                "/metadata/v1/tmdb/tv/10/seasons/2" => (
+                    200,
+                    String::new(),
+                    json!({
+                        "schema_version": 1,
+                        "data": {
+                            "id": 102,
+                            "name": "第 2 季",
+                            "season_number": 2,
+                            "episodes": [{"id": 1002, "name": "E2", "season_number": 2, "episode_number": 1, "show_id": 10}]
+                        }
+                    }),
+                ),
+                _ => (404, String::new(), json!({})),
+            }
+        });
+
+        let client = Client::new(&legacy_base, "zh-CN").unwrap();
+        let tv_ref = ProviderRef::tmdb(Kind::Tv, 10).unwrap();
+        let bundle = futures_lite::future::block_on(client.detail(&tv_ref, Some(1), true)).unwrap();
+        assert_eq!(bundle.work.node.title, "旧网关番剧");
+        assert_eq!(bundle.work.node.artwork.poster.unwrap().file_path, "/p.jpg");
+        assert_eq!(bundle.season.as_ref().unwrap().node.season_number, Some(1));
+        assert_eq!(bundle.work.split_seasons.len(), 1);
+        assert_eq!(bundle.work.split_seasons[0].node.season_number, Some(2));
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/metadata/v1/detail/tv/10?"))
+        );
+
+        let rate_base = spawn_mock_server(|_| {
+            (
+                429,
+                "Retry-After: 30\r\n".into(),
+                json!({"schema_version":1,"error":{"code":"rate_limited","retry_after":30}}),
+            )
+        });
+        let rate_client = Client::new(&rate_base, "zh-CN").unwrap();
+        let err = futures_lite::future::block_on(rate_client.detail(&tv_ref, Some(1), false))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RateLimited);
+        assert_eq!(err.retry_after, Some(30));
     }
 }

@@ -472,7 +472,10 @@ impl ErikaEngine {
             }
             for entry in &plugin.pack.upscalers {
                 let (group_id, group_name) = if entry.group.is_empty() {
-                    (format!("plugin:{}", plugin.pack.id), plugin.pack.name.clone())
+                    (
+                        format!("plugin:{}", plugin.pack.id),
+                        plugin.pack.name.clone(),
+                    )
                 } else {
                     (
                         format!("plugin:{}:{}", plugin.pack.id, entry.group),
@@ -502,7 +505,10 @@ impl ErikaEngine {
             }
             for entry in &plugin.pack.filters {
                 let (group_id, group_name) = if entry.group.is_empty() {
-                    (format!("plugin:{}", plugin.pack.id), plugin.pack.name.clone())
+                    (
+                        format!("plugin:{}", plugin.pack.id),
+                        plugin.pack.name.clone(),
+                    )
                 } else {
                     (
                         format!("plugin:{}:{}", plugin.pack.id, entry.group),

@@ -11,6 +11,7 @@ pub fn untitled() -> Show {
         id: String::new(),
         title: String::new(),
         poster: MediaSource::new(""),
+        poster_thumb: MediaSource::new(""),
         backdrop: MediaSource::new(""),
         logo: MediaSource::new(""),
         episodes: 0,

@@ -31,11 +31,50 @@ impl Work {
             .any(|s| s.season_number.is_some_and(|n| n > 0) && s.date.starts_with(&prefix))
             || self.active_dates.iter().any(|d| d.starts_with(&prefix))
     }
+
+    pub fn validate(&self) -> Result<()> {
+        self.node.validate()?;
+        self.node.validate_artwork()?;
+        for season in &self.seasons {
+            season.validate()?;
+            season.validate_artwork()?;
+        }
+        for split in &self.split_seasons {
+            split.validate()?;
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Season {
     pub node: MediaNode,
     pub episodes: Vec<MediaNode>,
+}
+impl Season {
+    pub fn validate(&self) -> Result<()> {
+        self.node.validate()?;
+        self.node.validate_artwork()?;
+        for episode in &self.episodes {
+            episode.validate()?;
+            episode.validate_artwork()?;
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DetailBundle {
+    pub work: Work,
+    #[serde(default)]
+    pub season: Option<Season>,
+}
+impl DetailBundle {
+    pub fn validate(&self) -> Result<()> {
+        self.work.validate()?;
+        if let Some(season) = &self.season {
+            season.validate()?;
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchPage {
@@ -55,6 +94,21 @@ pub struct SeasonBundle {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeasonBundleBangumi {
+    pub subject_id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub name_cn: String,
+    #[serde(default)]
+    pub image_url: String,
+    #[serde(default)]
+    pub rating: f64,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SeasonBundleItem {
     pub anime_id: i64,
     pub work: Work,
@@ -64,31 +118,34 @@ pub struct SeasonBundleItem {
     pub subjects: Vec<ProviderRef>,
     #[serde(default)]
     pub summary: String,
+    #[serde(default)]
+    pub bangumi: Option<SeasonBundleBangumi>,
 }
 impl SeasonBundleItem {
     pub fn validate(&self) -> Result<()> {
         if self.anime_id <= 0 {
             return Err(Error::invalid("新番缓存条目标识不正确"));
         }
-        self.work.node.validate()?;
-        self.work.node.validate_artwork()?;
-        for season in &self.work.seasons {
-            season.validate()?;
-            season.validate_artwork()?;
-        }
-        for split in &self.work.split_seasons {
-            split.node.validate()?;
-            split.node.validate_artwork()?;
-            for episode in &split.episodes {
-                episode.validate()?;
-                episode.validate_artwork()?;
-            }
-        }
+        self.work.validate()?;
         if let Some(season) = &self.season {
             season.validate()?;
         }
         for subject in &self.subjects {
             subject.validate()?;
+        }
+        if let Some(bangumi) = &self.bangumi {
+            if bangumi.subject_id <= 0 {
+                return Err(Error::invalid("新番缓存 Bangumi 条目标识不正确"));
+            }
+            if !bangumi.rating.is_finite() || bangumi.rating < 0.0 {
+                return Err(Error::invalid("新番缓存 Bangumi 评分不正确"));
+            }
+            let image_url = bangumi.image_url.trim();
+            if !image_url.is_empty()
+                && !(image_url.starts_with("https://") || image_url.starts_with("http://"))
+            {
+                return Err(Error::invalid("新番缓存 Bangumi 封面地址不正确"));
+            }
         }
         Ok(())
     }
@@ -650,5 +707,114 @@ mod tests {
         assert_eq!(s3_eps[0].season_number, Some(3));
         assert_eq!(s3_eps[0].episode_number, Some(1));
         assert_eq!(s3_eps[0].reference.as_ref().unwrap().id, "7810328");
+    }
+
+    #[test]
+    fn season_bundle_item_deserializes_with_and_without_bangumi_and_validates() {
+        let work = parse_work(
+            Kind::Tv,
+            100,
+            &json!({"id": 100, "name": "Test", "seasons": [{"id": 101, "season_number": 1, "name": "第 1 季"}]}),
+        )
+        .unwrap();
+        let legacy_json = serde_json::to_value(SeasonBundleItem {
+            anime_id: 18000,
+            work: work.clone(),
+            season: None,
+            subjects: Vec::new(),
+            summary: "简介".into(),
+            bangumi: None,
+        })
+        .unwrap();
+        let mut without_bangumi = legacy_json.clone();
+        without_bangumi.as_object_mut().unwrap().remove("bangumi");
+        let parsed_legacy: SeasonBundleItem = serde_json::from_value(without_bangumi).unwrap();
+        assert!(parsed_legacy.bangumi.is_none());
+        assert!(parsed_legacy.validate().is_ok());
+
+        let with_bangumi = SeasonBundleItem {
+            anime_id: 18000,
+            work,
+            season: None,
+            subjects: Vec::new(),
+            summary: "简介".into(),
+            bangumi: Some(SeasonBundleBangumi {
+                subject_id: 428735,
+                name: "Test".into(),
+                name_cn: "测试".into(),
+                image_url: "https://lain.bgm.tv/pic/cover/l/ab/cd/428735.jpg".into(),
+                rating: 8.2,
+                summary: "bgm summary".into(),
+            }),
+        };
+        let roundtrip: SeasonBundleItem =
+            serde_json::from_value(serde_json::to_value(&with_bangumi).unwrap()).unwrap();
+        assert_eq!(roundtrip, with_bangumi);
+        assert!(roundtrip.validate().is_ok());
+
+        let mut bad_id = roundtrip.clone();
+        bad_id.bangumi.as_mut().unwrap().subject_id = 0;
+        assert!(bad_id.validate().is_err());
+
+        let mut bad_img = roundtrip;
+        bad_img.bangumi.as_mut().unwrap().image_url = "javascript:alert(1)".into();
+        assert!(bad_img.validate().is_err());
+    }
+
+    #[test]
+    fn detail_bundle_validates_work_split_seasons_and_season_artwork() {
+        let tv_ref = ProviderRef::tmdb(Kind::Tv, 500).unwrap();
+        let mut work = parse_work(
+            Kind::Tv,
+            500,
+            &json!({
+                "id": 500,
+                "name": "测试作品",
+                "seasons": [{"id": 501, "season_number": 1, "name": "第 1 季"}]
+            }),
+        )
+        .unwrap();
+        let season = parse_season(
+            &work,
+            1,
+            &json!({
+                "id": 501,
+                "name": "第 1 季",
+                "season_number": 1,
+                "episodes": [{
+                    "id": 5001,
+                    "name": "第 1 集",
+                    "season_number": 1,
+                    "episode_number": 1,
+                    "still_path": "/ep1.jpg",
+                    "show_id": 500
+                }]
+            }),
+        )
+        .unwrap();
+        let bundle = DetailBundle {
+            work: work.clone(),
+            season: Some(season.clone()),
+        };
+        assert!(bundle.validate().is_ok());
+
+        let mut bad_work_art = bundle.clone();
+        bad_work_art.work.node.artwork.poster = artwork::path_asset(
+            &ProviderRef::tmdb(Kind::Tv, 999).unwrap(),
+            ArtworkKind::Poster,
+            "/x.jpg",
+        );
+        assert!(bad_work_art.validate().is_err());
+
+        let mut bad_ep_art = bundle.clone();
+        bad_ep_art.season.as_mut().unwrap().episodes[0]
+            .artwork
+            .still = artwork::path_asset(&tv_ref, ArtworkKind::Still, "/wrong_owner.jpg");
+        assert!(bad_ep_art.validate().is_err());
+
+        work.split_seasons.push(season);
+        work.split_seasons[0].episodes[0].title.clear();
+        let bad_split = DetailBundle { work, season: None };
+        assert!(bad_split.validate().is_err());
     }
 }

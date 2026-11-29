@@ -81,6 +81,7 @@ pub mod anime {
         #[content]
         pub title: String,
         pub poster: MediaSource,
+        pub poster_thumb: MediaSource,
         pub backdrop: MediaSource,
         pub logo: MediaSource,
         /// Episodes there are, and how many have been watched.
@@ -660,6 +661,9 @@ pub mod anime {
         fn set_season_source(&mut self, source: SeasonSource) -> Result<(), CommandError>;
         fn refresh_details(&mut self) -> Result<(), CommandError>;
         fn refresh_comments(&mut self) -> Result<(), CommandError>;
+
+        /// Silently pre-fetch show details into the local store before opening.
+        fn prefetch(&mut self, id: String) -> Result<(), CommandError>;
 
         /// The shell played or matched a video, or the account sync wrote
         /// marks: what is being watched, and what is kept of the shows, may

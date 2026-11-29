@@ -117,7 +117,10 @@ fn parse_shaders(value: &Value, key: &str, default_group: &str) -> Result<Vec<Pa
         if !is_safe_relative_path(&file) {
             return Err(format!("着色器文件路径「{file}」必须在插件目录内"));
         }
-        if shaders.iter().any(|existing: &PackShader| existing.id == id) {
+        if shaders
+            .iter()
+            .any(|existing: &PackShader| existing.id == id)
+        {
             return Err(format!("pack.json 的 {key} 中存在重复的 id「{id}」"));
         }
         shaders.push(PackShader {
@@ -264,7 +267,10 @@ impl Pack {
         object.insert("priority".into(), json!(self.priority));
         object.insert("nipaplay".into(), json!(self.nipaplay));
         if !self.upscalers.is_empty() {
-            object.insert("upscalers".into(), Value::Array(shader_json(&self.upscalers)));
+            object.insert(
+                "upscalers".into(),
+                Value::Array(shader_json(&self.upscalers)),
+            );
         }
         if !self.filters.is_empty() {
             object.insert("filters".into(), Value::Array(shader_json(&self.filters)));

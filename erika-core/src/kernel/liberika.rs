@@ -549,10 +549,7 @@ fn convert_capabilities(caps: UpscalerCapabilities) -> KernelUpscalerCapabilitie
     }
 }
 
-fn engine_display_name(
-    backend: LumaUpscalerBackendStatus,
-    engine: Option<&'static str>,
-) -> String {
+fn engine_display_name(backend: LumaUpscalerBackendStatus, engine: Option<&'static str>) -> String {
     match engine {
         Some("metal4_tensor_ops") => return "Metal Tensor Ops".into(),
         Some("simdgroup_matrix") => return "Simdgroup Matrix".into(),
@@ -597,7 +594,8 @@ fn upscaler_status_from_presenter(presenter: &PresenterRuntime) -> KernelShaderS
     KernelShaderStatus {
         active,
         building: backend == LumaUpscalerBackendStatus::Building,
-        inactive: stats.upscaler_mode.is_enabled() && backend == LumaUpscalerBackendStatus::Inactive,
+        inactive: stats.upscaler_mode.is_enabled()
+            && backend == LumaUpscalerBackendStatus::Inactive,
         engine: engine_display_name(backend, engine),
         reason: reason.unwrap_or_default(),
         gpu_ms,
@@ -618,7 +616,10 @@ fn filter_status_from_info(info: PostProcessRuntimeInfo) -> KernelShaderStatus {
     }
 }
 
-fn apply_upscaler_target(presenter: &mut PresenterRuntime, target: &UpscalerTarget) -> Result<(), PlayerError> {
+fn apply_upscaler_target(
+    presenter: &mut PresenterRuntime,
+    target: &UpscalerTarget,
+) -> Result<(), PlayerError> {
     match target {
         UpscalerTarget::Off => {
             presenter.set_luma_upscaler(LumaUpscalerMode::Off);
@@ -639,7 +640,10 @@ fn apply_upscaler_target(presenter: &mut PresenterRuntime, target: &UpscalerTarg
     }
 }
 
-fn apply_filter_target(presenter: &mut PresenterRuntime, target: &FilterTarget) -> Result<(), PlayerError> {
+fn apply_filter_target(
+    presenter: &mut PresenterRuntime,
+    target: &FilterTarget,
+) -> Result<(), PlayerError> {
     match target {
         FilterTarget::Off => {
             presenter.clear_post_process_shader();

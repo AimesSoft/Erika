@@ -329,7 +329,7 @@ impl AnimeEngine {
     }
 
     fn refresh_opened(&mut self) {
-        self.refresh_metadata();
+        self.refresh_metadata(false);
     }
 
     fn find_media(&self, id: &str) -> Result<Show, CommandError> {
@@ -436,9 +436,12 @@ impl AnimeEngine {
                         reviews::cached_season_meta(&self.db, &selected.id);
                     if let Some(poster) = selected.artwork.poster.as_ref() {
                         let images = self.db.catalog_images();
-                        show.poster = MediaSource::new(images.url(Some(poster), 780));
+                        show.poster = MediaSource::new(images.url(Some(poster), 500));
+                        show.poster_thumb = MediaSource::new(images.url(Some(poster), 342));
                     } else if let Some(cover) = bgm_cover {
-                        show.poster = MediaSource::new(cover);
+                        let cover = MediaSource::new(cover);
+                        show.poster = cover.clone();
+                        show.poster_thumb = cover;
                     }
                     if let Some(n) = selected.season_number.filter(|n| *n > 1) {
                         if node.original_language.eq_ignore_ascii_case("ja") {
@@ -990,7 +993,7 @@ impl anime::Commands for AnimeEngine {
         }
         self.state.selected_season = id;
         self.show_opened();
-        self.refresh_metadata();
+        self.refresh_opened();
         self.load_reviews();
         self.sync_opened();
         Ok(())
@@ -1169,8 +1172,13 @@ impl anime::Commands for AnimeEngine {
 
     fn refresh_details(&mut self) -> Result<(), CommandError> {
         if !self.state.details_loading {
-            self.refresh_opened();
+            self.refresh_metadata(true);
         }
+        Ok(())
+    }
+
+    fn prefetch(&mut self, id: String) -> Result<(), CommandError> {
+        self.prefetch_metadata(&id);
         Ok(())
     }
 

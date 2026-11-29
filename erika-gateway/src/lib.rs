@@ -63,8 +63,10 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn new(token: String, upstream: String, store: Store) -> Gateway {
+        let metadata = metadata::Metadata::default();
+        metadata.set_store(store.clone());
         Gateway {
-            metadata: metadata::Metadata::default(),
+            metadata,
             token,
             upstream: upstream.trim_end_matches('/').to_string(),
             store,
@@ -655,6 +657,7 @@ async fn forward(
 
 /// The gateway's routes.
 pub fn app(gateway: Arc<Gateway>) -> Router {
+    gateway.metadata.set_store(gateway.store.clone());
     Router::new()
         .route("/health", get(health))
         .route("/{token}/api/v2/match", post(match_file))

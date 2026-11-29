@@ -4,6 +4,10 @@ use crate::{Error, Provider, ProviderRef, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub const TMDB_IMAGE_PROXY_BASE: &str = "http://43.142.85.190/erika/img/tmdb/";
+pub const BGM_IMAGE_PROXY_PREFIX: &str = "http://43.142.85.190/erika/img/bgm";
+pub const TMDB_IMAGE_ORIGIN_BASE: &str = "https://image.tmdb.org/t/p/";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtworkKind {
@@ -38,16 +42,22 @@ pub struct Asset {
 }
 impl Asset {
     /// The gateway configuration chooses a rendition; an uncached configuration
-    /// may use TMDB's original, never another provider's picture.
+    /// uses the built-in TMDB size ladder, never another provider's picture.
     pub fn url(&self, configuration: Option<&ImageConfiguration>, width: u32) -> Result<String> {
         self.validate()?;
-        match configuration {
-            Some(configuration) => configuration.url(self, width),
-            None => Ok(format!(
-                "https://image.tmdb.org/t/p/original{}",
-                self.file_path
-            )),
+        let url = match configuration {
+            Some(configuration) => configuration.url(self, width)?,
+            None => ImageConfiguration::builtin_default().url(self, width)?,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rest) = url.strip_prefix(TMDB_IMAGE_ORIGIN_BASE) {
+            return Ok(format!("{TMDB_IMAGE_PROXY_BASE}{rest}"));
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(rest) = url.strip_prefix(TMDB_IMAGE_PROXY_BASE) {
+            return Ok(format!("{TMDB_IMAGE_ORIGIN_BASE}{rest}"));
+        }
+        Ok(url)
     }
     pub fn validate(&self) -> Result<()> {
         self.owner.validate()?;
@@ -101,6 +111,46 @@ pub struct ImageConfiguration {
     pub sizes: BTreeMap<String, Vec<String>>,
 }
 impl ImageConfiguration {
+    pub fn builtin_default() -> Self {
+        let mut sizes = BTreeMap::new();
+        sizes.insert(
+            "poster_sizes".into(),
+            ["w92", "w154", "w185", "w342", "w500", "w780", "original"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+        sizes.insert(
+            "backdrop_sizes".into(),
+            ["w300", "w780", "w1280", "original"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+        sizes.insert(
+            "still_sizes".into(),
+            ["w92", "w185", "w300", "original"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+        sizes.insert(
+            "logo_sizes".into(),
+            ["w45", "w92", "w154", "w185", "w300", "w500", "original"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let secure_base_url = TMDB_IMAGE_PROXY_BASE.to_string();
+        #[cfg(target_arch = "wasm32")]
+        let secure_base_url = TMDB_IMAGE_ORIGIN_BASE.to_string();
+        Self {
+            secure_base_url,
+            sizes,
+        }
+    }
+
     pub fn parse(body: &serde_json::Value) -> Result<Self> {
         let body = body.get("images").unwrap_or(body);
         let base = body["secure_base_url"]
@@ -108,14 +158,21 @@ impl ImageConfiguration {
             .ok_or_else(|| Error::invalid("缺少图片服务配置"))?;
         let parsed = url::Url::parse(base).map_err(|_| Error::invalid("图片服务地址不正确"))?;
         // Configuration is data, not permission to fetch arbitrary hosts.
-        if parsed.scheme() != "https"
-            || parsed.host_str() != Some("image.tmdb.org")
-            || !parsed.username().is_empty()
+        let allowed_origin = (
+            parsed.scheme(),
+            parsed.host_str(),
+            parsed.port(),
+            parsed.path(),
+        );
+        if !parsed.username().is_empty()
             || parsed.password().is_some()
-            || parsed.port().is_some()
             || parsed.query().is_some()
             || parsed.fragment().is_some()
-            || parsed.path() != "/t/p/"
+            || !matches!(
+                allowed_origin,
+                ("https", Some("image.tmdb.org"), None, "/t/p/")
+                    | ("http", Some("43.142.85.190"), None, "/erika/img/tmdb/")
+            )
         {
             return Err(Error::invalid("图片服务地址不受支持"));
         }
@@ -149,7 +206,7 @@ impl ImageConfiguration {
             sizes.insert(key.into(), values);
         }
         Ok(Self {
-            secure_base_url: base.to_string(),
+            secure_base_url: parsed.as_str().to_string(),
             sizes,
         })
     }
@@ -316,6 +373,41 @@ pub fn path_asset(owner: &ProviderRef, kind: ArtworkKind, path: &str) -> Option<
     })
 }
 
+/// Validates `https://lain.bgm.tv/pic/...` and extracts its `/pic/...` path.
+pub fn bangumi_pic_path(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() == "https"
+        && parsed.host_str() == Some("lain.bgm.tv")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.path().starts_with("/pic/")
+        && !parsed.path().contains("..")
+    {
+        Some(parsed.path().to_string())
+    } else {
+        None
+    }
+}
+
+pub fn accelerate_bangumi_image(url: &str) -> String {
+    let trimmed = url.trim();
+    #[cfg(target_arch = "wasm32")]
+    {
+        trimmed.to_string()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        bangumi_pic_path(trimmed).map_or_else(
+            || trimmed.to_string(),
+            |path| format!("{BGM_IMAGE_PROXY_PREFIX}{path}"),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +463,88 @@ mod tests {
         };
         art.refresh(Artwork::default());
         assert!(art.poster.is_some());
+    }
+
+    #[test]
+    fn asset_url_none_uses_builtin_ladder_and_svg_uses_original() {
+        let owner = ProviderRef::tmdb(Kind::Tv, 55).unwrap();
+        let poster = path_asset(&owner, ArtworkKind::Poster, "/poster.jpg").unwrap();
+        let svg_logo = path_asset(&owner, ArtworkKind::Logo, "/title.svg").unwrap();
+
+        assert_eq!(
+            poster.url(None, 342).unwrap(),
+            format!("{TMDB_IMAGE_PROXY_BASE}w342/poster.jpg")
+        );
+        assert_eq!(
+            svg_logo.url(None, 300).unwrap(),
+            format!("{TMDB_IMAGE_PROXY_BASE}original/title.svg")
+        );
+
+        let origin_cfg = ImageConfiguration::parse(&json!({
+            "secure_base_url": TMDB_IMAGE_ORIGIN_BASE,
+            "poster_sizes": ["w185", "w500", "original"],
+            "backdrop_sizes": ["w780", "original"],
+            "logo_sizes": ["w300", "original"],
+            "still_sizes": ["w300", "original"]
+        }))
+        .unwrap();
+        assert_eq!(
+            poster.url(Some(&origin_cfg), 342).unwrap(),
+            format!("{TMDB_IMAGE_PROXY_BASE}w500/poster.jpg")
+        );
+    }
+
+    #[test]
+    fn image_configuration_parse_enforces_whitelist_and_rejects_ssrf() {
+        let sizes = json!({
+            "poster_sizes": ["w342", "original"],
+            "backdrop_sizes": ["w780", "original"],
+            "logo_sizes": ["w300", "original"],
+            "still_sizes": ["w300", "original"]
+        });
+        let mut ok_proxy = sizes.clone();
+        ok_proxy["secure_base_url"] = json!(TMDB_IMAGE_PROXY_BASE);
+        assert!(ImageConfiguration::parse(&ok_proxy).is_ok());
+
+        let mut ok_origin = sizes.clone();
+        ok_origin["secure_base_url"] = json!(TMDB_IMAGE_ORIGIN_BASE);
+        assert!(ImageConfiguration::parse(&ok_origin).is_ok());
+
+        for bad in [
+            "https://evil.example/t/p/",
+            "http://image.tmdb.org/t/p/",
+            "https://43.142.85.190/erika/img/tmdb/",
+            "http://43.142.85.190:8080/erika/img/tmdb/",
+            "http://43.142.85.190/other/path/",
+            "http://user:pass@43.142.85.190/erika/img/tmdb/",
+            "http://43.142.85.190/erika/img/tmdb/?x=1",
+            "http://43.142.85.190/erika/img/tmdb/#frag",
+            "http://127.0.0.1/erika/img/tmdb/",
+        ] {
+            let mut body = sizes.clone();
+            body["secure_base_url"] = json!(bad);
+            assert!(ImageConfiguration::parse(&body).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn accelerate_bangumi_image_rewrites_only_valid_lain_pic_urls() {
+        assert_eq!(
+            accelerate_bangumi_image(" https://lain.bgm.tv/pic/cover/l/ab/cd/12345.jpg "),
+            format!("{BGM_IMAGE_PROXY_PREFIX}/pic/cover/l/ab/cd/12345.jpg")
+        );
+        for unchanged in [
+            "http://lain.bgm.tv/pic/cover/l/123.jpg",
+            "https://other.bgm.tv/pic/cover/l/123.jpg",
+            "https://lain.bgm.tv/pic/../secret.jpg",
+            "https://lain.bgm.tv/pic/cover/a..b.jpg",
+            "https://lain.bgm.tv/pic/cover/l/123.jpg?foo=1",
+            "https://lain.bgm.tv/pic/cover/l/123.jpg#bar",
+            "https://lain.bgm.tv/other/123.jpg",
+            "https://user@lain.bgm.tv/pic/cover/l/123.jpg",
+            "https://lain.bgm.tv:8443/pic/cover/l/123.jpg",
+        ] {
+            assert_eq!(accelerate_bangumi_image(unchanged), unchanged);
+        }
     }
 }

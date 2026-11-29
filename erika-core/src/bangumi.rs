@@ -89,7 +89,9 @@ impl ErikaEngine {
                         self.db.setting(NAME).unwrap_or_else(|| "Bangumi".into());
                     self.state.bangumi.user = self.db.setting(USER).unwrap_or_default();
                     self.state.bangumi.email = self.db.setting(EMAIL).unwrap_or_default();
-                    self.state.bangumi.avatar = self.db.setting(AVATAR).map(MediaSource::new);
+                    self.state.bangumi.avatar = self.db.setting(AVATAR).map(|url| {
+                        MediaSource::new(erika_catalog::artwork::accelerate_bangumi_image(&url))
+                    });
                 }
                 Err(error) => {
                     self.state.bangumi.error = error;
@@ -221,17 +223,16 @@ impl ErikaEngine {
         }
         self.state.bangumi.user = user.id;
         if user.avatar.is_some() || !same_user {
-            self.state.bangumi.avatar = user.avatar.map(MediaSource::new);
+            self.db.set_setting(AVATAR, user.avatar.as_deref());
+            self.state.bangumi.avatar = user.avatar.map(|url| {
+                MediaSource::new(erika_catalog::artwork::accelerate_bangumi_image(&url))
+            });
         }
         self.state.bangumi.error = saved.err().unwrap_or_default();
         self.state.bangumi.expired = false;
         self.db.set_setting(USER, Some(&self.state.bangumi.user));
         self.db.set_setting(EMAIL, Some(&self.state.bangumi.email));
         self.db.set_setting(NAME, Some(&self.state.bangumi.name));
-        self.db.set_setting(
-            AVATAR,
-            self.state.bangumi.avatar.as_ref().map(|s| s.url.as_str()),
-        );
         self.bangumi.next_check = erika_store::now() + CHECK_AFTER;
         self.refresh_account_profile();
         if !was_signed_in || !same_user {

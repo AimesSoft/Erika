@@ -5,7 +5,10 @@ use bern::prelude::*;
 use erika_library_protocol::library::{self, LibraryFilter, LibrarySort, SourceContent};
 use erika_protocol::erika;
 mod sources;
-use sources::{library_sources_content, library_sources_content_props, library_sources_page, library_sources_page_props};
+use sources::{
+    library_sources_content, library_sources_content_props, library_sources_page,
+    library_sources_page_props,
+};
 
 #[bern::value]
 pub enum LibraryTab {
@@ -258,7 +261,10 @@ pub fn library_phone_header(
 
 /// Filters depend on the scoped wall; the navigation above them does not.
 #[component]
-pub fn library_phone_filters(library: library::Client, listing: library::LibraryListing) -> impl View {
+pub fn library_phone_filters(
+    library: library::Client,
+    listing: library::LibraryListing,
+) -> impl View {
     ui! {
         Column(gap: 0) {
             Canvas(height: 12)
@@ -477,6 +483,7 @@ pub fn library_poster(
                         }
                     }
                 }
+                Hover(delay: 0.15) => library.prefetch(poster.id)
             } => library.open(poster.id)
             if show_details {
                 Column(gap: 0) {
@@ -581,6 +588,7 @@ pub fn library_card(
                         }
                     }
                 }
+                Hover(delay: 0.15) => library.prefetch(poster.id)
             } => library.open_recent(poster.id)
             Canvas(height: 8)
             Text(content: poster.title, style: headline, lines: 2, line_height: 19)

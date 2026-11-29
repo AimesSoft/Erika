@@ -174,9 +174,10 @@ pub(super) fn show(db: &Db, node: &MediaNode) -> erika_store::catalog::Result<Sh
     Ok(Show {
         id: node.id.0.clone(),
         title: display_title,
-        poster: MediaSource::new(images.url(node.artwork.poster.as_ref(), 780)),
-        backdrop: MediaSource::new(images.url(node.artwork.backdrop.as_ref(), 1920)),
-        logo: MediaSource::new(images.url(node.artwork.logo.as_ref(), 1000)),
+        poster: MediaSource::new(images.url(node.artwork.poster.as_ref(), 500)),
+        poster_thumb: MediaSource::new(images.url(node.artwork.poster.as_ref(), 342)),
+        backdrop: MediaSource::new(images.url(node.artwork.backdrop.as_ref(), 1280)),
+        logo: MediaSource::new(images.url(node.artwork.logo.as_ref(), 500)),
         episodes: items.len() as i64,
         watched,
         rating: crate::reviews::cached_rating(db, &node.id),
@@ -204,7 +205,7 @@ pub(super) fn watching(db: &Db, row: &MediaWatching) -> Watching {
                         .backdrop
                         .as_ref()
                         .or(row.work.artwork.poster.as_ref()),
-                    1920,
+                    1280,
                 ),
             )
         });
@@ -369,7 +370,7 @@ pub(super) fn film(
                         .still
                         .as_ref()
                         .or(node.artwork.backdrop.as_ref()),
-                    780,
+                    300,
                 ),
             ),
             numeral: chapter(&item),

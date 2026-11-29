@@ -296,6 +296,7 @@ pub fn timeline_track(anime: anime::Client) -> impl View {
                                     Column(gap: 0, width: 88) {
                                         Button(id: open_airing, label: show.title, variant: poster) {
                                             Image(source: show.poster, width: 88, height: 132, fit: cover, corner: poster, label: show.title, hero: poster, hero_key: show.id)
+                                            Hover(delay: 0.15) => anime.prefetch(show.id)
                                         } => anime.open(show.id)
                                         Canvas(height: 6)
                                         Text(content: show.title, style: caption, lines: 1)
@@ -729,10 +730,12 @@ pub fn desktop_details_hero(anime: anime::Client) -> impl View {
         Row(gap: 36, align: top) {
             if anime.hover_glow {
                 Stack(variant: detail_poster, width: 212, height: 318, glow: 1, glow_opacity: 0.35) {
+                    Image(source: anime.show.poster_thumb, width: 212, height: 318, fit: cover, corner: poster, label: anime.show.title)
                     Image(source: anime.show.poster, width: 212, height: 318, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
                 }
             } else {
                 Stack(variant: detail_poster, width: 212, height: 318) {
+                    Image(source: anime.show.poster_thumb, width: 212, height: 318, fit: cover, corner: poster, label: anime.show.title)
                     Image(source: anime.show.poster, width: 212, height: 318, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
                 }
             }
@@ -741,7 +744,9 @@ pub fn desktop_details_hero(anime: anime::Client) -> impl View {
                 detail_kind(anime: anime)
                 Canvas(height: 8)
                 if anime.show.logo.url != "" {
-                    Image(source: anime.show.logo, width: 320, height: 88, fit: contain, label: anime.show.title)
+                    Image(source: anime.show.logo, width: 320, height: 88, fit: contain, label: anime.show.title) {
+                        Text(content: anime.show.title, style: title, lines: 2)
+                    }
                 } else {
                     Text(content: anime.show.title, style: title, lines: 2, appear: fade)
                 }
@@ -1157,6 +1162,7 @@ pub fn calendar_rows(anime: anime::Client, day: anime::BroadcastDay) -> impl Vie
                         }
                         Spacer
                     }
+                    Hover(delay: 0.15) => anime.prefetch(show.id)
                 } => anime.open_scheduled(show.id)
             }
             Canvas(height: if window.compact { 10 } else { 16 })
@@ -1318,7 +1324,10 @@ pub fn details_wash(anime: anime::Client) -> impl View {
                 Shape(kind: rect, fill: surface.canvas)
             }
             if anime.show.backdrop.url != "" {
-                Image(source: anime.show.backdrop, fit: cover, appear: fade)
+                if anime.show.poster_thumb.url != "" {
+                    Image(source: anime.show.poster_thumb, fit: cover, blur: 48)
+                }
+                Image(source: anime.show.backdrop, fit: cover)
                 Canvas {
                     Shape(kind: rect, fill: surface.canvas, opacity: 0.2)
                 }
@@ -1453,10 +1462,12 @@ pub fn phone_details(anime: anime::Client, #[session] draft: AnimeDraft) -> impl
                     Row(gap: 16, align: top) {
                         if anime.hover_glow {
                             Stack(variant: detail_poster, width: 118, height: 177, glow: 1, glow_opacity: 0.35) {
+                                Image(source: anime.show.poster_thumb, width: 118, height: 177, fit: cover, corner: poster, label: anime.show.title)
                                 Image(source: anime.show.poster, width: 118, height: 177, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
                             }
                         } else {
                             Stack(variant: detail_poster, width: 118, height: 177) {
+                                Image(source: anime.show.poster_thumb, width: 118, height: 177, fit: cover, corner: poster, label: anime.show.title)
                                 Image(source: anime.show.poster, width: 118, height: 177, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
                             }
                         }
@@ -1467,7 +1478,9 @@ pub fn phone_details(anime: anime::Client, #[session] draft: AnimeDraft) -> impl
                             detail_kind(anime: anime)
                             Canvas(height: 6)
                             if anime.show.logo.url != "" {
-                                Image(source: anime.show.logo, height: 72, aspect: 3.0555555556, fit: contain, label: anime.show.title)
+                                Image(source: anime.show.logo, height: 72, aspect: 3.0555555556, fit: contain, label: anime.show.title) {
+                                    Text(content: anime.show.title, style: title3, font_size: 21, lines: 2)
+                                }
                             } else {
                                 Text(content: anime.show.title, style: title3, font_size: 21, lines: 2)
                             }

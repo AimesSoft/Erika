@@ -436,10 +436,7 @@ impl ErikaEngine {
         }
     }
 
-    pub(super) fn on_preload_comments_finished(
-        &mut self,
-        result: Result<(String, usize), String>,
-    ) {
+    pub(super) fn on_preload_comments_finished(&mut self, result: Result<(String, usize), String>) {
         let still_recognizing = match self.pending_playback.as_mut() {
             Some(pending) => {
                 pending.waiting_comments = false;
@@ -2878,10 +2875,9 @@ pub(crate) mod tests {
 
         // Set up a mounted dandanplay remote source so online danmaku is eligible
         // without mutating process-global account tokens.
-        let source_id = e
-            .db
-            .add_source("dandanplay", "remote", "http://127.0.0.1:9", "anime")
-            .unwrap();
+        let source_id =
+            e.db.add_source("dandanplay", "remote", "http://127.0.0.1:9", "anime")
+                .unwrap();
         let _ = source_id;
         let url = "http://127.0.0.1:9/api/v1/stream/id/ep1";
         let fp = erika_store::Fingerprint {
@@ -2904,7 +2900,9 @@ pub(crate) mod tests {
             date: String::new(),
             original_language: String::new(),
             runtime_minutes: None,
-            reference: Some(erika_catalog::ProviderRef::tmdb(erika_catalog::Kind::Tv, 2001).unwrap()),
+            reference: Some(
+                erika_catalog::ProviderRef::tmdb(erika_catalog::Kind::Tv, 2001).unwrap(),
+            ),
             artwork: Default::default(),
             revision: 1,
         };
@@ -2987,16 +2985,23 @@ pub(crate) mod tests {
         assert!(!e.state.expanded);
         assert!(!e.state.video);
         assert!(!kernel.calls().iter().any(|c| c.starts_with("open ")));
-        assert!(e.pending_playback.as_ref().is_some_and(|p| p.waiting_comments));
+        assert!(
+            e.pending_playback
+                .as_ref()
+                .is_some_and(|p| p.waiting_comments)
+        );
 
         // Deliver preloaded comments from background task.
         let preload_revision = e.preload_revision;
-        e.found.lock().unwrap().push(matching::Found::PreloadComments {
-            preload_revision,
-            file,
-            episode: 12345,
-            result: Ok(("42".into(), 42)),
-        });
+        e.found
+            .lock()
+            .unwrap()
+            .push(matching::Found::PreloadComments {
+                preload_revision,
+                file,
+                episode: 12345,
+                result: Ok(("42".into(), 42)),
+            });
         e.take_found();
 
         // Modal closes immediately and video opens with preloaded danmaku mounted.

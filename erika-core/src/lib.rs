@@ -996,6 +996,13 @@ impl erika::Commands for ErikaEngine {
         Ok(())
     }
 
+    #[cfg(feature = "bern-module-library")]
+    fn prefetch_library_show(&mut self, id: String) -> Result<(), CommandError> {
+        #[cfg(feature = "bern-module-anime")]
+        erika_anime_protocol::anime::calls::prefetch(id);
+        Ok(())
+    }
+
     #[cfg(feature = "bern-module-anime")]
     fn anime_catalog_changed(&mut self) -> Result<(), CommandError> {
         #[cfg(feature = "bern-module-library")]

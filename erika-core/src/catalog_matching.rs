@@ -49,7 +49,7 @@ fn card(node: &MediaNode, images: Option<&ImageConfiguration>) -> MatchingShow {
         .artwork
         .poster
         .as_ref()
-        .and_then(|asset| asset.url(images, 780).ok())
+        .and_then(|asset| asset.url(images, 342).ok())
         .unwrap_or_default();
     MatchingShow {
         id: node.id.0.clone(),

@@ -24,6 +24,24 @@ pub fn user_agent() -> String {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+static POSTER_AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .user_agent(user_agent())
+        .build()
+        .into()
+});
+
+#[cfg(not(target_arch = "wasm32"))]
+static REQUEST_AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .user_agent(user_agent())
+        .build()
+        .into()
+});
+
 /// Public cover endpoint, including its CDN redirect. No login credentials are
 /// attached; callers keep their existing cover until these bytes are validated.
 pub fn poster(subject: i64) -> Result<Vec<u8>> {
@@ -32,12 +50,7 @@ pub fn poster(subject: i64) -> Result<Vec<u8>> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(15)))
-            .user_agent(user_agent())
-            .build()
-            .into();
-        let mut response = agent
+        let mut response = POSTER_AGENT
             .get(format!(
                 "https://api.bgm.tv/v0/subjects/{subject}/image?type=large"
             ))
@@ -66,18 +79,16 @@ pub fn poster(subject: i64) -> Result<Vec<u8>> {
 fn request(path: &str, body: Option<Value>) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(10)))
-            .user_agent(user_agent())
-            .build()
-            .into();
         let url = format!("https://api.bgm.tv{path}");
         let response = match body {
-            Some(body) => agent
+            Some(body) => REQUEST_AGENT
                 .post(&url)
                 .header("Accept", "application/json")
                 .send_json(body),
-            None => agent.get(&url).header("Accept", "application/json").call(),
+            None => REQUEST_AGENT
+                .get(&url)
+                .header("Accept", "application/json")
+                .call(),
         };
         let text = response
             .and_then(|mut r| {

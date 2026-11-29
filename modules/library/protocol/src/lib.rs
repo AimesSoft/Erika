@@ -532,6 +532,8 @@ pub mod library {
         /// A poster was opened: from the home page's 「最近添加」 when
         /// `home`, from the library page otherwise.
         fn open_show(&self, id: String, home: bool);
+        /// Prefetch metadata for a poster being hovered.
+        fn prefetch(&self, id: String);
         /// Play a readable source entry even before it has a canonical binding.
         fn play_source(&self, source: MediaSource, title: String);
         /// Videos were matched, unlinked or removed: what the user has of
@@ -591,6 +593,8 @@ pub mod library {
         /// over the home page and go back to it.
         #[errors("unknown_show")]
         fn open_recent(&mut self, id: String) -> Result<(), CommandError>;
+        /// Prefetch details for poster `id` when hovered; ignores unknown IDs.
+        fn prefetch(&mut self, id: String) -> Result<(), CommandError>;
         fn close(&mut self) -> Result<(), CommandError>;
         /// The shell played or matched a video: the shows the user has
         /// files of may have changed.

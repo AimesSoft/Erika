@@ -523,10 +523,17 @@ fn tmdb_movies_and_specials_are_visible_without_provider_episode_pointers() {
         .unwrap();
     let film_poster = wall.posters.iter().find(|p| p.id == film.id.0).unwrap();
     assert!(film_poster.movie);
-    assert_eq!(
-        film_poster.poster.url,
-        "https://image.tmdb.org/t/p/original/movie.jpg"
+    #[cfg(not(target_arch = "wasm32"))]
+    let expected_poster = format!(
+        "{}w342/movie.jpg",
+        erika_catalog::artwork::TMDB_IMAGE_PROXY_BASE
     );
+    #[cfg(target_arch = "wasm32")]
+    let expected_poster = format!(
+        "{}w342/movie.jpg",
+        erika_catalog::artwork::TMDB_IMAGE_ORIGIN_BASE
+    );
+    assert_eq!(film_poster.poster.url, expected_poster);
     engine.open(film.id.0.clone()).unwrap();
     assert_eq!(engine.state.opened, film.id.0);
     engine.close().unwrap();

@@ -4,19 +4,20 @@
 //! time.
 
 use crate::{APP_ID, Error, GATEWAYS, Result, USER_AGENT, now, signature};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// The gateway that answered last.
 static PREFERRED: AtomicUsize = AtomicUsize::new(0);
 
-fn agent() -> ureq::Agent {
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .http_status_as_error(false)
         .build()
         .into()
-}
+});
 
 /// Send one request and return the body of the answer.
 pub(crate) fn send(
@@ -26,7 +27,6 @@ pub(crate) fn send(
     body: Option<serde_json::Value>,
     token: Option<&str>,
 ) -> Result<String> {
-    let agent = agent();
     let first = PREFERRED.load(Ordering::Relaxed) % GATEWAYS.len();
     let mut last = Error::new("连不上弹弹play");
     let attempts = if crate::may_retry(method, path) {
@@ -37,7 +37,7 @@ pub(crate) fn send(
     for step in 0..attempts {
         let index = (first + step) % GATEWAYS.len();
         let url = format!("{}{path}{query}", GATEWAYS[index]);
-        match attempt(&agent, method, &url, path, body.as_ref(), token) {
+        match attempt(&AGENT, method, &url, path, body.as_ref(), token) {
             Ok(Some(mut text)) => {
                 PREFERRED.store(index, Ordering::Relaxed);
                 if path.starts_with("/public/") {

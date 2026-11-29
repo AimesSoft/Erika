@@ -427,3 +427,674 @@ async fn erika_matches_confirms_and_reads_through_the_gateway() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn season_warmer_enriches_bangumi_preserves_relay_path_and_warms_images() {
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    let warmed_requests: StdArc<StdMutex<Vec<(String, Option<String>)>>> =
+        StdArc::new(StdMutex::new(Vec::new()));
+    let warmed_log = StdArc::clone(&warmed_requests);
+    let bgm_paths: StdArc<StdMutex<Vec<String>>> = StdArc::new(StdMutex::new(Vec::new()));
+    let bgm_log = StdArc::clone(&bgm_paths);
+
+    let mock_upstream = Router::new()
+        .route(
+            "/dandan/public/season",
+            get(|| async {
+                axum::Json(json!({
+                    "success": true,
+                    "bangumiList": [{
+                        "animeId": 20001,
+                        "animeTitle": "初始标题",
+                        "summary": "dandan summary",
+                        "isRestricted": false
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/dandan/public/details/20001",
+            get(|| async {
+                axum::Json(json!({
+                    "success": true,
+                    "bangumi": {
+                        "animeId": 20001,
+                        "animeTitle": "初始标题",
+                        "type": "tvseries",
+                        "bangumiUrl": "https://bgm.tv/subject/55555",
+                        "summary": "详细简介",
+                        "titles": [],
+                        "seasons": [],
+                        "episodes": []
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/_bgm_relay/api/v0/subjects/55555",
+            get(move |headers: HeaderMap| {
+                let bgm_log = StdArc::clone(&bgm_log);
+                async move {
+                    let ua = headers
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    bgm_log.lock().unwrap().push(ua);
+                    axum::Json(json!({
+                        "id": 55555,
+                        "name": "Original Bangumi Title",
+                        "name_cn": "精确中文名",
+                        "date": "2026-10-05",
+                        "images": {
+                            "large": "http://lain.bgm.tv/pic/cover/l/ab/cd/55555.jpg",
+                            "medium": "http://lain.bgm.tv/pic/cover/m/ab/cd/55555.jpg"
+                        },
+                        "rating": { "score": 8.7 },
+                        "summary": "Bangumi 简介"
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/3/configuration",
+            get(|| async {
+                axum::Json(json!({
+                    "images": {
+                        "secure_base_url": "https://image.tmdb.org/t/p/",
+                        "poster_sizes": ["w342", "w500", "original"],
+                        "backdrop_sizes": ["w1280", "original"],
+                        "logo_sizes": ["w300", "original"],
+                        "still_sizes": ["w300", "original"]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/3/search/tv",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let query = q.get("query").map(String::as_str).unwrap_or_default();
+                let results = if query == "精确中文名" {
+                    json!([{
+                        "id": 99001,
+                        "name": "精确中文名",
+                        "original_name": "Original Bangumi Title",
+                        "first_air_date": "2026-10-05"
+                    }])
+                } else {
+                    json!([])
+                };
+                axum::Json(json!({ "page": 1, "total_pages": 1, "results": results }))
+            }),
+        )
+        .route(
+            "/3/tv/99001",
+            get(|| async {
+                axum::Json(json!({
+                    "id": 99001,
+                    "name": "精确中文名",
+                    "original_name": "Original Bangumi Title",
+                    "original_language": "ja",
+                    "first_air_date": "2026-10-05",
+                    "overview": "TMDB 简介",
+                    "poster_path": "/work_poster.jpg",
+                    "backdrop_path": "/work_backdrop.jpg",
+                    "seasons": [{
+                        "id": 99002,
+                        "season_number": 1,
+                        "name": "第 1 季",
+                        "air_date": "2026-10-05",
+                        "poster_path": "/season_poster.jpg"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/3/tv/99001/images",
+            get(|| async {
+                axum::Json(json!({
+                    "id": 99001,
+                    "posters": [{"file_path": "/work_poster.jpg", "iso_639_1": "ja", "width": 1000}],
+                    "backdrops": [{"file_path": "/work_backdrop.jpg", "iso_639_1": null, "width": 1920}],
+                    "logos": []
+                }))
+            }),
+        )
+        .route(
+            "/erika/img/{*rest}",
+            get(move |Path(rest): Path<String>, headers: HeaderMap| {
+                let warmed_log = StdArc::clone(&warmed_log);
+                async move {
+                    let host = headers
+                        .get(header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    warmed_log.lock().unwrap().push((rest, host));
+                    "img-bytes"
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, mock_upstream).await.unwrap();
+    });
+
+    let mut gateway = Gateway::new(
+        "secret".into(),
+        format!("http://{addr}/misaka"),
+        Store::in_memory(),
+    );
+    gateway.metadata = metadata::Metadata::new(
+        &format!("http://{addr}/3/"),
+        Some("tmdb-token".into()),
+        None,
+    )
+    .unwrap();
+    let gateway = Arc::new(gateway);
+
+    let client = reqwest::Client::new();
+    let ddp_base = format!("http://{addr}/dandan");
+    let bgm_base = format!("http://{addr}/_bgm_relay/api/");
+    let warm_base = format!("http://{addr}/erika/img/");
+
+    season::warm_once_with(
+        Arc::clone(&gateway),
+        &client,
+        &ddp_base,
+        "43.142.85.190",
+        &bgm_base,
+        Some(&warm_base),
+    )
+    .await;
+
+    let bundle_raw = gateway.metadata.season_bundle_bytes("zh-CN");
+    let bundle_json: Value = serde_json::from_slice(&bundle_raw).unwrap();
+    let item = &bundle_json["data"]["items"][0];
+    assert_eq!(item["anime_id"], 20001);
+    assert_eq!(item["bangumi"]["subject_id"], 55555);
+    assert_eq!(item["bangumi"]["name_cn"], "精确中文名");
+    assert_eq!(
+        item["bangumi"]["image_url"],
+        "https://lain.bgm.tv/pic/cover/l/ab/cd/55555.jpg"
+    );
+    assert_eq!(item["bangumi"]["rating"], 8.7);
+    assert!(
+        bgm_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ua| ua.starts_with("AimesSoft/Erika/"))
+    );
+
+    // Wait briefly for the spawned background image warming requests to complete.
+    for _ in 0..40 {
+        if warmed_requests.lock().unwrap().len() >= 6 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let warmed = warmed_requests.lock().unwrap().clone();
+    for expected in [
+        "tmdb/w342/work_poster.jpg",
+        "tmdb/w500/work_poster.jpg",
+        "tmdb/w342/season_poster.jpg",
+        "tmdb/w500/season_poster.jpg",
+        "tmdb/w1280/work_backdrop.jpg",
+        "bgm/pic/cover/l/ab/cd/55555.jpg",
+    ] {
+        assert!(
+            warmed
+                .iter()
+                .any(|(path, host)| path == expected && host.as_deref() == Some("43.142.85.190")),
+            "missing warmed image {expected} in {warmed:?}"
+        );
+    }
+
+    server.abort();
+}
+
+#[test]
+fn detail_cache_trims_entries_above_2200_down_to_latest_2000() {
+    let store = Store::in_memory();
+    for i in 1..=2201 {
+        store.save_detail_entry(
+            &format!("tv:{i}:zh-CN:s=1:m=false"),
+            &format!("{{\"i\":{i}}}"),
+        );
+    }
+    assert!(store.detail_entry("tv:1:zh-CN:s=1:m=false", 3600).is_none());
+    assert!(
+        store
+            .detail_entry("tv:201:zh-CN:s=1:m=false", 3600)
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .detail_entry("tv:202:zh-CN:s=1:m=false", 3600)
+            .as_deref(),
+        Some("{\"i\":202}")
+    );
+    assert_eq!(
+        store
+            .detail_entry("tv:2201:zh-CN:s=1:m=false", 3600)
+            .as_deref(),
+        Some("{\"i\":2201}")
+    );
+}
+
+#[test]
+fn collect_warm_urls_includes_logo_with_original_for_svg_and_w500_for_raster() {
+    use erika_catalog::{
+        Kind, ProviderRef,
+        artwork::{self, ArtworkKind},
+        tmdb::{SeasonBundleItem, parse_work},
+    };
+    let tv_ref = ProviderRef::tmdb(Kind::Tv, 77).unwrap();
+    let mut work = parse_work(
+        Kind::Tv,
+        77,
+        &json!({
+            "id": 77,
+            "name": "Logo测试",
+            "poster_path": "/p.jpg",
+            "seasons": [{"id": 771, "season_number": 1, "name": "第 1 季"}]
+        }),
+    )
+    .unwrap();
+    work.node.artwork.logo = artwork::path_asset(&tv_ref, ArtworkKind::Logo, "/logo.svg");
+    let item_svg = SeasonBundleItem {
+        anime_id: 1,
+        work: work.clone(),
+        season: None,
+        subjects: Vec::new(),
+        summary: String::new(),
+        bangumi: None,
+    };
+    let urls_svg = season::collect_warm_urls(&[item_svg], "http://127.0.0.1/erika/img/");
+    assert!(urls_svg.contains(&"http://127.0.0.1/erika/img/tmdb/original/logo.svg".to_string()));
+
+    work.node.artwork.logo = artwork::path_asset(&tv_ref, ArtworkKind::Logo, "/logo.png");
+    let item_png = SeasonBundleItem {
+        anime_id: 1,
+        work,
+        season: None,
+        subjects: Vec::new(),
+        summary: String::new(),
+        bangumi: None,
+    };
+    let urls_png = season::collect_warm_urls(&[item_png], "http://127.0.0.1/erika/img/");
+    assert!(urls_png.contains(&"http://127.0.0.1/erika/img/tmdb/w500/logo.png".to_string()));
+}
+
+#[tokio::test]
+async fn detail_endpoint_uses_append_to_response_caches_6h_validates_params_and_warms_images() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    let tmdb_calls = StdArc::new(AtomicUsize::new(0));
+    let tmdb_calls_ref = StdArc::clone(&tmdb_calls);
+    let append_queries: StdArc<StdMutex<Vec<(String, String)>>> =
+        StdArc::new(StdMutex::new(Vec::new()));
+    let append_queries_ref = StdArc::clone(&append_queries);
+    let warmed_requests: StdArc<StdMutex<Vec<String>>> = StdArc::new(StdMutex::new(Vec::new()));
+    let warmed_log = StdArc::clone(&warmed_requests);
+
+    let mock_upstream = Router::new()
+        .route(
+            "/3/tv/300",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let tmdb_calls = StdArc::clone(&tmdb_calls_ref);
+                let append_queries = StdArc::clone(&append_queries_ref);
+                async move {
+                    tmdb_calls.fetch_add(1, Ordering::SeqCst);
+                    append_queries.lock().unwrap().push((
+                        q.get("append_to_response").cloned().unwrap_or_default(),
+                        q.get("include_image_language").cloned().unwrap_or_default(),
+                    ));
+                    axum::Json(json!({
+                        "id": 300,
+                        "name": "聚合详情测试",
+                        "original_name": "Detail Test",
+                        "original_language": "ja",
+                        "overview": "详情简介",
+                        "seasons": [
+                            {"id": 3001, "season_number": 1, "name": "第 1 季"},
+                            {"id": 3002, "season_number": 2, "name": "第 2 季"}
+                        ],
+                        "images": {
+                            "posters": [{"file_path": "/poster.jpg", "iso_639_1": "ja", "width": 1000}],
+                            "backdrops": [{"file_path": "/backdrop.jpg", "iso_639_1": null, "width": 1920}],
+                            "logos": [{"file_path": "/logo.svg", "iso_639_1": "ja", "width": 500}]
+                        },
+                        "episode_groups": { "results": [] },
+                        "season/1": {
+                            "id": 3001,
+                            "name": "第 1 季",
+                            "season_number": 1,
+                            "episodes": [
+                                {"id": 3101, "name": "E1", "season_number": 1, "episode_number": 1, "still_path": "/s1.jpg", "show_id": 300},
+                                {"id": 3102, "name": "E2", "season_number": 1, "episode_number": 2, "still_path": "/s2.jpg", "show_id": 300},
+                                {"id": 3103, "name": "E3", "season_number": 1, "episode_number": 3, "still_path": "/s3.jpg", "show_id": 300},
+                                {"id": 3104, "name": "E4", "season_number": 1, "episode_number": 4, "still_path": "/s4.jpg", "show_id": 300},
+                                {"id": 3105, "name": "E5", "season_number": 1, "episode_number": 5, "still_path": "/s5.jpg", "show_id": 300},
+                                {"id": 3106, "name": "E6", "season_number": 1, "episode_number": 6, "still_path": "/s6.jpg", "show_id": 300},
+                                {"id": 3107, "name": "E7", "season_number": 1, "episode_number": 7, "still_path": "/s7.jpg", "show_id": 300}
+                            ]
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/erika/img/{*rest}",
+            get(move |Path(rest): Path<String>| {
+                let warmed_log = StdArc::clone(&warmed_log);
+                async move {
+                    warmed_log.lock().unwrap().push(rest);
+                    "ok"
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let upstream_server = tokio::spawn(async move {
+        axum::serve(listener, mock_upstream).await.unwrap();
+    });
+
+    let mut gateway = Gateway::new(
+        "secret".into(),
+        format!("http://{upstream_addr}/misaka"),
+        Store::in_memory(),
+    );
+    gateway.metadata = metadata::Metadata::new(
+        &format!("http://{upstream_addr}/3/"),
+        Some("tmdb-token".into()),
+        None,
+    )
+    .unwrap();
+    gateway
+        .metadata
+        .set_img_warm_base(Some(format!("http://{upstream_addr}/erika/img/")));
+    let gateway = Arc::new(gateway);
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_app = app(Arc::clone(&gateway));
+    let gw_server = tokio::spawn(async move {
+        axum::serve(gw_listener, gw_app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    // Invalid queries and paths must be rejected with 400.
+    for bad in [
+        format!("http://{gw_addr}/metadata/v1/detail/person/300"),
+        format!("http://{gw_addr}/metadata/v1/detail/tv/0"),
+        format!("http://{gw_addr}/metadata/v1/detail/movie/300?season=1"),
+        format!("http://{gw_addr}/metadata/v1/detail/tv/300?season=10001"),
+        format!("http://{gw_addr}/metadata/v1/detail/tv/300?merge_seasons=yes"),
+        format!("http://{gw_addr}/metadata/v1/detail/tv/300?api_key=stolen"),
+        format!("http://{gw_addr}/metadata/v1/detail/tv/300?language=zh-CN&language=en-US"),
+    ] {
+        let resp = client.get(&bad).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // First call hits TMDB once with append_to_response and populates 6h detail_cache.
+    let url = format!("http://{gw_addr}/metadata/v1/detail/tv/300?language=zh-CN&season=1");
+    let first = client.get(&url).send().await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        first
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=300")
+    );
+    let first_json: Value = first.json().await.unwrap();
+    assert_eq!(first_json["schema_version"], 1);
+    assert_eq!(first_json["data"]["work"]["node"]["title"], "聚合详情测试");
+    assert_eq!(
+        first_json["data"]["work"]["node"]["artwork"]["logo"]["file_path"],
+        "/logo.svg"
+    );
+    assert_eq!(
+        first_json["data"]["season"]["episodes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(tmdb_calls.load(Ordering::SeqCst), 1);
+    let queries = append_queries.lock().unwrap().clone();
+    assert_eq!(queries[0].0, "images,episode_groups,season/1");
+    assert!(
+        queries[0].1.contains("zh") && queries[0].1.contains("ja") && queries[0].1.contains("null")
+    );
+
+    // Second call hits 6h SQLite detail_cache even if in-memory cache is cleared.
+    assert!(
+        gateway
+            .store
+            .detail_entry("tv:300:zh-CN:s=1:m=false", 6 * 3600)
+            .is_some()
+    );
+    let second = client.get(&url).send().await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_json: Value = second.json().await.unwrap();
+    assert_eq!(second_json["data"], first_json["data"]);
+    assert_eq!(tmdb_calls.load(Ordering::SeqCst), 1);
+
+    // Wait briefly for async streaming image warming: poster w500, backdrop w1280, logo original, 6 stills w300 (not 7th).
+    for _ in 0..40 {
+        if warmed_requests.lock().unwrap().len() >= 9 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let warmed = warmed_requests.lock().unwrap().clone();
+    for expected in [
+        "tmdb/w500/poster.jpg",
+        "tmdb/w1280/backdrop.jpg",
+        "tmdb/original/logo.svg",
+        "tmdb/w300/s1.jpg",
+        "tmdb/w300/s2.jpg",
+        "tmdb/w300/s3.jpg",
+        "tmdb/w300/s4.jpg",
+        "tmdb/w300/s5.jpg",
+        "tmdb/w300/s6.jpg",
+    ] {
+        assert!(
+            warmed.contains(&expected.to_string()),
+            "missing {expected} in {warmed:?}"
+        );
+    }
+    assert!(!warmed.contains(&"tmdb/w300/s7.jpg".to_string()));
+
+    gw_server.abort();
+    upstream_server.abort();
+}
+
+#[tokio::test]
+async fn season_warmer_prefills_detail_cache_and_warms_logo_and_first_6_stills() {
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    let warmed_requests: StdArc<StdMutex<Vec<String>>> = StdArc::new(StdMutex::new(Vec::new()));
+    let warmed_log = StdArc::clone(&warmed_requests);
+
+    let mock_upstream = Router::new()
+        .route(
+            "/dandan/public/season",
+            get(|| async {
+                axum::Json(json!({
+                    "success": true,
+                    "bangumiList": [{
+                        "animeId": 20002,
+                        "animeTitle": "预热详情番",
+                        "summary": "dandan summary",
+                        "isRestricted": false
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/dandan/public/details/20002",
+            get(|| async {
+                axum::Json(json!({
+                    "success": true,
+                    "bangumi": {
+                        "animeId": 20002,
+                        "animeTitle": "预热详情番",
+                        "type": "tvseries",
+                        "summary": "详细简介",
+                        "titles": [],
+                        "seasons": [{"airDate": "2026-10-05"}],
+                        "episodes": [],
+                        "onlineDatabases": [{"name": "TMDB", "url": "https://www.themoviedb.org/tv/99002"}]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/3/configuration",
+            get(|| async {
+                axum::Json(json!({
+                    "images": {
+                        "secure_base_url": "https://image.tmdb.org/t/p/",
+                        "poster_sizes": ["w342", "w500", "original"],
+                        "backdrop_sizes": ["w1280", "original"],
+                        "logo_sizes": ["w300", "w500", "original"],
+                        "still_sizes": ["w300", "original"]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/3/tv/99002",
+            get(|| async {
+                axum::Json(json!({
+                    "id": 99002,
+                    "name": "预热详情番",
+                    "original_language": "ja",
+                    "first_air_date": "2026-10-05",
+                    "overview": "简介",
+                    "seasons": [{
+                        "id": 99021,
+                        "season_number": 1,
+                        "name": "第 1 季",
+                        "air_date": "2026-10-05"
+                    }],
+                    "images": {
+                        "posters": [{"file_path": "/p2.jpg", "iso_639_1": "ja", "width": 1000}],
+                        "backdrops": [{"file_path": "/b2.jpg", "iso_639_1": null, "width": 1920}],
+                        "logos": [{"file_path": "/l2.png", "iso_639_1": "ja", "width": 500}]
+                    },
+                    "episode_groups": {"results": []},
+                    "season/1": {
+                        "id": 99021,
+                        "name": "第 1 季",
+                        "season_number": 1,
+                        "episodes": [
+                            {"id": 1, "name": "E1", "season_number": 1, "episode_number": 1, "still_path": "/ep1.jpg", "show_id": 99002},
+                            {"id": 2, "name": "E2", "season_number": 1, "episode_number": 2, "still_path": "/ep2.jpg", "show_id": 99002},
+                            {"id": 3, "name": "E3", "season_number": 1, "episode_number": 3, "still_path": "/ep3.jpg", "show_id": 99002},
+                            {"id": 4, "name": "E4", "season_number": 1, "episode_number": 4, "still_path": "/ep4.jpg", "show_id": 99002},
+                            {"id": 5, "name": "E5", "season_number": 1, "episode_number": 5, "still_path": "/ep5.jpg", "show_id": 99002},
+                            {"id": 6, "name": "E6", "season_number": 1, "episode_number": 6, "still_path": "/ep6.jpg", "show_id": 99002},
+                            {"id": 7, "name": "E7", "season_number": 1, "episode_number": 7, "still_path": "/ep7.jpg", "show_id": 99002}
+                        ]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/3/tv/99002/images",
+            get(|| async {
+                axum::Json(json!({
+                    "id": 99002,
+                    "posters": [{"file_path": "/p2.jpg", "iso_639_1": "ja", "width": 1000}],
+                    "backdrops": [{"file_path": "/b2.jpg", "iso_639_1": null, "width": 1920}],
+                    "logos": [{"file_path": "/l2.png", "iso_639_1": "ja", "width": 500}]
+                }))
+            }),
+        )
+        .route(
+            "/erika/img/{*rest}",
+            get(move |Path(rest): Path<String>| {
+                let warmed_log = StdArc::clone(&warmed_log);
+                async move {
+                    warmed_log.lock().unwrap().push(rest);
+                    "ok"
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, mock_upstream).await.unwrap();
+    });
+
+    let mut gateway = Gateway::new(
+        "secret".into(),
+        format!("http://{addr}/misaka"),
+        Store::in_memory(),
+    );
+    gateway.metadata = metadata::Metadata::new(
+        &format!("http://{addr}/3/"),
+        Some("tmdb-token".into()),
+        None,
+    )
+    .unwrap();
+    let gateway = Arc::new(gateway);
+
+    let client = reqwest::Client::new();
+    let ddp_base = format!("http://{addr}/dandan");
+    let bgm_base = format!("http://{addr}/_bgm_relay/api/");
+    let warm_base = format!("http://{addr}/erika/img/");
+
+    season::warm_once_with(
+        Arc::clone(&gateway),
+        &client,
+        &ddp_base,
+        "43.142.85.190",
+        &bgm_base,
+        Some(&warm_base),
+    )
+    .await;
+
+    assert!(
+        gateway
+            .store
+            .detail_entry("tv:99002:zh-CN:s=1:m=false", 6 * 3600)
+            .is_some()
+    );
+
+    for _ in 0..40 {
+        if warmed_requests.lock().unwrap().len() >= 10 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let warmed = warmed_requests.lock().unwrap().clone();
+    for expected in [
+        "tmdb/w500/l2.png",
+        "tmdb/w300/ep1.jpg",
+        "tmdb/w300/ep2.jpg",
+        "tmdb/w300/ep3.jpg",
+        "tmdb/w300/ep4.jpg",
+        "tmdb/w300/ep5.jpg",
+        "tmdb/w300/ep6.jpg",
+    ] {
+        assert!(
+            warmed.contains(&expected.to_string()),
+            "missing {expected} in {warmed:?}"
+        );
+    }
+    assert!(!warmed.contains(&"tmdb/w300/ep7.jpg".to_string()));
+
+    server.abort();
+}

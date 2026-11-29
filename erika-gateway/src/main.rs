@@ -75,7 +75,19 @@ async fn main() {
             .unwrap_or_else(|_| "http://127.0.0.1/dandanplay".into());
         let ddp_host =
             std::env::var("DANDANPLAY_PUBLIC_HOST").unwrap_or_else(|_| "43.142.85.190".into());
-        erika_gateway::season::spawn_warmer(gateway.clone(), ddp_base, ddp_host);
+        let bgm_api_base =
+            std::env::var("BGM_API_BASE_URL").unwrap_or_else(|_| "https://api.bgm.tv/".into());
+        let img_warm_base = std::env::var("IMG_WARM_BASE_URL")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        erika_gateway::season::spawn_warmer(
+            gateway.clone(),
+            ddp_base,
+            ddp_host,
+            bgm_api_base,
+            img_warm_base,
+        );
     }
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

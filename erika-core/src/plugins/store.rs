@@ -336,7 +336,10 @@ pub fn install(listing: &Listing) -> Result<Pack, String> {
             let script = if pack.main.is_empty() {
                 None
             } else {
-                Some(resource(&format!("{address}/{}", pack.main), Resource::Script)?)
+                Some(resource(
+                    &format!("{address}/{}", pack.main),
+                    Resource::Script,
+                )?)
             };
             let image = match &pack.image {
                 Some(image) => Some(resource(&format!("{address}/{image}"), Resource::Image)?),
@@ -693,7 +696,8 @@ mod tests {
                 {"id": "lite", "name": "轻度", "group": "CRT 滤镜", "file": "shaders/lite.glsl"}
             ]
         }"#;
-        let valid_shader = "//!HOOK MAIN\n//!BIND HOOKED\nvec4 hook() { return HOOKED_tex(HOOKED_pos); }\n";
+        let valid_shader =
+            "//!HOOK MAIN\n//!BIND HOOKED\nvec4 hook() { return HOOKED_tex(HOOKED_pos); }\n";
         let pack = unpack_into(
             &root,
             &package(&[
@@ -712,7 +716,10 @@ mod tests {
             &root,
             &package(&[
                 ("pack.json", pack_json),
-                ("shaders/lite.glsl", "//!HOOK MAIN\nvec4 hook() { broken syntax"),
+                (
+                    "shaders/lite.glsl",
+                    "//!HOOK MAIN\nvec4 hook() { broken syntax",
+                ),
             ]),
         );
         assert!(broken.is_err());

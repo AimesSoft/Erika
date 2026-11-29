@@ -104,7 +104,9 @@ pub(super) fn cached_season_meta(
     (
         clean(format!("bangumi.title_ja.{subject}")),
         clean(format!("bangumi.title_cn.{subject}")),
-        clean(format!("bangumi.cover.{subject}")).filter(|u| u.starts_with("https://")),
+        clean(format!("bangumi.cover.{subject}"))
+            .filter(|u| u.starts_with("https://"))
+            .map(|u| erika_catalog::artwork::accelerate_bangumi_image(&u)),
     )
 }
 pub(super) fn save_bangumi_subject(
@@ -379,7 +381,9 @@ impl AnimeEngine {
             .map(|r| anime::Review {
                 id: r.id.clone(),
                 author: r.author.clone(),
-                avatar: MediaSource::new(&r.avatar),
+                avatar: MediaSource::new(erika_catalog::artwork::accelerate_bangumi_image(
+                    &r.avatar,
+                )),
                 text: r.text.clone(),
                 rating: r.rating,
                 updated: r

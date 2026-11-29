@@ -10,6 +10,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 const SOURCE_CACHE: &str = "anime.tmdb.sources.v3";
 const SOURCE_TTL: i64 = 24 * 60 * 60;
+const DETAIL_FRESH_TTL: i64 = 6 * 3600;
+const PREFETCH_CONCURRENCY: usize = 2;
+const PREFETCH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const MAX_SOURCES: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SourceWork {
@@ -36,6 +39,8 @@ pub(super) struct Runtime {
     bundling: bool,
     bundle_generation: Option<u64>,
     warmed_bangumi: HashSet<i64>,
+    prefetching: HashSet<String>,
+    prefetched_at: HashMap<String, std::time::Instant>,
     #[cfg(test)]
     pub network_disabled: bool,
 }
@@ -96,6 +101,13 @@ pub(super) enum Finished {
         result: erika_catalog::Result<(tmdb::Work, Option<tmdb::Season>)>,
         candidates: Candidates,
     },
+    Prefetch {
+        media_key: String,
+        work_id: MediaId,
+        expected_ref: ProviderRef,
+        merge_seasons: bool,
+        result: erika_catalog::Result<(tmdb::Work, Option<tmdb::Season>)>,
+    },
     Search {
         answer: bern::prelude::Answer<anime::SearchResults>,
         result: erika_catalog::Result<Vec<MediaNode>>,
@@ -122,6 +134,16 @@ fn source_ref(id: i64) -> Option<ProviderRef> {
 }
 pub(super) fn source_key(id: i64) -> String {
     format!("source:{id}")
+}
+
+pub(super) fn detail_fresh_key(
+    media_id: &MediaId,
+    season: Option<u32>,
+    merge_seasons: bool,
+) -> String {
+    let season_part = season.map_or_else(|| "all".to_string(), |s| s.to_string());
+    let merge_part = if merge_seasons { "1" } else { "0" };
+    format!("detail.fresh.{}.{season_part}.{merge_part}", media_id.0)
 }
 fn normalize_sources(mut sources: Vec<SourceWork>) -> Vec<SourceWork> {
     let now = erika_store::now();
@@ -363,11 +385,11 @@ impl AnimeEngine {
                             })
                             .unwrap_or_else(|| format!("{} 第 {n} 季", node.title));
                         let poster = if let Some(p) = season_node.artwork.poster.as_ref() {
-                            images.url(Some(p), 780)
+                            images.url(Some(p), 342)
                         } else if let Some(cover) = bgm_cover {
                             cover
                         } else {
-                            images.url(node.artwork.poster.as_ref(), 780)
+                            images.url(node.artwork.poster.as_ref(), 342)
                         };
                         (title, poster)
                     } else {
@@ -375,7 +397,7 @@ impl AnimeEngine {
                             .as_ref()
                             .and_then(|s| s.artwork.poster.as_ref())
                             .or(node.artwork.poster.as_ref());
-                        (node.title.clone(), images.url(poster_ref, 780))
+                        (node.title.clone(), images.url(poster_ref, 342))
                     };
                     Some((key, (node.id.0, title, poster)))
                 })
@@ -547,7 +569,101 @@ impl AnimeEngine {
             });
         }
     }
-    pub(super) fn refresh_metadata(&mut self) {
+    pub(super) fn is_detail_fresh(
+        &self,
+        work_id: &MediaId,
+        season: Option<u32>,
+        merge_seasons: bool,
+    ) -> bool {
+        let key = detail_fresh_key(work_id, season, merge_seasons);
+        let ts = self
+            .db
+            .setting(&key)
+            .and_then(|v| v.parse::<i64>().ok())
+            .or_else(|| {
+                (merge_seasons && season.is_some())
+                    .then(|| {
+                        self.db
+                            .setting(&detail_fresh_key(work_id, None, true))
+                            .and_then(|v| v.parse::<i64>().ok())
+                    })
+                    .flatten()
+            });
+        let Some(ts) = ts else {
+            return false;
+        };
+        let now = erika_store::now();
+        if ts < 0 || ts > now || now - ts >= DETAIL_FRESH_TTL {
+            return false;
+        }
+        let Ok(Some(node)) = self.db.catalog_node(work_id) else {
+            return false;
+        };
+        if node.reference.is_none() {
+            return false;
+        }
+        if node.kind == Kind::Tv {
+            let Ok(children) = self.db.catalog_children(work_id) else {
+                return false;
+            };
+            let seasons: Vec<&MediaNode> =
+                children.iter().filter(|n| n.kind == Kind::Season).collect();
+            let season_exists = match season {
+                Some(num) => seasons.iter().any(|s| s.season_number == Some(num)),
+                None => !seasons.is_empty() || children.iter().any(|n| n.kind.playable()),
+            };
+            if !season_exists {
+                return false;
+            }
+            if merge_seasons {
+                let regular: Vec<&MediaNode> = seasons
+                    .into_iter()
+                    .filter(|s| s.season_number.is_some_and(|n| n > 0))
+                    .collect();
+                if regular.len() > 1 {
+                    let populated = regular
+                        .iter()
+                        .filter(|s| {
+                            self.db
+                                .catalog_children(&s.id)
+                                .is_ok_and(|eps| !eps.is_empty())
+                        })
+                        .count();
+                    if populated <= 1 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn mark_detail_fresh(
+        &self,
+        work_id: &MediaId,
+        work: &tmdb::Work,
+        season: Option<&tmdb::Season>,
+        merge_seasons: bool,
+    ) {
+        let now = erika_store::now().to_string();
+        let season_number = season.and_then(|s| s.node.season_number);
+        self.db.set_setting(
+            &detail_fresh_key(work_id, season_number, merge_seasons),
+            Some(&now),
+        );
+        if merge_seasons && work.node.kind == Kind::Tv {
+            self.db
+                .set_setting(&detail_fresh_key(work_id, None, true), Some(&now));
+            for split in &work.split_seasons {
+                self.db.set_setting(
+                    &detail_fresh_key(work_id, split.node.season_number, true),
+                    Some(&now),
+                );
+            }
+        }
+    }
+
+    pub(super) fn refresh_metadata(&mut self, force: bool) {
         self.metadata.cancel_opened();
         self.state.details_loading = false;
         self.state.details_failed = false;
@@ -590,6 +706,13 @@ impl AnimeEngine {
             .find(|s| s.id == self.state.selected_season)
             .and_then(|s| u32::try_from(s.number).ok());
         let merge_seasons = self.db.setting("merge_seasons").as_deref() == Some("true");
+        if !force
+            && source.is_none()
+            && reference.is_some()
+            && self.is_detail_fresh(&MediaId(opened.clone()), selected, merge_seasons)
+        {
+            return;
+        }
         let selection = self.metadata.selection;
         let from_calendar = calendar.is_some();
         self.state.details_loading = true;
@@ -598,68 +721,68 @@ impl AnimeEngine {
         erika_catalog::client::spawn(async move {
             let mut candidates = Candidates::default();
             let result = async {
-                let mut work = match (reference, source) {
+                match (reference, source) {
                     (known, Some((id, title))) => {
-                        let (work, found) = resolve_source(&client, id, &title, known).await?;
+                        let (mut work, found) = resolve_source(&client, id, &title, known).await?;
                         candidates = found;
-                        work
+                        let number = pick_season_number(
+                            &work,
+                            selected,
+                            from_calendar,
+                            candidates.season.as_ref(),
+                        );
+                        let season = if work.node.kind == Kind::Tv {
+                            let regular_count = work
+                                .seasons
+                                .iter()
+                                .filter(|s| s.season_number.is_some_and(|n| n > 0))
+                                .count();
+                            if merge_seasons && work.split_seasons.is_empty() && regular_count > 1 {
+                                if let Some(work_ref) = work.node.reference.clone() {
+                                    let bundle = client.detail(&work_ref, number, true).await?;
+                                    work = bundle.work;
+                                    bundle.season.or_else(|| {
+                                        number.and_then(|n| {
+                                            work.split_seasons
+                                                .iter()
+                                                .find(|s| s.node.season_number == Some(n))
+                                                .cloned()
+                                        })
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                let existing = number.and_then(|n| {
+                                    work.split_seasons
+                                        .iter()
+                                        .find(|s| s.node.season_number == Some(n))
+                                        .cloned()
+                                });
+                                match (existing, number) {
+                                    (Some(s), _) => Some(s),
+                                    (None, Some(n)) => Some(client.season(&work, n).await?),
+                                    (None, None) => None,
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        Ok((work, season))
                     }
                     (Some(reference), None) => {
-                        client.with_artwork(client.work(&reference).await?).await
+                        fetch_detail_bundle(
+                            &client,
+                            &reference,
+                            selected,
+                            merge_seasons,
+                            from_calendar,
+                            None,
+                        )
+                        .await
                     }
-                    (None, None) => return Err(erika_catalog::Error::invalid("作品不存在")),
-                };
-                let regular_numbers: Vec<u32> = work
-                    .seasons
-                    .iter()
-                    .filter_map(|s| s.season_number.filter(|n| *n > 0))
-                    .collect();
-                // A show on this season's calendar is airing the season its
-                // own dates point at, else the newest one.
-                let airing = from_calendar
-                    .then(|| {
-                        candidates
-                            .season
-                            .as_ref()
-                            .and_then(|r| {
-                                work.seasons
-                                    .iter()
-                                    .find(|s| s.reference.as_ref() == Some(r))
-                            })
-                            .or_else(|| {
-                                work.seasons
-                                    .iter()
-                                    .filter(|s| {
-                                        s.season_number.is_some_and(|n| n > 0) && !s.date.is_empty()
-                                    })
-                                    .max_by(|a, b| a.date.cmp(&b.date))
-                            })
-                            .and_then(|s| s.season_number)
-                    })
-                    .flatten();
-                let number = selected
-                    .or(airing)
-                    .or_else(|| regular_numbers.iter().copied().min())
-                    .or_else(|| work.seasons.first().and_then(|s| s.season_number));
-                let season = match number {
-                    Some(n) if work.node.kind == Kind::Tv => Some(client.season(&work, n).await?),
-                    _ => None,
-                };
-                if merge_seasons
-                    && work.node.kind == Kind::Tv
-                    && work.split_seasons.is_empty()
-                    && regular_numbers.len() > 1
-                {
-                    for n in regular_numbers.into_iter().take(12) {
-                        if Some(n) == number {
-                            continue;
-                        }
-                        if let Ok(extra) = client.season(&work, n).await {
-                            work.split_seasons.push(extra);
-                        }
-                    }
+                    (None, None) => Err(erika_catalog::Error::invalid("作品不存在")),
                 }
-                Ok((work, season))
             }
             .await;
             deliver(Finished::Detail {
@@ -668,6 +791,120 @@ impl AnimeEngine {
                 previous,
                 result,
                 candidates,
+            });
+        });
+    }
+
+    pub(super) fn prefetch_metadata(&mut self, id: &str) {
+        if id.is_empty() || !self.metadata.network_enabled() {
+            return;
+        }
+        self.restore_metadata();
+        let resolved = self
+            .resolved_source(id)
+            .map(|m| m.0)
+            .unwrap_or_else(|| id.to_string());
+        let (work_id, explicit_season) = if let Ok(parsed) = MediaId::parse(&resolved)
+            && let Ok(Some(node)) = self.db.catalog_node(&parsed)
+            && node.kind == Kind::Season
+        {
+            (node.root, node.season_number)
+        } else {
+            let Ok(parsed) = MediaId::parse(&resolved) else {
+                return;
+            };
+            (parsed, None)
+        };
+        if work_id.0 == self.state.opened {
+            return;
+        }
+        let Some(work_node) = self
+            .db
+            .catalog_node(&work_id)
+            .ok()
+            .flatten()
+            .filter(|n| n.kind.work())
+        else {
+            return;
+        };
+        let Some(reference) = work_node
+            .reference
+            .filter(|r| r.provider == Provider::Tmdb && matches!(r.kind, Kind::Tv | Kind::Movie))
+        else {
+            return;
+        };
+        let from_calendar = self.on_calendar(&work_node.id);
+        let season_hint = if reference.kind == Kind::Movie {
+            None
+        } else if explicit_season.is_some() {
+            explicit_season
+        } else {
+            let children: Vec<MediaNode> = self
+                .db
+                .catalog_children(&work_node.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|n| n.kind == Kind::Season)
+                .collect();
+            if from_calendar {
+                self.calendar_season(&work_node.id, &children)
+                    .and_then(|s| s.season_number)
+            } else {
+                children
+                    .iter()
+                    .filter_map(|s| s.season_number.filter(|n| *n > 0))
+                    .min()
+                    .or_else(|| children.iter().filter_map(|s| s.season_number).min())
+            }
+        };
+        let merge_seasons = self.db.setting("merge_seasons").as_deref() == Some("true");
+        if self.is_detail_fresh(&work_node.id, season_hint, merge_seasons) {
+            return;
+        }
+        let media_key = detail_fresh_key(&work_node.id, season_hint, merge_seasons);
+        if self.metadata.prefetching.len() >= PREFETCH_CONCURRENCY
+            || self.metadata.prefetching.contains(&media_key)
+        {
+            return;
+        }
+        let now_instant = std::time::Instant::now();
+        if self
+            .metadata
+            .prefetched_at
+            .get(&media_key)
+            .is_some_and(|at| now_instant.saturating_duration_since(*at) < PREFETCH_COOLDOWN)
+        {
+            return;
+        }
+        if self.metadata.prefetched_at.len() > 256 {
+            self.metadata
+                .prefetched_at
+                .retain(|_, at| now_instant.saturating_duration_since(*at) < PREFETCH_COOLDOWN);
+        }
+        self.metadata.prefetching.insert(media_key.clone());
+        self.metadata
+            .prefetched_at
+            .insert(media_key.clone(), now_instant);
+        let client = self.metadata.client();
+        let deliver = deliver_metadata(&self.inbox);
+        let expected_work = work_node.id;
+        let expected_ref = reference.clone();
+        erika_catalog::client::spawn(async move {
+            let result = fetch_detail_bundle(
+                &client,
+                &reference,
+                season_hint,
+                merge_seasons,
+                from_calendar,
+                None,
+            )
+            .await;
+            deliver(Finished::Prefetch {
+                media_key,
+                work_id: expected_work,
+                expected_ref,
+                merge_seasons,
+                result,
             });
         });
     }
@@ -748,6 +985,22 @@ impl AnimeEngine {
                                 .is_ok()
                         {
                             let _ = self.keep_candidates(&media, &candidates);
+                            if let Some(bgm) = &item.bangumi {
+                                let subject_info = erika_dandanplay::bangumi::Subject {
+                                    id: bgm.subject_id,
+                                    name: bgm.name.clone(),
+                                    name_cn: bgm.name_cn.clone(),
+                                    image_url: bgm.image_url.clone(),
+                                    rating: bgm.rating,
+                                    summary: bgm.summary.clone(),
+                                    ..Default::default()
+                                };
+                                reviews::save_bangumi_subject(
+                                    &self.db,
+                                    bgm.subject_id,
+                                    &subject_info,
+                                );
+                            }
                             changed = true;
                         }
                     }
@@ -858,6 +1111,9 @@ impl AnimeEngine {
                                 )?;
                                 self.keep_candidates(&saved.0, &candidates)?;
                             }
+                            let merge_seasons =
+                                self.db.setting("merge_seasons").as_deref() == Some("true");
+                            self.mark_detail_fresh(&saved.0, &work, season.as_ref(), merge_seasons);
                             Ok(saved)
                         });
                 match result {
@@ -883,6 +1139,44 @@ impl AnimeEngine {
                     Err(e) => {
                         self.state.details_failed = true;
                         self.state.details_error = e.message;
+                    }
+                }
+            }
+            Finished::Prefetch {
+                media_key,
+                work_id,
+                expected_ref,
+                merge_seasons,
+                result,
+            } => {
+                self.metadata.prefetching.remove(&media_key);
+                if let Ok((work, season)) = result {
+                    let current_ref = self
+                        .db
+                        .catalog_node(&work_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|n| n.reference);
+                    if current_ref.as_ref() != Some(&expected_ref)
+                        || work.node.reference.as_ref() != Some(&expected_ref)
+                    {
+                        return;
+                    }
+                    if let Ok((saved_work, saved_season)) =
+                        self.save_metadata(&work, season.as_ref())
+                    {
+                        self.mark_detail_fresh(&saved_work, &work, season.as_ref(), merge_seasons);
+                        if self.state.opened == saved_work.0 {
+                            if self.state.selected_season.is_empty()
+                                && let Some(s) = saved_season
+                            {
+                                self.state.selected_season = s.0;
+                            }
+                            self.state.details_loading = false;
+                            self.state.details_failed = false;
+                            self.state.details_error.clear();
+                            self.show_opened();
+                        }
                     }
                 }
             }
@@ -928,18 +1222,22 @@ impl AnimeEngine {
         if targets.is_empty() {
             return;
         }
-        let deliver = deliver_metadata(&self.inbox);
-        erika_catalog::client::spawn(async move {
-            let mut rows = Vec::new();
-            for subject in targets {
-                if let Ok(info) = erika_dandanplay::bangumi::subject(subject).await {
-                    rows.push((subject, info));
+        let chunk_size = targets.len().div_ceil(4);
+        for chunk in targets.chunks(chunk_size) {
+            let chunk = chunk.to_vec();
+            let deliver = deliver_metadata(&self.inbox);
+            erika_catalog::client::spawn(async move {
+                let mut rows = Vec::new();
+                for subject in chunk {
+                    if let Ok(info) = erika_dandanplay::bangumi::subject(subject).await {
+                        rows.push((subject, info));
+                    }
                 }
-            }
-            if !rows.is_empty() {
-                deliver(Finished::BangumiMeta(rows));
-            }
-        });
+                if !rows.is_empty() {
+                    deliver(Finished::BangumiMeta(rows));
+                }
+            });
+        }
     }
 
     /// Record the calendar's own subjects on the season they air as (the work
@@ -1181,6 +1479,80 @@ impl AnimeEngine {
             }
         });
     }
+}
+
+fn pick_season_number(
+    work: &tmdb::Work,
+    selected: Option<u32>,
+    from_calendar: bool,
+    candidate_season: Option<&ProviderRef>,
+) -> Option<u32> {
+    let regular_numbers: Vec<u32> = work
+        .seasons
+        .iter()
+        .filter_map(|s| s.season_number.filter(|n| *n > 0))
+        .collect();
+    // A show on this season's calendar is airing the season its
+    // own dates point at, else the newest one.
+    let airing = from_calendar
+        .then(|| {
+            candidate_season
+                .and_then(|r| {
+                    work.seasons
+                        .iter()
+                        .find(|s| s.reference.as_ref() == Some(r))
+                })
+                .or_else(|| {
+                    work.seasons
+                        .iter()
+                        .filter(|s| s.season_number.is_some_and(|n| n > 0) && !s.date.is_empty())
+                        .max_by(|a, b| a.date.cmp(&b.date))
+                })
+                .and_then(|s| s.season_number)
+        })
+        .flatten();
+    selected
+        .or(airing)
+        .or_else(|| regular_numbers.iter().copied().min())
+        .or_else(|| work.seasons.first().and_then(|s| s.season_number))
+}
+
+async fn fetch_detail_bundle(
+    client: &Client,
+    reference: &ProviderRef,
+    selected: Option<u32>,
+    merge_seasons: bool,
+    from_calendar: bool,
+    candidate_season: Option<&ProviderRef>,
+) -> erika_catalog::Result<(tmdb::Work, Option<tmdb::Season>)> {
+    let requested_season = if reference.kind == Kind::Tv {
+        selected
+    } else {
+        None
+    };
+    let bundle = client
+        .detail(reference, requested_season, merge_seasons)
+        .await?;
+    let work = bundle.work;
+    if work.node.kind != Kind::Tv {
+        return Ok((work, None));
+    }
+    if let Some(season) = bundle.season {
+        return Ok((work, Some(season)));
+    }
+    let number = pick_season_number(&work, selected, from_calendar, candidate_season);
+    let mut season = number.and_then(|n| {
+        work.split_seasons
+            .iter()
+            .find(|s| s.node.season_number == Some(n))
+            .cloned()
+    });
+    if season.is_none()
+        && let Some(n) = number
+    {
+        season = Some(client.season(&work, n).await?);
+    }
+    Ok((work, season))
 }
 
 async fn resolve_source(

@@ -3,24 +3,38 @@
 //! artwork, airing seasons and Bangumi/dandanplay subject links so clients
 //! hydrate the entire calendar in a single request instead of hundreds.
 
-use crate::Gateway;
+use crate::{
+    Gateway,
+    metadata::{DETAIL_CACHE_TTL_SECS, Metadata},
+};
 use base64::Engine as _;
 use erika_catalog::{
     Kind, MediaNode, Provider, ProviderRef,
     artwork::{self, Artwork, ArtworkKind, ImageConfiguration},
     names::{NameHints, sequel_base},
     resolve::{accept_search, earliest_premiere, parse_ymd},
-    tmdb::{SearchPage, SeasonBundle, SeasonBundleItem, Work, parse_search, parse_work},
+    tmdb::{
+        SearchPage, SeasonBundle, SeasonBundleBangumi, SeasonBundleItem, Work, parse_search,
+        parse_work,
+    },
 };
 use serde::Deserialize;
 use sha2::Digest as _;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LANGUAGE: &str = "zh-CN";
 const HIT_TTL_SECS: i64 = 24 * 3600;
 const MISS_TTL_SECS: i64 = 4 * 3600;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2 * 3600);
+const DEFAULT_BGM_API_BASE: &str = "https://api.bgm.tv/";
+const RESOLVE_CONCURRENCY: usize = 6;
+const WARM_IMAGE_CONCURRENCY: usize = 4;
+const WARM_URL_CACHE_LIMIT: usize = 5000;
+
+static WARM_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(WARM_IMAGE_CONCURRENCY)));
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,7 +52,15 @@ struct PublicDetailsReply {
     bangumi: Option<erika_dandanplay::catalog::Details>,
 }
 
-pub fn spawn_warmer(gateway: Arc<Gateway>, dandanplay_base: String, dandanplay_host: String) {
+pub fn spawn_warmer(
+    gateway: Arc<Gateway>,
+    dandanplay_base: String,
+    dandanplay_host: String,
+    bgm_api_base: String,
+    img_warm_base: Option<String>,
+) {
+    gateway.metadata.set_store(gateway.store.clone());
+    gateway.metadata.set_img_warm_base(img_warm_base.clone());
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -47,8 +69,18 @@ pub fn spawn_warmer(gateway: Arc<Gateway>, dandanplay_base: String, dandanplay_h
             Ok(c) => c,
             Err(_) => return,
         };
+        let warmed = Arc::new(Mutex::new(HashSet::new()));
         loop {
-            warm_once(&gateway, &client, &dandanplay_base, &dandanplay_host).await;
+            warm_once_with_state(
+                Arc::clone(&gateway),
+                &client,
+                &dandanplay_base,
+                &dandanplay_host,
+                &bgm_api_base,
+                img_warm_base.as_deref(),
+                &warmed,
+            )
+            .await;
             tokio::time::sleep(REFRESH_INTERVAL).await;
         }
     });
@@ -90,46 +122,178 @@ pub async fn warm_once(
 
     let mut updated_since_publish = 0usize;
     for intro in &intros {
-        if let Some(existing) = gateway
-            .store
-            .season_entry(intro.anime_id, LANGUAGE, HIT_TTL_SECS)
-            && existing != "null"
-        {
+        if is_cached(gateway, intro.anime_id) {
             continue;
         }
-        if gateway
-            .store
-            .season_entry(intro.anime_id, LANGUAGE, MISS_TTL_SECS)
-            .as_deref()
-            == Some("null")
-        {
-            continue;
-        }
-        match resolve_entry(gateway, client, dandanplay_base, dandanplay_host, intro).await {
-            Some(item) if item.validate().is_ok() => {
-                if let Ok(json) = serde_json::to_string(&item) {
-                    gateway
-                        .store
-                        .save_season_entry(intro.anime_id, LANGUAGE, &json);
-                    updated_since_publish += 1;
-                }
-            }
-            _ => {
-                gateway
-                    .store
-                    .save_season_entry(intro.anime_id, LANGUAGE, "null");
-            }
+        let resolved = resolve_entry(
+            gateway,
+            client,
+            dandanplay_base,
+            dandanplay_host,
+            DEFAULT_BGM_API_BASE,
+            intro,
+        )
+        .await;
+        if store_resolved(gateway, intro.anime_id, resolved) {
+            updated_since_publish += 1;
         }
         if updated_since_publish >= 5 {
             publish_stored(gateway, &ids, images.clone());
             updated_since_publish = 0;
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
     }
     publish_stored(gateway, &ids, images);
 }
 
-fn publish_stored(gateway: &Gateway, ids: &[i64], images: Option<ImageConfiguration>) {
+pub async fn warm_once_with(
+    gateway: Arc<Gateway>,
+    client: &reqwest::Client,
+    dandanplay_base: &str,
+    dandanplay_host: &str,
+    bgm_api_base: &str,
+    img_warm_base: Option<&str>,
+) {
+    let warmed = Arc::new(Mutex::new(HashSet::new()));
+    warm_once_with_state(
+        gateway,
+        client,
+        dandanplay_base,
+        dandanplay_host,
+        bgm_api_base,
+        img_warm_base,
+        &warmed,
+    )
+    .await;
+}
+
+async fn warm_once_with_state(
+    gateway: Arc<Gateway>,
+    client: &reqwest::Client,
+    dandanplay_base: &str,
+    dandanplay_host: &str,
+    bgm_api_base: &str,
+    img_warm_base: Option<&str>,
+    warmed: &Arc<Mutex<HashSet<String>>>,
+) {
+    if !gateway.metadata.configured() {
+        return;
+    }
+    gateway.metadata.set_store(gateway.store.clone());
+    if let Some(base) = img_warm_base {
+        gateway.metadata.set_img_warm_base(Some(base.to_string()));
+    }
+    let Some(season_bytes) =
+        signed_get(client, dandanplay_base, dandanplay_host, "/public/season").await
+    else {
+        return;
+    };
+    let Ok(reply) = serde_json::from_slice::<PublicSeasonReply>(&season_bytes) else {
+        return;
+    };
+    if !reply.success || reply.bangumi_list.is_empty() {
+        return;
+    }
+    let intros: Vec<_> = reply
+        .bangumi_list
+        .into_iter()
+        .filter(|i| !i.is_restricted && i.anime_id > 0)
+        .collect();
+    let ids: Vec<i64> = intros.iter().map(|i| i.anime_id).collect();
+    let images = gateway
+        .metadata
+        .tmdb_data("tmdb/images/configuration", &[])
+        .await
+        .and_then(|v| ImageConfiguration::parse(&v).ok());
+
+    publish_and_warm(
+        &gateway,
+        client,
+        &ids,
+        images.clone(),
+        img_warm_base,
+        warmed,
+    );
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(RESOLVE_CONCURRENCY));
+    let mut set = tokio::task::JoinSet::new();
+    for intro in intros {
+        if is_cached(&gateway, intro.anime_id) {
+            continue;
+        }
+        let gw = Arc::clone(&gateway);
+        let client = client.clone();
+        let ddp_base = dandanplay_base.to_string();
+        let ddp_host = dandanplay_host.to_string();
+        let bgm_base = bgm_api_base.to_string();
+        let sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (intro.anime_id, None);
+            };
+            let resolved =
+                resolve_entry(&gw, &client, &ddp_base, &ddp_host, &bgm_base, &intro).await;
+            (intro.anime_id, resolved)
+        });
+    }
+
+    let mut updated_since_publish = 0usize;
+    while let Some(res) = set.join_next().await {
+        let Ok((anime_id, resolved)) = res else {
+            continue;
+        };
+        if store_resolved(&gateway, anime_id, resolved) {
+            updated_since_publish += 1;
+        }
+        if updated_since_publish >= 5 {
+            publish_and_warm(
+                &gateway,
+                client,
+                &ids,
+                images.clone(),
+                img_warm_base,
+                warmed,
+            );
+            updated_since_publish = 0;
+        }
+    }
+    let items = publish_and_warm(&gateway, client, &ids, images, img_warm_base, warmed);
+    prefill_season_details(&gateway, client, &items, img_warm_base, warmed).await;
+}
+
+fn is_cached(gateway: &Gateway, anime_id: i64) -> bool {
+    if let Some(existing) = gateway.store.season_entry(anime_id, LANGUAGE, HIT_TTL_SECS)
+        && existing != "null"
+    {
+        return true;
+    }
+    gateway
+        .store
+        .season_entry(anime_id, LANGUAGE, MISS_TTL_SECS)
+        .as_deref()
+        == Some("null")
+}
+
+fn store_resolved(gateway: &Gateway, anime_id: i64, resolved: Option<SeasonBundleItem>) -> bool {
+    match resolved {
+        Some(item) if item.validate().is_ok() => {
+            if let Ok(json) = serde_json::to_string(&item) {
+                gateway.store.save_season_entry(anime_id, LANGUAGE, &json);
+                return true;
+            }
+            false
+        }
+        _ => {
+            gateway.store.save_season_entry(anime_id, LANGUAGE, "null");
+            false
+        }
+    }
+}
+
+fn publish_stored(
+    gateway: &Gateway,
+    ids: &[i64],
+    images: Option<ImageConfiguration>,
+) -> Vec<SeasonBundleItem> {
     let items: Vec<SeasonBundleItem> = gateway
         .store
         .season_entries(ids, LANGUAGE)
@@ -137,9 +301,205 @@ fn publish_stored(gateway: &Gateway, ids: &[i64], images: Option<ImageConfigurat
         .filter_map(|raw| serde_json::from_str::<SeasonBundleItem>(&raw).ok())
         .filter(|item| item.validate().is_ok())
         .collect();
-    gateway
-        .metadata
-        .set_season_bundle(LANGUAGE, &SeasonBundle { images, items });
+    gateway.metadata.set_season_bundle(
+        LANGUAGE,
+        &SeasonBundle {
+            images,
+            items: items.clone(),
+        },
+    );
+    items
+}
+
+fn publish_and_warm(
+    gateway: &Gateway,
+    client: &reqwest::Client,
+    ids: &[i64],
+    images: Option<ImageConfiguration>,
+    img_warm_base: Option<&str>,
+    warmed: &Arc<Mutex<HashSet<String>>>,
+) -> Vec<SeasonBundleItem> {
+    let items = publish_stored(gateway, ids, images);
+    schedule_image_warm(client, &items, img_warm_base, warmed);
+    items
+}
+
+pub(crate) fn collect_warm_urls(items: &[SeasonBundleItem], img_warm_base: &str) -> Vec<String> {
+    let base = img_warm_base.trim_end_matches('/');
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_url = |url: String| {
+        if seen.insert(url.clone()) {
+            urls.push(url);
+        }
+    };
+    for item in items {
+        if let Some(poster) = &item.work.node.artwork.poster
+            && artwork::valid_path(&poster.file_path)
+        {
+            push_url(format!("{base}/tmdb/w342{}", poster.file_path));
+            push_url(format!("{base}/tmdb/w500{}", poster.file_path));
+        }
+        if let Some(season_ref) = &item.season
+            && let Some(season_node) = item
+                .work
+                .seasons
+                .iter()
+                .find(|s| s.reference.as_ref() == Some(season_ref))
+            && let Some(poster) = &season_node.artwork.poster
+            && artwork::valid_path(&poster.file_path)
+        {
+            push_url(format!("{base}/tmdb/w342{}", poster.file_path));
+            push_url(format!("{base}/tmdb/w500{}", poster.file_path));
+        }
+        if let Some(backdrop) = &item.work.node.artwork.backdrop
+            && artwork::valid_path(&backdrop.file_path)
+        {
+            push_url(format!("{base}/tmdb/w1280{}", backdrop.file_path));
+        }
+        if let Some(logo) = &item.work.node.artwork.logo
+            && artwork::valid_path(&logo.file_path)
+        {
+            let size = if logo.file_path.ends_with(".svg") {
+                "original"
+            } else {
+                "w500"
+            };
+            push_url(format!("{base}/tmdb/{size}{}", logo.file_path));
+        }
+        if let Some(bangumi) = &item.bangumi
+            && let Some(pic_path) = artwork::bangumi_pic_path(&bangumi.image_url)
+        {
+            push_url(format!("{base}/bgm{pic_path}"));
+        }
+    }
+    urls
+}
+
+fn schedule_image_warm(
+    client: &reqwest::Client,
+    items: &[SeasonBundleItem],
+    img_warm_base: Option<&str>,
+    warmed: &Arc<Mutex<HashSet<String>>>,
+) {
+    let Some(img_warm_base) = img_warm_base.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let candidates = collect_warm_urls(items, img_warm_base);
+    schedule_url_warm(client, candidates, warmed);
+}
+
+fn schedule_url_warm(
+    client: &reqwest::Client,
+    candidates: Vec<String>,
+    warmed: &Arc<Mutex<HashSet<String>>>,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let pending: Vec<String> = {
+        let mut guard = warmed.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= WARM_URL_CACHE_LIMIT {
+            guard.clear();
+        }
+        candidates
+            .into_iter()
+            .filter(|url| {
+                if guard.len() >= WARM_URL_CACHE_LIMIT {
+                    false
+                } else {
+                    guard.insert(url.clone())
+                }
+            })
+            .collect()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let client = client.clone();
+    let sem = Arc::clone(&WARM_SEMAPHORE);
+    tokio::spawn(async move {
+        let mut set = tokio::task::JoinSet::new();
+        for url in pending {
+            let client = client.clone();
+            let sem = Arc::clone(&sem);
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                let Ok(mut resp) = client
+                    .get(&url)
+                    .header(reqwest::header::HOST, "43.142.85.190")
+                    .send()
+                    .await
+                else {
+                    return;
+                };
+                while let Ok(Some(_)) = resp.chunk().await {}
+            });
+        }
+        while set.join_next().await.is_some() {}
+    });
+}
+
+async fn prefill_season_details(
+    gateway: &Arc<Gateway>,
+    client: &reqwest::Client,
+    items: &[SeasonBundleItem],
+    img_warm_base: Option<&str>,
+    warmed: &Arc<Mutex<HashSet<String>>>,
+) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let mut set = tokio::task::JoinSet::new();
+    for item in items {
+        let Some(reference) = item.work.node.reference.as_ref() else {
+            continue;
+        };
+        let Ok(id) = reference.id.parse::<u64>() else {
+            continue;
+        };
+        let season_no = if reference.kind == Kind::Tv {
+            item.season.as_ref().and_then(|sr| {
+                item.work
+                    .seasons
+                    .iter()
+                    .find(|s| s.reference.as_ref() == Some(sr))
+                    .and_then(|s| s.season_number)
+            })
+        } else {
+            None
+        };
+        let cache_key = Metadata::detail_cache_key(reference.kind, id, LANGUAGE, season_no, false);
+        if gateway
+            .store
+            .detail_entry(&cache_key, DETAIL_CACHE_TTL_SECS)
+            .is_some()
+        {
+            continue;
+        }
+        let gw = Arc::clone(gateway);
+        let kind = reference.kind;
+        let sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return None;
+            };
+            gw.metadata
+                .fetch_and_cache_detail(kind, id, LANGUAGE, season_no, false)
+                .await
+                .ok()
+                .map(|(bundle, _)| bundle)
+        });
+    }
+    let warm_base = img_warm_base.map(str::trim).filter(|s| !s.is_empty());
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(bundle)) = res
+            && let Some(base) = warm_base
+        {
+            let urls = Metadata::collect_detail_warm_urls(&bundle, base);
+            schedule_url_warm(client, urls, warmed);
+        }
+    }
 }
 
 async fn signed_get(
@@ -173,11 +533,77 @@ async fn signed_get(
     resp.bytes().await.ok().map(|b| b.to_vec())
 }
 
+struct BangumiSubject {
+    subject_id: i64,
+    name: String,
+    name_cn: String,
+    date: String,
+    image_url: String,
+    rating: f64,
+    summary: String,
+}
+
+async fn fetch_bangumi_subject(
+    client: &reqwest::Client,
+    bgm_api_base: &str,
+    subject_id: i64,
+) -> Option<BangumiSubject> {
+    if subject_id <= 0 {
+        return None;
+    }
+    let url = format!(
+        "{}/v0/subjects/{subject_id}",
+        bgm_api_base.trim_end_matches('/')
+    );
+    let ua = format!(
+        "AimesSoft/Erika/{} ({}) (https://github.com/AimesSoft/Erika)",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    );
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, ua)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    if body["id"].as_i64() != Some(subject_id) {
+        return None;
+    }
+    let text = |key: &str| body[key].as_str().unwrap_or_default().trim().to_string();
+    let image_url = ["large", "common", "medium", "small"]
+        .into_iter()
+        .filter_map(|key| body["images"][key].as_str())
+        .map(str::trim)
+        .find(|u| !u.is_empty())
+        .map(|u| u.replacen("http://", "https://", 1))
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .unwrap_or_default();
+    let rating = body["rating"]["score"]
+        .as_f64()
+        .filter(|n| n.is_finite() && (0.0..=10.0).contains(n))
+        .unwrap_or_default();
+    Some(BangumiSubject {
+        subject_id,
+        name: text("name"),
+        name_cn: text("name_cn"),
+        date: text("date"),
+        image_url,
+        rating,
+        summary: text("summary"),
+    })
+}
+
 async fn resolve_entry(
     gateway: &Gateway,
     client: &reqwest::Client,
     dandanplay_base: &str,
     dandanplay_host: &str,
+    bgm_api_base: &str,
     intro: &erika_dandanplay::Intro,
 ) -> Option<SeasonBundleItem> {
     let id_str = intro.anime_id.to_string();
@@ -199,13 +625,29 @@ async fn resolve_entry(
         kind: Kind::Subject,
         id: id_str,
     }];
-    if let Some(bgm) = details.bangumi_ref() {
+    let bgm_ref = details.bangumi_ref();
+    if let Some(bgm) = bgm_ref.clone() {
         subjects.push(bgm);
     }
+
+    let bgm_subject = match bgm_ref
+        .as_ref()
+        .filter(|r| !r.id.is_empty() && r.id.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|r| r.id.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+    {
+        Some(subject_id) => fetch_bangumi_subject(client, bgm_api_base, subject_id).await,
+        None => None,
+    };
 
     let mut titles = Vec::new();
     for t in std::iter::once(intro.anime_title.as_str())
         .chain(std::iter::once(details.anime_title.as_str()))
+        .chain(
+            bgm_subject
+                .iter()
+                .flat_map(|b| [b.name_cn.as_str(), b.name.as_str()]),
+        )
         .chain(details.titles.iter().map(|t| t.title.as_str()))
     {
         let trimmed = t.trim();
@@ -213,12 +655,20 @@ async fn resolve_entry(
             titles.push(trimmed.to_string());
         }
     }
-    let dates: Vec<String> = details
+    let mut dates: Vec<String> = details
         .seasons
         .iter()
         .filter_map(|s| s.air_date.clone())
         .chain(details.episodes.iter().filter_map(|e| e.air_date.clone()))
         .collect();
+    if let Some(bgm_date) = bgm_subject
+        .as_ref()
+        .map(|b| b.date.trim())
+        .filter(|d| !d.is_empty())
+        && !dates.iter().any(|d| d == bgm_date)
+    {
+        dates.push(bgm_date.to_string());
+    }
     let kind = match details.media_type.as_str() {
         "movie" | "jpmovie" => Some(Kind::Movie),
         "tvseries" | "web" | "tvspecial" | "jpdrama" => Some(Kind::Tv),
@@ -248,12 +698,21 @@ async fn resolve_entry(
     } else {
         intro.summary.clone()
     };
+    let bangumi = bgm_subject.map(|b| SeasonBundleBangumi {
+        subject_id: b.subject_id,
+        name: b.name,
+        name_cn: b.name_cn,
+        image_url: b.image_url,
+        rating: b.rating,
+        summary: b.summary,
+    });
     Some(SeasonBundleItem {
         anime_id: intro.anime_id,
         work,
         season,
         subjects,
         summary,
+        bangumi,
     })
 }
 

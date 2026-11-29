@@ -12,7 +12,7 @@
 
 use rusqlite::{Connection, params};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A file bound to an episode of the danmaku server.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,8 +38,9 @@ pub struct Voter {
     pub trusted: bool,
 }
 
+#[derive(Clone)]
 pub struct Store {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
 }
 
 const SCHEMA: &str = "
@@ -72,6 +73,12 @@ const SCHEMA: &str = "
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (anime_id, language)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS detail_cache (
+        cache_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_detail_cache_updated_at ON detail_cache(updated_at);
     -- The first version's table, from before votes; it was never filled.
     DROP TABLE IF EXISTS binding;
 ";
@@ -105,7 +112,7 @@ impl Store {
     fn ready(conn: Connection) -> rusqlite::Result<Store> {
         conn.execute_batch(SCHEMA)?;
         Ok(Store {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
         })
     }
 
@@ -323,5 +330,41 @@ impl Store {
             })
             .filter(|payload| payload != "null")
             .collect()
+    }
+
+    pub fn detail_entry(&self, cache_key: &str, max_age_secs: i64) -> Option<String> {
+        if max_age_secs < 0 {
+            return None;
+        }
+        let cutoff = now().saturating_sub(max_age_secs);
+        self.conn()
+            .query_row(
+                "SELECT payload FROM detail_cache WHERE cache_key = ?1 AND updated_at >= ?2",
+                params![cache_key, cutoff],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
+    pub fn save_detail_entry(&self, cache_key: &str, payload: &str) {
+        let conn = self.conn();
+        let updated = conn.execute(
+            "INSERT INTO detail_cache (cache_key, payload, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (cache_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
+            params![cache_key, payload, now()],
+        );
+        if updated.is_ok() {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM detail_cache", [], |row| row.get(0))
+                .unwrap_or(0);
+            if count > 2200 {
+                let _ = conn.execute(
+                    "DELETE FROM detail_cache WHERE cache_key NOT IN (
+                        SELECT cache_key FROM detail_cache ORDER BY updated_at DESC, rowid DESC LIMIT 2000
+                    )",
+                    [],
+                );
+            }
+        }
     }
 }

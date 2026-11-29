@@ -47,7 +47,12 @@ fn main() {
     let media = engine.state().opened.clone();
     assert!(erika_catalog::MediaId::parse(&media).is_ok());
     let poster = engine.state().show.poster.clone();
-    assert!(poster.url.starts_with("https://image.tmdb.org/"));
+    assert!(
+        poster
+            .url
+            .starts_with(erika_catalog::artwork::TMDB_IMAGE_PROXY_BASE)
+            || poster.url.starts_with("https://image.tmdb.org/")
+    );
     let mut bytes = Vec::new();
     ureq::get(&poster.url)
         .call()

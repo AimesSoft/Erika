@@ -186,7 +186,13 @@ fn files_progress_and_watched_state_use_canonical_episodes() {
             .show
             .poster
             .url
-            .starts_with("https://image.tmdb.org/")
+            .starts_with(erika_catalog::artwork::TMDB_IMAGE_PROXY_BASE)
+            || engine
+                .state
+                .show
+                .poster
+                .url
+                .starts_with("https://image.tmdb.org/")
     );
     assert_eq!(
         engine.resume(MediaId::new().0).unwrap_err().code,
@@ -672,4 +678,319 @@ fn split_seasons_open_by_season_and_merge_with_vertical_markers() {
     assert_eq!(engine.state.episodes[0].season_marker, "第 1 季");
     assert_eq!(engine.state.episodes[1].season_marker, "第 3 季");
     assert_eq!(engine.state.episodes[1].numeral, "S03E01");
+}
+
+fn spawn_detail_server(
+    responses: Vec<tmdb::DetailBundle>,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<Mutex<Vec<String>>>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let count_ref = Arc::clone(&count);
+    let paths_ref = Arc::clone(&paths);
+    let handle = std::thread::spawn(move || {
+        for bundle in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let line = req.lines().next().unwrap_or_default();
+            let path = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            paths_ref.lock().unwrap().push(path);
+            count_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = json!({
+                "schema_version": 1,
+                "data": bundle,
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (addr, count, paths, handle)
+}
+
+fn drain_inbox(engine: &mut AnimeEngine, min_items: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut processed = 0;
+    while processed < min_items && std::time::Instant::now() < deadline {
+        let pending = engine.inbox.lock().unwrap().len();
+        if pending > 0 {
+            processed += pending;
+            engine.take_done();
+            if processed >= min_items {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        processed >= min_items,
+        "expected {min_items} inbox items, got {processed}"
+    );
+}
+
+#[test]
+fn detail_freshness_skips_within_six_hours_and_force_refresh_fetches_1_rtt() {
+    let mut engine = engine();
+    let (work, special, regular) = series(&engine, 2);
+    let bundle_s1 = tmdb::DetailBundle {
+        work: work.clone(),
+        season: Some(regular.clone()),
+    };
+    let mut refreshed_work = work.clone();
+    refreshed_work.node.overview = "1-RTT 刷新后的简介".into();
+    let bundle_s1_force = tmdb::DetailBundle {
+        work: refreshed_work,
+        season: Some(regular),
+    };
+    let bundle_s0 = tmdb::DetailBundle {
+        work: work.clone(),
+        season: Some(special.clone()),
+    };
+    let (addr, hits, paths, handle) =
+        spawn_detail_server(vec![bundle_s1, bundle_s1_force, bundle_s0]);
+    engine.metadata.network_disabled = false;
+    engine.metadata.client =
+        Some(erika_catalog::Client::new(&format!("http://{addr}/"), "zh-CN").unwrap());
+
+    // First open: no fresh timestamp yet -> triggers 1-RTT detail request.
+    engine.open(work.node.id.0.clone()).unwrap();
+    assert!(engine.state.details_loading);
+    drain_inbox(&mut engine, 1);
+    assert!(!engine.state.details_loading);
+    assert!(!engine.state.details_failed);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let fresh_key = metadata::detail_fresh_key(&work.node.id, Some(1), false);
+    assert!(engine.db.setting(&fresh_key).is_some());
+
+    // Reopen within 6 hours (force = false): skipped with zero network request.
+    engine.close().unwrap();
+    engine.open(work.node.id.0.clone()).unwrap();
+    assert!(!engine.state.details_loading);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Manual refresh (force = true): bypasses freshness and sends 1-RTT detail request.
+    engine.refresh_details().unwrap();
+    assert!(engine.state.details_loading);
+    drain_inbox(&mut engine, 1);
+    assert!(!engine.state.details_loading);
+    assert_eq!(engine.state.show.summary, "1-RTT 刷新后的简介");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Switching to an unfetched season (S00) sends a request for season 0.
+    engine.select_season(special.node.id.0.clone()).unwrap();
+    assert!(engine.state.details_loading);
+    drain_inbox(&mut engine, 1);
+    assert!(!engine.state.details_loading);
+    assert!(
+        engine
+            .db
+            .setting(&metadata::detail_fresh_key(&work.node.id, Some(0), false))
+            .is_some()
+    );
+
+    // Expired timestamp (> 6h) is no longer fresh.
+    let expired = (erika_store::now() - 6 * 3600 - 1).to_string();
+    engine.db.set_setting(&fresh_key, Some(&expired));
+    assert!(!engine.is_detail_fresh(&work.node.id, Some(1), false));
+
+    // Unsplit multi-season TV work under merge_seasons is not considered fresh.
+    let multi = tmdb::parse_work(
+        Kind::Tv,
+        404,
+        &json!({
+            "id": 404,
+            "name": "多季番",
+            "seasons": [
+                {"id": 4041, "season_number": 1, "name": "第 1 季"},
+                {"id": 4042, "season_number": 2, "name": "第 2 季"}
+            ]
+        }),
+    )
+    .unwrap();
+    let multi_s1 = tmdb::parse_season(
+        &multi,
+        1,
+        &json!({"id":4041,"season_number":1,"name":"第 1 季","episodes":[{"id":40411,"season_number":1,"episode_number":1,"name":"E1"}]}),
+    )
+    .unwrap();
+    let mut multi_nodes = vec![multi.node.clone()];
+    multi_nodes.extend(multi.seasons.clone());
+    multi_nodes.extend(multi_s1.episodes.clone());
+    engine.db.catalog_save_nodes(&multi_nodes).unwrap();
+    engine.db.set_setting(
+        &metadata::detail_fresh_key(&multi.node.id, Some(1), true),
+        Some(&erika_store::now().to_string()),
+    );
+    assert!(!engine.is_detail_fresh(&multi.node.id, Some(1), true));
+
+    handle.join().unwrap();
+    let recorded = paths.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[0].starts_with("/detail/tv/42?"));
+    assert!(recorded[0].contains("season=1"));
+    assert!(recorded[2].contains("season=0"));
+}
+
+#[test]
+fn prefetch_updates_sqlite_silently_and_deduplicates() {
+    let mut engine = engine();
+    let (opened_work, _, _) = series(&engine, 1);
+    engine.db.set_setting(
+        &metadata::detail_fresh_key(&opened_work.node.id, Some(1), false),
+        Some(&erika_store::now().to_string()),
+    );
+
+    let stub_work = tmdb::parse_work(
+        Kind::Tv,
+        100,
+        &json!({
+            "id": 100,
+            "name": "预取番剧",
+            "overview": "旧简介",
+            "seasons": [{"id": 1001, "season_number": 1, "name": "第 1 季"}]
+        }),
+    )
+    .unwrap();
+    let mut stub_nodes = vec![stub_work.node.clone()];
+    stub_nodes.extend(stub_work.seasons.clone());
+    engine.db.catalog_save_nodes(&stub_nodes).unwrap();
+
+    let mut full_work = stub_work.clone();
+    full_work.node.overview = "预取后的详细简介".into();
+    let full_season = tmdb::parse_season(
+        &full_work,
+        1,
+        &json!({
+            "id": 1001,
+            "season_number": 1,
+            "name": "第 1 季",
+            "episodes": [{"id": 10011, "season_number": 1, "episode_number": 1, "name": "第一话"}]
+        }),
+    )
+    .unwrap();
+
+    let (addr, hits, _, handle) = spawn_detail_server(vec![tmdb::DetailBundle {
+        work: full_work.clone(),
+        season: Some(full_season.clone()),
+    }]);
+    engine.metadata.network_disabled = false;
+    engine.metadata.client =
+        Some(erika_catalog::Client::new(&format!("http://{addr}/"), "zh-CN").unwrap());
+
+    // Open a different show first, then prefetch `stub_work`.
+    engine.open(opened_work.node.id.0.clone()).unwrap();
+    assert_eq!(engine.state.opened, opened_work.node.id.0);
+    assert!(!engine.state.details_loading);
+
+    engine.prefetch(stub_work.node.id.0.clone()).unwrap();
+    // Prefetch must not change currently opened show or loading flag.
+    assert_eq!(engine.state.opened, opened_work.node.id.0);
+    assert!(!engine.state.details_loading);
+    assert_eq!(engine.state.show.title, "旅途");
+
+    drain_inbox(&mut engine, 1);
+    assert_eq!(engine.state.opened, opened_work.node.id.0);
+    assert!(!engine.state.details_loading);
+    assert!(!engine.state.details_failed);
+    assert_eq!(engine.state.show.title, "旅途");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // SQLite is updated and freshness timestamp is recorded.
+    assert_eq!(
+        engine
+            .db
+            .catalog_node(&stub_work.node.id)
+            .unwrap()
+            .unwrap()
+            .overview,
+        "预取后的详细简介"
+    );
+    assert!(
+        engine
+            .db
+            .setting(&metadata::detail_fresh_key(
+                &stub_work.node.id,
+                Some(1),
+                false
+            ))
+            .is_some()
+    );
+
+    // Repeated prefetch is deduplicated; opening the prefetched show skips network.
+    engine.prefetch(stub_work.node.id.0.clone()).unwrap();
+    engine.open(stub_work.node.id.0.clone()).unwrap();
+    assert!(!engine.state.details_loading);
+    assert_eq!(engine.state.show.summary, "预取后的详细简介");
+    assert_eq!(engine.state.episodes.len(), 1);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    handle.join().unwrap();
+}
+
+#[test]
+fn prefetch_refreshes_opened_view_only_when_user_already_opened_same_show() {
+    let mut engine = engine();
+    let stub = tmdb::parse_work(
+        Kind::Tv,
+        200,
+        &json!({
+            "id": 200,
+            "name": "竞态番剧",
+            "overview": "旧简介",
+            "seasons": [{"id": 2001, "season_number": 1, "name": "第 1 季"}]
+        }),
+    )
+    .unwrap();
+    let mut nodes = vec![stub.node.clone()];
+    nodes.extend(stub.seasons.clone());
+    engine.db.catalog_save_nodes(&nodes).unwrap();
+
+    // User opens the show while a prefetch is already in flight.
+    engine.state.opened = stub.node.id.0.clone();
+    engine.state.details_loading = true;
+
+    let mut full = stub.clone();
+    full.node.overview = "预取命中当前打开详情".into();
+    let full_season = tmdb::parse_season(
+        &full,
+        1,
+        &json!({
+            "id": 2001,
+            "season_number": 1,
+            "name": "第 1 季",
+            "episodes": [{"id": 20011, "season_number": 1, "episode_number": 1, "name": "第一话"}]
+        }),
+    )
+    .unwrap();
+
+    engine.take_metadata(metadata::Finished::Prefetch {
+        media_key: metadata::detail_fresh_key(&stub.node.id, Some(1), false),
+        work_id: stub.node.id.clone(),
+        expected_ref: stub.node.reference.clone().unwrap(),
+        merge_seasons: false,
+        result: Ok((full, Some(full_season))),
+    });
+    assert!(!engine.state.details_loading);
+    assert_eq!(engine.state.show.summary, "预取命中当前打开详情");
+    assert_eq!(engine.state.episodes.len(), 1);
 }

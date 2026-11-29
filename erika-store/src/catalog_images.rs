@@ -36,3 +36,63 @@ impl Db {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erika_catalog::artwork::{ArtworkKind, TMDB_IMAGE_ORIGIN_BASE, TMDB_IMAGE_PROXY_BASE};
+    use erika_catalog::{Kind, ProviderRef};
+    use serde_json::json;
+
+    #[test]
+    fn default_images_use_builtin_ladder_instead_of_original() {
+        let owner = ProviderRef::tmdb(Kind::Tv, 42).unwrap();
+        let poster = Asset {
+            owner: owner.clone(),
+            kind: ArtworkKind::Poster,
+            file_path: "/poster.jpg".into(),
+            language: Some("ja".into()),
+            width: 1000,
+            height: 1500,
+            aspect_ratio: 0.667,
+            image_vote: 0.0,
+            image_votes: 0,
+        };
+        let svg_logo = Asset {
+            owner,
+            kind: ArtworkKind::Logo,
+            file_path: "/logo.svg".into(),
+            language: Some("ja".into()),
+            width: 500,
+            height: 200,
+            aspect_ratio: 2.5,
+            image_vote: 0.0,
+            image_votes: 0,
+        };
+        let images = Images::default();
+        assert_eq!(
+            images.url(Some(&poster), 342),
+            format!("{TMDB_IMAGE_PROXY_BASE}w342/poster.jpg")
+        );
+        assert_eq!(
+            images.url(Some(&svg_logo), 300),
+            format!("{TMDB_IMAGE_PROXY_BASE}original/logo.svg")
+        );
+        assert_eq!(images.url(None, 342), "");
+
+        let db = Db::in_memory();
+        let cfg = ImageConfiguration::parse(&json!({
+            "secure_base_url": TMDB_IMAGE_ORIGIN_BASE,
+            "poster_sizes": ["w342", "original"],
+            "backdrop_sizes": ["w780", "original"],
+            "logo_sizes": ["w300", "original"],
+            "still_sizes": ["w300", "original"]
+        }))
+        .unwrap();
+        db.catalog_save_images(&cfg).unwrap();
+        assert_eq!(
+            db.catalog_images().url(Some(&poster), 342),
+            format!("{TMDB_IMAGE_PROXY_BASE}w342/poster.jpg")
+        );
+    }
+}

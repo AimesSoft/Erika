@@ -1283,22 +1283,27 @@ fn typed(text: &str) -> Option<i64> {
 }
 
 impl LibraryEngine {
-    /// Open poster `id`, from the home page when `home`.
-    fn open_poster(&mut self, id: String, home: bool) -> Result<(), CommandError> {
-        let show = self
-            .state
+    /// Resolve poster `id` (or a root work matching one of its seasons).
+    fn resolve_poster(&self, id: &str) -> Option<library::LibraryPoster> {
+        self.state
             .posters
             .iter()
             .find(|p| p.id == id)
             .cloned()
             .or_else(|| {
-                let parsed = erika_catalog::MediaId::parse(&id).ok()?;
+                let parsed = erika_catalog::MediaId::parse(id).ok()?;
                 let children = self.db.catalog_children(&parsed).ok()?;
                 self.state
                     .posters
                     .iter()
                     .find_map(|p| children.iter().any(|c| c.id.0 == p.id).then(|| p.clone()))
             })
+    }
+
+    /// Open poster `id`, from the home page when `home`.
+    fn open_poster(&mut self, id: String, home: bool) -> Result<(), CommandError> {
+        let show = self
+            .resolve_poster(&id)
             .ok_or_else(|| CommandError::new("unknown_show", "unknown library show"))?;
         let target = show.id.clone();
         self.state.show = show;
@@ -1405,6 +1410,13 @@ impl library::Commands for LibraryEngine {
 
     fn open_recent(&mut self, id: String) -> Result<(), CommandError> {
         self.open_poster(id, true)
+    }
+
+    fn prefetch(&mut self, id: String) -> Result<(), CommandError> {
+        if let Some(show) = self.resolve_poster(&id) {
+            library::emit::prefetch(show.id);
+        }
+        Ok(())
     }
 
     fn close(&mut self) -> Result<(), CommandError> {

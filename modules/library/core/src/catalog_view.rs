@@ -48,22 +48,22 @@ pub(super) fn poster(
                 Some(1) | None => base_title.to_string(),
                 Some(n) => format!("{base_title} 第 {n} 季"),
             });
-        let season_tmdb = images.url(shelf.node.artwork.poster.as_ref(), 780);
+        let season_tmdb = images.url(shelf.node.artwork.poster.as_ref(), 342);
         let poster_url = if !season_tmdb.is_empty() {
             season_tmdb
         } else if let Some(cover) = bgm
             .and_then(|id| db.setting(&format!("bangumi.cover.{id}")))
             .filter(|u| u.starts_with("https://"))
         {
-            cover
+            erika_catalog::artwork::accelerate_bangumi_image(&cover)
         } else {
-            images.url(root.as_ref().and_then(|r| r.artwork.poster.as_ref()), 780)
+            images.url(root.as_ref().and_then(|r| r.artwork.poster.as_ref()), 342)
         };
         (title, poster_url)
     } else {
         (
             shelf.node.title.clone(),
-            images.url(shelf.node.artwork.poster.as_ref(), 780),
+            images.url(shelf.node.artwork.poster.as_ref(), 342),
         )
     };
     LibraryPoster {
