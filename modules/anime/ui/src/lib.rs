@@ -13,6 +13,7 @@ use provider_editor::*;
 pub struct AnimeDraft {
     /// Canonical UUID at the leading edge of the film.
     pub episode: String,
+    pub film_page: i64,
     pub episode_list_pos: String,
     pub episode_jump: String,
     /// The review being written, started from the one on Bangumi.
@@ -832,14 +833,14 @@ pub fn desktop_details_film(anime: anime::Client, #[session] draft: AnimeDraft) 
             Row(gap: 12, padding_x: if window.tv { 56 } else { 10 }, align: center, appear: fade) {
                 Spacer
                 ControlGroup(label: tr! { "zh-Hans" => "剧集翻页", "en" => "Page episodes" }, height: 36) {
-                    IconButton(id: film_back, icon: "chevron.left", label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }) => draft.episode.set(anime.first_episode)
-                    IconButton(id: film_on, icon: "chevron.right", label: tr! { "zh-Hans" => "下一页", "en" => "Next" }) => draft.episode.set(anime.last_episode)
+                    IconButton(id: film_back, icon: "chevron.left", label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }) => draft.film_page.add(-1)
+                    IconButton(id: film_on, icon: "chevron.right", label: tr! { "zh-Hans" => "下一页", "en" => "Next" }) => draft.film_page.add(1)
                     IconButton(id: film_list, icon: "list.bullet", label: tr! { "zh-Hans" => "剧集列表", "en" => "Episodes" }) => anime.show_episode_list(true)
                 }
             }
             Canvas(height: 4)
             // Only a mouse, which cannot drag it, gets a scroll bar.
-            ScrollView(axis: horizontal, snap: start, position: draft.episode, indicators: mouse) {
+            ScrollView(axis: horizontal, snap: start, position: draft.episode, page: draft.film_page, wheel: cross, drag_scroll: true, indicators: mouse) {
                 Row(gap: 26, padding_x: if window.tv { 56 } else { 32 }, padding_y: 16) {
                     ForEach(items: anime.episodes, key: id) |episode| {
                         film_entry(anime: anime, episode: episode)
@@ -1514,8 +1515,8 @@ pub fn phone_details(anime: anime::Client, #[session] draft: AnimeDraft) -> impl
                     Row(gap: 10, align: center) {
                         Spacer
                         ControlGroup(label: tr! { "zh-Hans" => "剧集翻页", "en" => "Page episodes" }, height: 36) {
-                            IconButton(id: phone_film_back, icon: "chevron.left", label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }) => draft.episode.set(anime.first_episode)
-                            IconButton(id: phone_film_on, icon: "chevron.right", label: tr! { "zh-Hans" => "下一页", "en" => "Next" }) => draft.episode.set(anime.last_episode)
+                            IconButton(id: phone_film_back, icon: "chevron.left", label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }) => draft.film_page.add(-1)
+                            IconButton(id: phone_film_on, icon: "chevron.right", label: tr! { "zh-Hans" => "下一页", "en" => "Next" }) => draft.film_page.add(1)
                             IconButton(id: phone_film_list, icon: "list.bullet", label: tr! { "zh-Hans" => "剧集列表", "en" => "Episodes" }) => anime.show_episode_list(true)
                         }
                     }
@@ -1523,7 +1524,7 @@ pub fn phone_details(anime: anime::Client, #[session] draft: AnimeDraft) -> impl
                 }
                 // `.d-strip`: 21.5 points above and below the cells; a
                 // scroll bar only for a mouse.
-                ScrollView(axis: horizontal, snap: start, position: draft.episode, indicators: mouse) {
+                ScrollView(axis: horizontal, snap: start, position: draft.episode, page: draft.film_page, wheel: cross, drag_scroll: true, indicators: mouse) {
                     Row(gap: 30, padding_x: 16, padding_y: 21.5) {
                         ForEach(items: anime.episodes, key: id) |episode| {
                             film_entry(anime: anime, episode: episode)
