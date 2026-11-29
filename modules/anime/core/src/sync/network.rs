@@ -24,9 +24,30 @@ pub(super) async fn read(job: &Job) -> Result<Remote, String> {
         return Err("账号已切换".into());
     }
     match job.subject.reference.provider {
-        Provider::Bangumi => site::collection_with(&job.session, subject_id(job)?)
-            .map(Remote::Bangumi)
-            .map_err(|e| e.message),
+        Provider::Bangumi => {
+            let id = subject_id(job)?;
+            let mut collection =
+                site::collection_with(&job.session, id).map_err(|e| e.message)?;
+            if matches!(job.intent, Intent::Read)
+                && !collection.episodes.is_empty()
+                && collection.episodes.iter().all(|e| e.air_date.is_none())
+                && let Ok(meta) = erika_dandanplay::bangumi::subject_episode_meta(id).await
+            {
+                let by_id: std::collections::HashMap<i64, _> =
+                    meta.into_iter().map(|m| (m.id, m)).collect();
+                for ep in &mut collection.episodes {
+                    if let Some(info) = by_id.get(&ep.id) {
+                        if ep.air_date.is_none() {
+                            ep.air_date = info.air_date.clone();
+                        }
+                        if info.kind != site::EpisodeKind::Main {
+                            ep.kind = info.kind;
+                        }
+                    }
+                }
+            }
+            Ok(Remote::Bangumi(collection))
+        }
         Provider::Dandanplay => catalog::account_details(&job.session, &job.subject.reference.id)
             .await
             .map(Remote::Dandanplay)

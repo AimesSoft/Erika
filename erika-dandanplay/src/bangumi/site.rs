@@ -79,6 +79,15 @@ impl Interest {
     }
 }
 
+/// Kind of an episode row on a Bangumi subject grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EpisodeKind {
+    #[default]
+    Main,
+    Special,
+    Other,
+}
+
 /// An episode on the subject's grid, including specials. `number` is display
 /// data only; canonical mappings always name the website's actual `id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +95,8 @@ pub struct Episode {
     pub id: i64,
     pub number: i64,
     pub watched: bool,
+    pub kind: EpisodeKind,
+    pub air_date: Option<String>,
 }
 
 /// What the user collected a subject as, the words of the collect box,
@@ -187,6 +198,53 @@ mod page {
         })
     }
 
+    fn subtitle_kind(text: &str) -> EpisodeKind {
+        let trimmed = text.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if trimmed.contains("本篇") || upper == "EP" || upper == "MAIN" {
+            EpisodeKind::Main
+        } else if upper == "SP"
+            || upper.starts_with("SP ")
+            || trimmed.contains("特别")
+            || trimmed.contains("番外")
+            || trimmed.contains("OVA")
+            || trimmed.contains("OAD")
+        {
+            EpisodeKind::Special
+        } else {
+            EpisodeKind::Other
+        }
+    }
+
+    fn title_kind(title: &str) -> Option<EpisodeKind> {
+        let lower = title.trim().to_ascii_lowercase();
+        if lower.starts_with("ep.") {
+            Some(EpisodeKind::Main)
+        } else if lower.starts_with("sp.") {
+            Some(EpisodeKind::Special)
+        } else if lower.starts_with("op.")
+            || lower.starts_with("ed.")
+            || lower.starts_with("pv.")
+            || lower.starts_with("mad.")
+            || lower.starts_with("other.")
+        {
+            Some(EpisodeKind::Other)
+        } else {
+            None
+        }
+    }
+
+    fn popup_air_date(document: &Html, id: i64) -> Option<String> {
+        let popup = document.select(&selector(&format!("#prginfo_{id}"))).next()?;
+        let text = popup.text().collect::<String>();
+        let labeled = Regex::new(r"首播\s*[:：]\s*(\d{4}-\d{2}-\d{2})").unwrap();
+        if let Some(cap) = labeled.captures(&text) {
+            return Some(cap[1].to_string());
+        }
+        let plain = Regex::new(r"\b(\d{4}-\d{2}-\d{2})\b").unwrap();
+        plain.captures(&text).map(|cap| cap[1].to_string())
+    }
+
     /// All grid entries, including specials. The website's episode ID is the
     /// identity; the displayed number is never used for account matching.
     pub(super) fn episodes(page: &str) -> Vec<Episode> {
@@ -196,11 +254,14 @@ mod page {
         };
         let digits = Regex::new(r"\d+").unwrap();
         let mut episodes = Vec::new();
+        let mut section_kind: Option<EpisodeKind> = None;
         for item in grid.select(&selector("li")) {
             if item
                 .value()
                 .has_class("subtitle", scraper::CaseSensitivity::CaseSensitive)
             {
+                let text = item.text().collect::<String>();
+                section_kind = Some(subtitle_kind(&text));
                 continue;
             }
             let Some(link) = item.select(&selector("a[id^=prg_]")).next() else {
@@ -212,9 +273,27 @@ mod page {
                 .and_then(|id| id.strip_prefix("prg_"))
                 .and_then(|id| id.parse().ok());
             let text = link.text().collect::<String>();
-            let number = digits
-                .find(&text)
-                .and_then(|number| number.as_str().parse().ok());
+            let trimmed = text.trim();
+            // Decimal episodes like "12.5" are recaps/specials, not regular integer episodes.
+            let is_decimal = trimmed.contains('.')
+                && trimmed
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+            let number = if is_decimal {
+                None
+            } else {
+                digits
+                    .find(&text)
+                    .and_then(|number| number.as_str().parse().ok())
+            };
+            let title = link.value().attr("title").unwrap_or_default();
+            let kind = if is_decimal {
+                EpisodeKind::Special
+            } else {
+                section_kind
+                    .or_else(|| title_kind(title))
+                    .unwrap_or(EpisodeKind::Main)
+            };
             if let Some(id) = id.filter(|id| *id > 0) {
                 episodes.push(Episode {
                     id,
@@ -222,6 +301,8 @@ mod page {
                     watched: link
                         .value()
                         .has_class("epBtnWatched", scraper::CaseSensitivity::CaseSensitive),
+                    kind,
+                    air_date: popup_air_date(&document, id),
                 });
             }
         }
@@ -542,22 +623,84 @@ mod tests {
                 Episode {
                     id: 1001,
                     number: 1,
-                    watched: true
+                    watched: true,
+                    kind: EpisodeKind::Main,
+                    air_date: None,
                 },
                 Episode {
                     id: 1002,
                     number: 2,
-                    watched: false
+                    watched: false,
+                    kind: EpisodeKind::Main,
+                    air_date: None,
                 },
                 Episode {
                     id: 1003,
                     number: 3,
-                    watched: true
+                    watched: true,
+                    kind: EpisodeKind::Main,
+                    air_date: None,
                 },
                 Episode {
                     id: 1099,
                     number: 1,
-                    watched: true
+                    watched: true,
+                    kind: EpisodeKind::Special,
+                    air_date: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn episode_grid_parses_sections_decimals_and_popup_air_dates() {
+        let html = r#"<html><head><script>var CHOBITS_UID = 123;</script></head><body>
+            <a href="https://bgm.tv/logout/a1b2c3d4">登出</a>
+            <ul class="prg_list">
+              <li class="subtitle"><span>本篇</span></li>
+              <li><a href="/ep/2001" id="prg_2001" class="load-epinfo epBtnWatched" title="ep.13 重逢">13</a></li>
+              <li><a href="/ep/2002" id="prg_2002" class="load-epinfo epBtnWatched" title="ep.13.5 总集篇">13.5</a></li>
+              <li class="subtitle"><span>SP</span></li>
+              <li><a href="/ep/2099" id="prg_2099" class="load-epinfo epBtnWatched" title="sp.1 番外">1</a></li>
+              <li class="subtitle"><span>OP</span></li>
+              <li><a href="/ep/2100" id="prg_2100" class="load-epinfo epBtnAir" title="op.1">1</a></li>
+            </ul>
+            <div id="subject_prg_content">
+              <div id="prginfo_2001" class="prg_popup"><span class="tip">中文标题: 重逢<br/>首播:2025-10-04</span></div>
+              <div id="prginfo_2099" class="prg_popup"><span class="tip">首播: 2025-12-28</span></div>
+            </div>
+            <form id="collectBoxForm"></form></body></html>"#;
+        let collection = page::parse(html, None).unwrap();
+        assert_eq!(
+            collection.episodes,
+            vec![
+                Episode {
+                    id: 2001,
+                    number: 13,
+                    watched: true,
+                    kind: EpisodeKind::Main,
+                    air_date: Some("2025-10-04".into()),
+                },
+                Episode {
+                    id: 2002,
+                    number: 0,
+                    watched: true,
+                    kind: EpisodeKind::Special,
+                    air_date: None,
+                },
+                Episode {
+                    id: 2099,
+                    number: 1,
+                    watched: true,
+                    kind: EpisodeKind::Special,
+                    air_date: Some("2025-12-28".into()),
+                },
+                Episode {
+                    id: 2100,
+                    number: 1,
+                    watched: false,
+                    kind: EpisodeKind::Other,
+                    air_date: None,
                 },
             ]
         );

@@ -464,8 +464,15 @@ impl AnimeEngine {
                     .unwrap_or_default()
             };
             self.state.seasons = seasons;
-            let (episodes, next) =
-                content::film(&self.db, &node, &self.state.selected_season, merge_seasons)?;
+            let remote_watched =
+                self.remote_watched_episodes(&node, &self.state.selected_season, merge_seasons);
+            let (episodes, next) = content::film(
+                &self.db,
+                &node,
+                &self.state.selected_season,
+                merge_seasons,
+                &remote_watched,
+            )?;
             if !episodes.is_empty() {
                 show.episodes = episodes.len() as i64;
                 show.watched = episodes.iter().filter(|e| e.watched).count() as i64;
@@ -566,6 +573,7 @@ impl AnimeEngine {
     /// An account signed in or out: what the details offer changes, and
     /// what was kept while it was out goes to it now.
     fn accounts_changed(&mut self, _signed_in: bool) {
+        self.reviews.reset_bridge();
         self.sync_all_again();
         self.show_opened();
     }

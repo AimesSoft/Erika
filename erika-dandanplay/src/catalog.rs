@@ -497,6 +497,91 @@ pub struct Bridge {
     pub summary: String,
 }
 
+fn premiere_matches(premiere_date: &str, details: &Details) -> bool {
+    let Some((t_y, t_m, t_d)) = erika_catalog::resolve::parse_ymd(premiere_date) else {
+        return true;
+    };
+    let Some((_, entry_date)) = erika_catalog::resolve::earliest_premiere(
+        details
+            .seasons
+            .iter()
+            .filter_map(|s| s.air_date.as_deref())
+            .chain(details.episodes.iter().filter_map(|e| e.air_date.as_deref())),
+    ) else {
+        return true;
+    };
+    let Some((e_y, e_m, e_d)) = erika_catalog::resolve::parse_ymd(&entry_date) else {
+        return true;
+    };
+    let approx = |y: u16, m: u8, day: u8| i64::from(y) * 365 + i64::from(m) * 30 + i64::from(day);
+    (approx(t_y, t_m, t_d) - approx(e_y, e_m, e_d)).abs() <= 75
+}
+
+/// Bridge a TMDB work/season (optionally already linked to a Bangumi subject)
+/// to its unique dandanplay subject using authenticated dandanplay search.
+pub async fn bridge_dandanplay(
+    work_ref: &ProviderRef,
+    titles: &[String],
+    premiere_date: &str,
+    bangumi_subject: Option<i64>,
+) -> Option<ProviderRef> {
+    let token = super::token()?;
+    let expected_bgm = bangumi_subject
+        .filter(|id| *id > 0)
+        .map(|id| id.to_string());
+    for title in titles.iter().take(2) {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let query = format!("?keyword={}", super::encode(trimmed));
+        let Ok(reply) = read_from::<super::SearchReply>(
+            GATEWAYS,
+            "/api/v2/search/anime",
+            &query,
+            Some(&token),
+        )
+        .await
+        else {
+            continue;
+        };
+        if !reply.success {
+            continue;
+        }
+        let mut candidates = Vec::new();
+        for item in reply.animes.into_iter().take(10) {
+            if item.anime_id <= 0 {
+                continue;
+            }
+            let id_str = item.anime_id.to_string();
+            let Ok(d) = details(&id_str, true).await else {
+                continue;
+            };
+            let bgm_match = expected_bgm.as_deref().is_some_and(|expected| {
+                d.bangumi_ref().is_some_and(|r| r.id == expected)
+            });
+            let tmdb_match = d.tmdb_refs().contains(work_ref);
+            if !bgm_match && !tmdb_match {
+                continue;
+            }
+            if !bgm_match && !premiere_matches(premiere_date, &d) {
+                continue;
+            }
+            candidates.push(ProviderRef {
+                provider: Provider::Dandanplay,
+                scope: String::new(),
+                kind: Kind::Subject,
+                id: id_str,
+            });
+        }
+        candidates.dedup();
+        if candidates.len() == 1 {
+            return candidates.pop();
+        }
+    }
+    None
+}
+
 /// Bridge a TMDB work/season to its Bangumi subject using dandanplay first
 /// (existing dandanplay link or authenticated dandanplay search whose
 /// `onlineDatabases` verifies the TMDB work), then Bangumi's public date+title
@@ -510,6 +595,7 @@ pub async fn bridge_bangumi(
 ) -> Option<Bridge> {
     if let Some(ddp_id) = existing_dandanplay_id
         && let Ok(d) = details(ddp_id, true).await
+        && premiere_matches(premiere_date, &d)
         && let Some(bangumi) = d.bangumi_ref()
     {
         return Some(Bridge {
@@ -539,7 +625,7 @@ pub async fn bridge_bangumi(
                 continue;
             }
             let mut candidates = Vec::new();
-            for item in reply.animes.into_iter().take(5) {
+            for item in reply.animes.into_iter().take(10) {
                 if item.anime_id <= 0 {
                     continue;
                 }
@@ -555,21 +641,8 @@ pub async fn bridge_bangumi(
                 };
                 // For multi-season TV, require the dandanplay entry's premiere
                 // to fall near the selected TMDB season's premiere when both exist.
-                if let Some((t_y, t_m, t_d)) = erika_catalog::resolve::parse_ymd(premiere_date)
-                    && let Some((_, entry_date)) = erika_catalog::resolve::earliest_premiere(
-                        d.seasons
-                            .iter()
-                            .filter_map(|s| s.air_date.as_deref())
-                            .chain(d.episodes.iter().filter_map(|e| e.air_date.as_deref())),
-                    )
-                    && let Some((e_y, e_m, e_d)) = erika_catalog::resolve::parse_ymd(&entry_date)
-                {
-                    let approx = |y: u16, m: u8, day: u8| {
-                        i64::from(y) * 365 + i64::from(m) * 30 + i64::from(day)
-                    };
-                    if (approx(t_y, t_m, t_d) - approx(e_y, e_m, e_d)).abs() > 75 {
-                        continue;
-                    }
+                if !premiere_matches(premiere_date, &d) {
+                    continue;
                 }
                 candidates.push(Bridge {
                     bangumi,
@@ -1001,5 +1074,21 @@ mod tests {
         assert!(evidence(&matched, Some(&details)).is_err());
         let nulls:Details=serde_json::from_value(serde_json::json!({"animeId":1,"bangumiId":null,"onlineDatabases":null,"episodes":null,"seasons":null})).unwrap();
         assert!(nulls.episodes.is_empty());
+    }
+
+    #[test]
+    fn premiere_matches_accepts_same_season_and_rejects_other_season() {
+        let mut s4 = Details::default();
+        s4.episodes.push(Episode {
+            episode_id: 192420001,
+            episode_number: "1".into(),
+            air_date: Some("2026-04-08T00:00:00".into()),
+            ..Default::default()
+        });
+        assert!(premiere_matches("2026-04-08", &s4));
+        assert!(premiere_matches("2026-04-01", &s4));
+        // Season 1 (2016) must never accept Season 4 (2026) via an inherited root link.
+        assert!(!premiere_matches("2016-04-04", &s4));
+        assert!(!premiere_matches("2025-01-10", &s4));
     }
 }

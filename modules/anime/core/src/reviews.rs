@@ -13,6 +13,7 @@ pub(super) struct Finished {
     id: String,
     target: Option<MediaId>,
     bridged: Option<erika_dandanplay::catalog::Bridge>,
+    bridged_dandanplay: Option<erika_catalog::ProviderRef>,
     subject: Option<i64>,
     result: Result<Vec<Review>, erika_dandanplay::Error>,
     subject_info: Result<erika_dandanplay::bangumi::Subject, erika_dandanplay::Error>,
@@ -20,14 +21,26 @@ pub(super) struct Finished {
 #[derive(Default)]
 pub(super) struct Runtime {
     generation: u64,
+    in_flight_bridge: Option<MediaId>,
+    in_flight_dandanplay_bridge: Option<MediaId>,
     attempted_bridge: HashSet<MediaId>,
+    attempted_dandanplay_bridge: HashSet<MediaId>,
 }
 impl Runtime {
     pub fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        if let Some(target) = self.in_flight_bridge.take() {
+            self.attempted_bridge.remove(&target);
+        }
+        if let Some(target) = self.in_flight_dandanplay_bridge.take() {
+            self.attempted_dandanplay_bridge.remove(&target);
+        }
     }
     pub fn reset_bridge(&mut self) {
+        self.in_flight_bridge = None;
+        self.in_flight_dandanplay_bridge = None;
         self.attempted_bridge.clear();
+        self.attempted_dandanplay_bridge.clear();
     }
 }
 /// Public reviews, scores and fallback Chinese summaries need no account
@@ -168,13 +181,26 @@ impl AnimeEngine {
         None
     }
     pub(super) fn load_reviews(&mut self) {
+        let current_target = self.account_media().ok();
+        let subject = self.review_subject();
+        // If an auto-bridge for this exact target is already in flight and no
+        // Bangumi subject has appeared yet (e.g. a concurrent TMDB metadata
+        // refresh just finished), let the in-flight bridge finish instead of
+        // cancelling it and stranding the target.
+        if subject.is_none()
+            && self.state.comments_loading
+            && current_target.is_some()
+            && self.reviews.in_flight_bridge == current_target
+        {
+            return;
+        }
         self.reviews.cancel();
         self.state.comments.clear();
         self.state.has_comments = false;
         self.state.comments_loading = false;
         self.state.comments_source = "Bangumi".into();
         self.state.comments_error.clear();
-        if let Some(subject) = self.review_subject() {
+        if let Some(subject) = subject {
             if let Some(rows) = self
                 .db
                 .setting(&format!("bangumi.reviews.{subject}"))
@@ -185,6 +211,12 @@ impl AnimeEngine {
             if !self.metadata.network_enabled() {
                 return;
             }
+            let ddp_bridge_plan = if self.accounts.dandanplay {
+                self.dandanplay_bridge_plan(subject)
+            } else {
+                None
+            };
+            let target = ddp_bridge_plan.as_ref().map(|(target, _, _, _)| target.clone());
             self.state.comments_loading = true;
             let generation = self.reviews.generation;
             let id = self.state.opened.clone();
@@ -193,14 +225,28 @@ impl AnimeEngine {
             erika_catalog::client::spawn(async move {
                 let result = api::bangumi(subject).await;
                 let subject_info = erika_dandanplay::bangumi::subject(subject).await;
+                let bridged_dandanplay = if let Some((_, work_ref, titles, premiere_date)) =
+                    ddp_bridge_plan
+                {
+                    erika_dandanplay::catalog::bridge_dandanplay(
+                        &work_ref,
+                        &titles,
+                        &premiere_date,
+                        Some(subject),
+                    )
+                    .await
+                } else {
+                    None
+                };
                 inbox
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .push(Done::Reviews(Finished {
                         generation,
                         id,
-                        target: None,
+                        target,
                         bridged: None,
+                        bridged_dandanplay,
                         subject: Some(subject),
                         result,
                         subject_info,
@@ -253,19 +299,18 @@ impl AnimeEngine {
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| work_node.date.clone());
         let season_number = season_node.as_ref().and_then(|s| s.season_number);
-        let existing_ddp = reading_provider_subject(&self.db, &target, Provider::Dandanplay)
-            .or_else(|| {
-                (season_number.unwrap_or(1) <= 1)
-                    .then(|| {
-                        reading_provider_subject(&self.db, &work_node.id, Provider::Dandanplay)
-                    })
-                    .flatten()
-            })
-            .map(|id| id.to_string());
+        let regular_seasons = self.state.seasons.iter().filter(|s| s.number > 0).count();
+        let existing_ddp = self.existing_bridge_dandanplay(
+            &target,
+            &work_node.id,
+            regular_seasons,
+            season_number,
+        );
         if premiere_date.is_empty() && existing_ddp.is_none() {
             return;
         }
         self.reviews.attempted_bridge.insert(target.clone());
+        self.reviews.in_flight_bridge = Some(target.clone());
         let mut titles = vec![work_node.title.clone()];
         if !work_node.original_title.is_empty() && !titles.contains(&work_node.original_title) {
             titles.insert(0, work_node.original_title.clone());
@@ -293,6 +338,7 @@ impl AnimeEngine {
                         id,
                         target: Some(target),
                         bridged: None,
+                        bridged_dandanplay: None,
                         subject: None,
                         result: Ok(Vec::new()),
                         subject_info: Err(erika_dandanplay::Error {
@@ -316,6 +362,7 @@ impl AnimeEngine {
                     id,
                     target: Some(target),
                     bridged: Some(bridge),
+                    bridged_dandanplay: None,
                     subject: Some(subject),
                     result,
                     subject_info,
@@ -348,16 +395,100 @@ impl AnimeEngine {
             })
             .collect();
     }
+    /// For single-season shows, fall back to the root work's dandanplay link
+    /// recorded by file recognition. Multi-season shows never inherit the root
+    /// link onto Season 1 because the root often carries whichever later season
+    /// had a local file recognized.
+    fn existing_bridge_dandanplay(
+        &self,
+        target: &MediaId,
+        root: &MediaId,
+        regular_seasons: usize,
+        season_number: Option<u32>,
+    ) -> Option<String> {
+        reading_provider_subject(&self.db, target, Provider::Dandanplay)
+            .or_else(|| {
+                (regular_seasons <= 1 && season_number.unwrap_or(1) <= 1 && target != root)
+                    .then(|| reading_provider_subject(&self.db, root, Provider::Dandanplay))
+                    .flatten()
+            })
+            .map(|id| id.to_string())
+    }
+    fn dandanplay_bridge_plan(
+        &mut self,
+        _subject: i64,
+    ) -> Option<(MediaId, erika_catalog::ProviderRef, Vec<String>, String)> {
+        let target = self.account_media().ok()?;
+        let work_node = MediaId::parse(&self.state.opened)
+            .ok()
+            .and_then(|root| self.db.catalog_node(&root).ok().flatten())?;
+        let work_ref = work_node.reference.clone()?;
+        if work_node.kind == Kind::Tv && self.state.seasons.is_empty() && self.state.details_loading
+        {
+            return None;
+        }
+        if self.reviews.attempted_dandanplay_bridge.contains(&target) {
+            return None;
+        }
+        let existing_links = self.db.catalog_links(&target).unwrap_or_default();
+        if existing_links
+            .iter()
+            .any(|l| l.manual && !l.confirmed && l.reference.provider == Provider::Dandanplay)
+        {
+            return None;
+        }
+        if sync::read_subject(&self.db, &target, Provider::Dandanplay)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return None;
+        }
+        let season_node = (target != work_node.id)
+            .then(|| self.db.catalog_node(&target).ok().flatten())
+            .flatten();
+        let premiere_date = season_node
+            .as_ref()
+            .map(|s| s.date.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| work_node.date.clone());
+        self.reviews.attempted_dandanplay_bridge.insert(target.clone());
+        self.reviews.in_flight_dandanplay_bridge = Some(target.clone());
+        let mut titles = vec![work_node.title.clone()];
+        if !work_node.original_title.is_empty() && !titles.contains(&work_node.original_title) {
+            titles.insert(0, work_node.original_title.clone());
+        }
+        Some((target, work_ref, titles, premiere_date))
+    }
     pub(super) fn take_reviews(&mut self, result: Finished) {
         if result.generation != self.reviews.generation || result.id != self.state.opened {
             return;
         }
-        if let (Some(target), Some(bridge)) = (&result.target, &result.bridged)
+        if let Some(target) = &result.target {
+            if self.reviews.in_flight_bridge.as_ref() == Some(target) {
+                self.reviews.in_flight_bridge = None;
+            }
+            if self.reviews.in_flight_dandanplay_bridge.as_ref() == Some(target) {
+                self.reviews.in_flight_dandanplay_bridge = None;
+            }
+        }
+        let mut bridged_saved = false;
+        if let Some(target) = &result.target
             && self.account_media().ok().as_ref() == Some(target)
         {
             let existing = self.db.catalog_links(target).unwrap_or_default();
             let mut links = Vec::new();
-            for reference in std::iter::once(&bridge.bangumi).chain(bridge.dandanplay.iter()) {
+            let mut refs = Vec::new();
+            if let Some(bridge) = &result.bridged {
+                refs.push(&bridge.bangumi);
+                if let Some(ddp) = &bridge.dandanplay {
+                    refs.push(ddp);
+                }
+            }
+            if let Some(ddp) = &result.bridged_dandanplay {
+                refs.push(ddp);
+            }
+            for reference in refs {
                 let previous = existing.iter().find(|l| &l.reference == reference);
                 if previous.is_some_and(|l| l.manual || l.confirmed) {
                     continue;
@@ -373,10 +504,12 @@ impl AnimeEngine {
                     revision: previous.map_or(0, |l| l.revision),
                 });
             }
-            if !links.is_empty() {
-                self.catalog_written |= self.db.catalog_apply(&[], &links, &[], &[]).is_ok();
+            if !links.is_empty() && self.db.catalog_apply(&[], &links, &[], &[]).is_ok() {
+                self.catalog_written = true;
+                bridged_saved = true;
             }
-            if !bridge.summary.trim().is_empty()
+            if let Some(bridge) = &result.bridged
+                && !bridge.summary.trim().is_empty()
                 && let Some(ddp) = &bridge.dandanplay
             {
                 self.db.set_setting(
@@ -385,6 +518,9 @@ impl AnimeEngine {
                 );
                 self.refresh_opened_summary();
             }
+        }
+        if bridged_saved {
+            self.sync_opened_refresh();
         }
         let Some(subject) = result.subject else {
             self.state.comments_loading = false;
@@ -475,6 +611,7 @@ mod tests {
             id: e.state.opened.clone(),
             target: None,
             bridged: None,
+            bridged_dandanplay: None,
             subject: Some(123),
             result: Ok(row()),
             subject_info: Ok(erika_dandanplay::bangumi::Subject {
@@ -548,5 +685,103 @@ mod tests {
         e.db.catalog_link(&link).unwrap();
         e.take_reviews(old);
         assert!(e.state.comments.is_empty());
+    }
+
+    #[test]
+    fn multi_season_season1_does_not_inherit_root_dandanplay_link() {
+        let e = crate::tests::engine();
+        let multi = tmdb::parse_work(
+            Kind::Tv,
+            99,
+            &serde_json::json!({
+                "id": 99,
+                "name": "Re:Zero",
+                "seasons": [
+                    {"id": 991, "season_number": 1, "name": "第 1 季"},
+                    {"id": 992, "season_number": 2, "name": "第 2 季"}
+                ]
+            }),
+        )
+        .unwrap();
+        let s1 = tmdb::parse_season(
+            &multi,
+            1,
+            &serde_json::json!({
+                "id": 991,
+                "season_number": 1,
+                "name": "第 1 季",
+                "episodes": [{"id": 99101, "season_number": 1, "episode_number": 1, "name": "E1"}]
+            }),
+        )
+        .unwrap();
+        let s2 = tmdb::parse_season(
+            &multi,
+            2,
+            &serde_json::json!({
+                "id": 992,
+                "season_number": 2,
+                "name": "第 2 季",
+                "episodes": [{"id": 99201, "season_number": 2, "episode_number": 1, "name": "E1"}]
+            }),
+        )
+        .unwrap();
+        let mut nodes = vec![multi.node.clone(), s1.node.clone(), s2.node.clone()];
+        nodes.extend(s1.episodes.clone());
+        nodes.extend(s2.episodes.clone());
+        e.db.catalog_save_nodes(&nodes).unwrap();
+        e.db.catalog_link(&ProviderLink {
+            media: multi.node.id.clone(),
+            reference: ProviderRef {
+                provider: Provider::Dandanplay,
+                scope: String::new(),
+                kind: Kind::Subject,
+                id: "19242".into(),
+            },
+            relation: Relation::Related,
+            coverage: Vec::new(),
+            evidence: "file recognition".into(),
+            confirmed: false,
+            manual: false,
+            revision: 0,
+        })
+        .unwrap();
+
+        // Multi-season show: Season 1 must NOT inherit the root work's dandanplay link.
+        assert_eq!(
+            e.existing_bridge_dandanplay(&s1.node.id, &multi.node.id, 2, Some(1)),
+            None
+        );
+        // Single-season show: Season 1 still inherits the root work's dandanplay link.
+        assert_eq!(
+            e.existing_bridge_dandanplay(&s1.node.id, &multi.node.id, 1, Some(1)),
+            Some("19242".into())
+        );
+    }
+
+    #[test]
+    fn metadata_refresh_does_not_cancel_inflight_auto_bridge() {
+        use erika_anime_protocol::anime::Commands;
+        let mut e = crate::tests::engine();
+        let (work, _special, regular) = crate::tests::series(&e, 2);
+        e.open(work.node.id.0.clone()).unwrap();
+        assert_eq!(e.state.selected_season, regular.node.id.0);
+
+        // Simulate an auto-bridge already in flight for Season 1.
+        e.reviews.attempted_bridge.insert(regular.node.id.clone());
+        e.reviews.in_flight_bridge = Some(regular.node.id.clone());
+        e.state.comments_loading = true;
+        let gen_before = e.reviews.generation;
+
+        // A concurrent TMDB metadata refresh calls load_reviews(): must NOT cancel.
+        e.load_reviews();
+        assert_eq!(e.reviews.generation, gen_before);
+        assert_eq!(e.reviews.in_flight_bridge.as_ref(), Some(&regular.node.id));
+        assert!(e.state.comments_loading);
+
+        // Truly navigating away cancels it and clears attempted_bridge so returning retries.
+        e.reviews.cancel();
+        assert_ne!(e.reviews.generation, gen_before);
+        assert!(e.reviews.in_flight_bridge.is_none());
+        assert!(!e.reviews.attempted_bridge.contains(&regular.node.id));
     }
 }

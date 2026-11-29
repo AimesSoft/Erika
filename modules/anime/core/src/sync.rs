@@ -2,6 +2,7 @@
 //! Read and write are separate phases: the engine revalidates the captured
 //! identity, account and local intent between them. Remote replies never replace
 //! a newer local choice. Episode delivery lives in the durable watch outbox.
+mod match_episodes;
 mod network;
 mod subject;
 #[cfg(test)]
@@ -11,7 +12,7 @@ mod watch;
 use crate::{AnimeEngine, Done, content, marks::Level};
 use bern::CommandError;
 use erika_anime_protocol::anime::{Score, SyncTargets};
-use erika_catalog::{Kind, MediaId, Provider, ProviderLink, Relation};
+use erika_catalog::{Kind, MediaId, MediaNode, Provider, ProviderLink, Relation};
 use erika_dandanplay::{auth::Session, bangumi::site};
 use erika_store::{
     Db,
@@ -178,6 +179,7 @@ pub(crate) struct Syncs {
     versions: HashMap<(MediaId, Provider, u8), u64>,
     observed: HashMap<(MediaId, Provider), Observation>,
     pub opened: Option<MediaId>,
+    opened_targets: Vec<MediaId>,
     view: u64,
     review: u64,
     watch_attempted: HashSet<(String, u64)>,
@@ -194,6 +196,7 @@ impl Syncs {
         self.view += 1;
         self.review += 1;
         self.opened = None;
+        self.opened_targets.clear();
     }
     pub fn change_review(&mut self) {
         self.review += 1;
@@ -247,6 +250,94 @@ fn link_current(db: &Db, link: &ProviderLink) -> bool {
     }) && db
         .catalog_by_ref(&link.reference)
         .is_ok_and(|nodes| nodes.len() == 1 && nodes[0].id == link.media)
+}
+
+fn read_subject_direct(
+    db: &Db,
+    media: &MediaId,
+    provider: Provider,
+) -> Result<Option<ProviderLink>, String> {
+    if let Some(link) = subject(db, media, provider)? {
+        return Ok(Some(link));
+    }
+    let links = db.catalog_links(media).map_err(|e| e.message)?;
+    // Respect an explicit user revocation/dismissal on this media.
+    if links.iter().any(|l| {
+        l.manual
+            && !l.confirmed
+            && l.reference.provider == provider
+            && l.reference.kind == Kind::Subject
+            && l.reference.scope.is_empty()
+    }) {
+        return Ok(None);
+    }
+    let mut candidates: Vec<ProviderLink> = links
+        .into_iter()
+        .filter(|l| {
+            !l.confirmed
+                && !l.manual
+                && l.reference.provider == provider
+                && l.reference.kind == Kind::Subject
+                && l.reference.scope.is_empty()
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.reference.id.cmp(&b.reference.id));
+    candidates.dedup_by(|a, b| a.reference.id == b.reference.id);
+    Ok((candidates.len() == 1).then(|| candidates.pop().unwrap()))
+}
+
+/// Read-only subject lookup for viewing remote watched progress. Prefers a
+/// confirmed exact subject link, then falls back to a unique unconfirmed
+/// automatic link on this media (or on the root work for single-season shows).
+/// Writes never use this helper.
+pub(super) fn read_subject(
+    db: &Db,
+    media: &MediaId,
+    provider: Provider,
+) -> Result<Option<ProviderLink>, String> {
+    if let Some(link) = read_subject_direct(db, media, provider)? {
+        return Ok(Some(link));
+    }
+    let links = db.catalog_links(media).map_err(|e| e.message)?;
+    if links.iter().any(|l| {
+        l.manual
+            && !l.confirmed
+            && l.reference.provider == provider
+            && l.reference.kind == Kind::Subject
+            && l.reference.scope.is_empty()
+    }) {
+        return Ok(None);
+    }
+    let Ok(Some(node)) = db.catalog_node(media) else {
+        return Ok(None);
+    };
+    if node.kind == Kind::Season
+        && node.season_number.is_some_and(|n| n > 0)
+        && node.root != *media
+    {
+        let regular_seasons = db
+            .catalog_children(&node.root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| n.kind == Kind::Season && n.season_number.is_some_and(|s| s > 0))
+            .count();
+        if regular_seasons <= 1 {
+            return read_subject_direct(db, &node.root, provider);
+        }
+    }
+    Ok(None)
+}
+
+fn read_link_current(db: &Db, media: &MediaId, link: &ProviderLink) -> bool {
+    if link.confirmed && link.relation == Relation::Exact {
+        link_current(db, link)
+    } else {
+        read_subject(db, media, link.reference.provider)
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(link)
+    }
 }
 
 impl AnimeEngine {
@@ -303,6 +394,17 @@ impl AnimeEngine {
         }
         Ok(targets)
     }
+    fn read_subject_targets(&self, media: &MediaId) -> Result<Vec<(Session, ProviderLink)>, String> {
+        let mut targets = Vec::new();
+        for provider in [Provider::Bangumi, Provider::Dandanplay] {
+            if let Some(session) = self.account_session(provider)
+                && let Some(link) = read_subject(&self.db, media, provider)?
+            {
+                targets.push((session, link));
+            }
+        }
+        Ok(targets)
+    }
     pub(crate) fn targets(&self, media: &MediaId) -> SyncTargets {
         let targets = self
             .subject_targets(media, &Intent::Read)
@@ -332,9 +434,12 @@ impl AnimeEngine {
                 return Ok(());
             }
         }
-        let targets = self
-            .subject_targets(&media, &intent)
-            .map_err(|e| CommandError::new("mapping_required", e))?;
+        let targets = if matches!(intent, Intent::Read) {
+            self.read_subject_targets(&media)
+        } else {
+            self.subject_targets(&media, &intent)
+        }
+        .map_err(|e| CommandError::new("mapping_required", e))?;
         if intent.only_bangumi() && targets.is_empty() {
             return Err(CommandError::new(
                 "bangumi_required",
@@ -378,7 +483,10 @@ impl AnimeEngine {
         intent: Intent,
     ) {
         self.syncs.next += 1;
-        let episodes = if matches!(intent, Intent::Read) {
+        let episodes = if matches!(intent, Intent::Read)
+            && subject.confirmed
+            && subject.relation == Relation::Exact
+        {
             self.exact_episode_links(&media, subject.reference.provider)
         } else {
             Vec::new()
@@ -414,7 +522,11 @@ impl AnimeEngine {
                 .account_session(job.subject.reference.provider)
                 .is_some_and(|s| s.account() == job.session.account())
             && (job.intent.delivery().is_some_and(|t| t.recovering())
-                || link_current(&self.db, &job.subject))
+                || if matches!(job.intent, Intent::Read) {
+                    read_link_current(&self.db, &job.media, &job.subject)
+                } else {
+                    link_current(&self.db, &job.subject)
+                })
             && match &job.intent {
                 Intent::Status(level) => self.db.catalog_marks(&job.media).is_ok_and(|marks| {
                     marks
@@ -541,7 +653,10 @@ impl AnimeEngine {
             result => {
                 match result {
                     Ok(remote) => {
-                        if matches!(job.intent, Intent::Read) {
+                        if matches!(job.intent, Intent::Read)
+                            && job.subject.confirmed
+                            && job.subject.relation == Relation::Exact
+                        {
                             self.import_account_watches(&job, &remote);
                         }
                         if self.job_visible(&job) {
@@ -593,6 +708,12 @@ impl AnimeEngine {
         if !self.job_visible(job) {
             return;
         }
+        if matches!(job.intent, Intent::Read)
+            && !job.subject.confirmed
+            && !error.contains("登录")
+        {
+            return;
+        }
         self.state.sync_note = error.clone();
         if job.review == self.syncs.review
             && (matches!(job.intent, Intent::Review(_) | Intent::ReadReview)
@@ -625,7 +746,11 @@ impl AnimeEngine {
                 self.syncs
                     .observed
                     .get(&(media.clone(), p))
-                    .filter(|o| self.account_job_current(&o.job))
+                    .filter(|o| {
+                        o.job.subject.confirmed
+                            && o.job.subject.relation == Relation::Exact
+                            && self.account_job_current(&o.job)
+                    })
                     .map(|o| &o.remote)
             })
             .collect::<Vec<_>>();
@@ -693,15 +818,137 @@ impl AnimeEngine {
         self.queue_subjects();
         self.pump_accounts();
     }
-    pub(crate) fn sync_opened(&mut self) {
-        let Ok(media) = self.account_media() else {
-            return;
-        };
-        if self.syncs.opened.as_ref() != Some(&media) {
-            self.syncs.opened = Some(media);
-            if let Err(error) = self.sync_intent(Intent::Read) {
-                self.state.sync_note = error.message;
+    fn opened_read_targets(&self) -> Vec<MediaId> {
+        let merge_seasons = self.db.setting("merge_seasons").as_deref() == Some("true");
+        if merge_seasons
+            && let Ok(root) = MediaId::parse(&self.state.opened)
+            && let Ok(children) = self.db.catalog_children(&root)
+        {
+            let mut seasons: Vec<_> = children
+                .into_iter()
+                .filter(|n| n.kind == Kind::Season && n.season_number.is_some_and(|s| s > 0))
+                .collect();
+            seasons.sort_by_key(|n| n.season_number);
+            if !seasons.is_empty() {
+                return seasons.into_iter().map(|n| n.id).collect();
             }
+        }
+        self.account_media().into_iter().collect()
+    }
+    fn read_in_flight(&self, media: &MediaId, provider: Provider) -> bool {
+        let matches_read = |j: &Job| {
+            j.media == *media
+                && j.subject.reference.provider == provider
+                && matches!(j.intent, Intent::Read)
+        };
+        self.syncs.running.as_ref().is_some_and(matches_read)
+            || self.syncs.waiting.iter().any(matches_read)
+    }
+    fn queue_read_for(&mut self, media: &MediaId, force: bool) -> bool {
+        let targets = match self.read_subject_targets(media) {
+            Ok(targets) => targets,
+            Err(error) => {
+                if self.account_media().ok().as_ref() == Some(media) {
+                    self.state.sync_note = error;
+                }
+                return false;
+            }
+        };
+        let mut queued = false;
+        for (session, link) in targets {
+            let provider = link.reference.provider;
+            if !force {
+                if self.read_in_flight(media, provider) {
+                    continue;
+                }
+                if let Some(obs) = self.syncs.observed.get(&(media.clone(), provider))
+                    && obs.job.subject == link
+                    && obs.job.session.account() == session.account()
+                    && self.account_job_current(&obs.job)
+                {
+                    continue;
+                }
+            }
+            self.queue_account(media.clone(), session, link, Intent::Read);
+            queued = true;
+        }
+        queued
+    }
+    pub(crate) fn remote_watched_episodes(
+        &self,
+        root: &MediaNode,
+        season: &str,
+        merged: bool,
+    ) -> HashSet<MediaId> {
+        let mut scopes = Vec::new();
+        if merged {
+            if let Ok(children) = self.db.catalog_children(&root.id) {
+                let mut seasons: Vec<_> = children
+                    .into_iter()
+                    .filter(|n| n.kind == Kind::Season && n.season_number.is_some_and(|s| s > 0))
+                    .collect();
+                seasons.sort_by_key(|n| n.season_number);
+                scopes.extend(seasons.into_iter().map(|n| n.id));
+            }
+            if scopes.is_empty() {
+                scopes.push(root.id.clone());
+            }
+        } else if !season.is_empty() {
+            scopes.push(MediaId(season.to_string()));
+        } else {
+            scopes.push(root.id.clone());
+        }
+
+        let mut watched = HashSet::new();
+        for scope in scopes {
+            for provider in [Provider::Bangumi, Provider::Dandanplay] {
+                let Some(obs) = self.syncs.observed.get(&(scope.clone(), provider)) else {
+                    continue;
+                };
+                if !self.account_job_current(&obs.job) {
+                    continue;
+                }
+                watched.extend(match_episodes::watched_in_scope(
+                    &self.db,
+                    &scope,
+                    &obs.job.subject,
+                    &obs.remote,
+                ));
+            }
+        }
+        watched
+    }
+    pub(crate) fn sync_opened(&mut self) {
+        let targets = self.opened_read_targets();
+        if targets.is_empty() {
+            return;
+        }
+        if self.syncs.opened_targets != targets {
+            self.syncs.opened = targets.first().cloned();
+            self.syncs.opened_targets = targets.clone();
+            self.state.sync_note.clear();
+            let mut queued = false;
+            for media in &targets {
+                queued |= self.queue_read_for(media, true);
+            }
+            if queued {
+                self.pump_accounts();
+                self.show_opened();
+            }
+        }
+    }
+    pub(crate) fn sync_opened_refresh(&mut self) {
+        let targets = self.opened_read_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let mut queued = false;
+        for media in &targets {
+            queued |= self.queue_read_for(media, false);
+        }
+        if queued {
+            self.pump_accounts();
+            self.show_opened();
         }
     }
     pub(crate) fn sync_all_again(&mut self) {

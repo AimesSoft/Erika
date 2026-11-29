@@ -243,6 +243,7 @@ impl AnimeEngine {
         self.state.review_open = false;
         self.state.rating_open = false;
         self.show_opened();
+        self.sync_opened();
         self.select_provider_target(&media)?;
         Ok(())
     }

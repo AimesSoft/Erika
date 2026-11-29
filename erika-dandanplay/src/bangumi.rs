@@ -449,6 +449,62 @@ fn parse_subject(subject: i64, body: &Value) -> Result<Subject> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpisodeMeta {
+    pub id: i64,
+    pub kind: site::EpisodeKind,
+    pub number: Option<i64>,
+    pub air_date: Option<String>,
+}
+
+/// Public episode list metadata (type, integer sort number, airdate) used as a
+/// read-only fallback when the logged-in HTML grid omits popup air dates.
+pub async fn subject_episode_meta(subject: i64) -> Result<Vec<EpisodeMeta>> {
+    if subject <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut episodes = Vec::new();
+    for offset in (0..2000).step_by(100) {
+        let page = read(&format!(
+            "/v0/episodes?subject_id={subject}&limit=100&offset={offset}"
+        ))
+        .await?;
+        let Some(rows) = page["data"].as_array() else {
+            break;
+        };
+        for row in rows {
+            let Some(id) = row["id"].as_i64().filter(|id| *id > 0) else {
+                continue;
+            };
+            let ep_type = row["type"].as_i64().unwrap_or(-1);
+            let sort = row["sort"].as_f64();
+            let is_integer = sort.is_some_and(|n| n >= 1.0 && n.fract() == 0.0);
+            let kind = match ep_type {
+                0 if is_integer => site::EpisodeKind::Main,
+                0 | 1 => site::EpisodeKind::Special,
+                _ => site::EpisodeKind::Other,
+            };
+            let number = is_integer.then(|| sort.unwrap() as i64);
+            let air_date = {
+                let raw = text(row, "airdate");
+                (!raw.is_empty()).then(|| raw.to_string())
+            };
+            episodes.push(EpisodeMeta {
+                id,
+                kind,
+                number,
+                air_date,
+            });
+        }
+        if rows.len() < 100
+            || offset + rows.len() >= page["total"].as_u64().unwrap_or_default() as usize
+        {
+            break;
+        }
+    }
+    Ok(episodes)
+}
+
 pub fn details(subject: i64) -> Result<Details> {
     let body = request(&format!("/v0/subjects/{subject}"), None)?;
     let mut details = parse_details(subject, &body)?;

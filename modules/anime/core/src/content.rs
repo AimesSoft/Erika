@@ -287,6 +287,7 @@ pub(super) fn film(
     node: &MediaNode,
     season: &str,
     merged: bool,
+    remote_watched: &std::collections::HashSet<MediaId>,
 ) -> erika_store::catalog::Result<(Vec<anime::Episode>, String)> {
     let images = db.catalog_images();
     let all_items = items(db, node)?;
@@ -321,7 +322,10 @@ pub(super) fn film(
             String::new()
         };
         let file = file(db, &item.id)?;
-        let watched = db.catalog_watched(&item.id)?.is_some_and(|w| w.watched);
+        let watched = match db.catalog_watched(&item.id)? {
+            Some(w) => w.watched,
+            None => remote_watched.contains(&item.id),
+        };
         let (duration, position) = file.as_ref().map_or((0., 0.), |selected| {
             let Some((start, end)) = selected.span else {
                 return (0., 0.);
