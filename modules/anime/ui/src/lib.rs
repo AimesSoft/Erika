@@ -840,7 +840,7 @@ pub fn desktop_details_film(anime: anime::Client, #[session] draft: AnimeDraft) 
             }
             Canvas(height: 4)
             // Only a mouse, which cannot drag it, gets a scroll bar.
-            ScrollView(axis: horizontal, snap: start, position: draft.episode, page: draft.film_page, wheel: cross, drag_scroll: true, indicators: mouse) {
+            ScrollView(axis: horizontal, position: draft.episode, page: draft.film_page, wheel: cross, drag_scroll: true, indicators: mouse) {
                 Row(gap: 26, padding_x: if window.tv { 56 } else { 32 }, padding_y: 16) {
                     ForEach(items: anime.episodes, key: id) |episode| {
                         film_entry(anime: anime, episode: episode)
@@ -1524,7 +1524,7 @@ pub fn phone_details(anime: anime::Client, #[session] draft: AnimeDraft) -> impl
                 }
                 // `.d-strip`: 21.5 points above and below the cells; a
                 // scroll bar only for a mouse.
-                ScrollView(axis: horizontal, snap: start, position: draft.episode, page: draft.film_page, wheel: cross, drag_scroll: true, indicators: mouse) {
+                ScrollView(axis: horizontal, position: draft.episode, page: draft.film_page, wheel: cross, drag_scroll: true, indicators: mouse) {
                     Row(gap: 30, padding_x: 16, padding_y: 21.5) {
                         ForEach(items: anime.episodes, key: id) |episode| {
                             film_entry(anime: anime, episode: episode)
