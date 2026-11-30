@@ -788,4 +788,99 @@ impl Db {
             Ok(rows)
         })
     }
+
+    /// Detailed watch history from `recents`, newest first, including both
+    /// canonically bound works and unbound local/network videos.
+    pub fn watch_history(&self, limit: usize) -> Vec<crate::WatchHistoryEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let images = crate::catalog_images::Images::from_setting(
+            self.setting(crate::catalog_images::KEY).as_deref(),
+        );
+        self.read(|s| {
+            let mut recent: Vec<_> = s.recents.values().collect();
+            recent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.url.cmp(&b.0.url)));
+            recent
+                .into_iter()
+                .take(limit)
+                .map(|(r, played_at)| {
+                    let file = s
+                        .addresses
+                        .iter()
+                        .find(|a| a.source == 1 && a.url == r.url)
+                        .and_then(|a| a.file);
+                    let (position, duration) = file
+                        .and_then(|f| s.progress.get(&f).copied())
+                        .map(|p| (p.0, p.1))
+                        .unwrap_or((r.position, r.duration));
+                    let mut entry = crate::WatchHistoryEntry {
+                        url: r.url.clone(),
+                        title: r.title.clone(),
+                        still: r.still.clone(),
+                        position,
+                        duration,
+                        played_at: *played_at,
+                        work_id: None,
+                        episode_id: None,
+                        season: None,
+                        episode: None,
+                        backdrop: None,
+                        poster: None,
+                    };
+                    if let Some(binding) = file.and_then(|f| s.catalog.bindings.get(&f))
+                        && let Some(first) = binding.items.first()
+                        && let Some(node) = s.catalog.nodes.get(&first.media)
+                        && let Some(work) = s.catalog.nodes.get(&node.root)
+                        && work.kind.work()
+                    {
+                        if !work.title.trim().is_empty() {
+                            entry.title = work.title.clone();
+                        }
+                        entry.work_id = Some(work.id.clone());
+                        let playing = binding
+                            .playing_item(position, duration)
+                            .and_then(|item| s.catalog.nodes.get(&item.media));
+                        entry.episode_id = playing.map(|e| e.id.clone());
+                        entry.season = playing.and_then(|e| e.season_number.map(i64::from));
+                        entry.episode = playing.and_then(|e| e.episode_number.map(i64::from));
+                        let backdrop = images.url(work.artwork.backdrop.as_ref(), 780);
+                        entry.backdrop = (!backdrop.is_empty()).then_some(backdrop);
+                        let poster = images.url(work.artwork.poster.as_ref(), 342);
+                        entry.poster = (!poster.is_empty()).then_some(poster);
+                    }
+                    entry
+                })
+                .collect()
+        })
+    }
+
+    /// Remove every `recent` row linked to `work_id`. Never removes addresses,
+    /// files, bindings, media nodes, watched marks, or playback progress.
+    pub fn remove_recent_for_work(&self, work_id: MediaId) -> usize {
+        let Ok(work_id) = MediaId::parse(&work_id.0) else {
+            return 0;
+        };
+        self.write(|s| {
+            let urls: HashSet<String> = s
+                .addresses
+                .iter()
+                .filter(|a| a.source == 1)
+                .filter_map(|a| {
+                    let file = a.file?;
+                    let binding = s.catalog.bindings.get(&file)?;
+                    let matches = binding.items.iter().any(|item| {
+                        s.catalog
+                            .nodes
+                            .get(&item.media)
+                            .is_some_and(|n| n.root == work_id)
+                    });
+                    matches.then(|| a.url.clone())
+                })
+                .collect();
+            let before = s.recents.len();
+            s.recents.retain(|url, _| !urls.contains(url));
+            before.saturating_sub(s.recents.len())
+        })
+    }
 }

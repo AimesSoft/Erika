@@ -994,3 +994,97 @@ fn prefetch_refreshes_opened_view_only_when_user_already_opened_same_show() {
     assert_eq!(engine.state.show.summary, "预取命中当前打开详情");
     assert_eq!(engine.state.episodes.len(), 1);
 }
+
+#[test]
+fn watch_history_lists_bound_and_unbound_and_supports_play_open_and_remove() {
+    let mut engine = engine();
+    let (work, _, regular) = series(&engine, 3);
+    let ep1_url = "file:///v/ep1.mkv";
+    let ep2_url = "file:///v/ep2.mkv";
+    let unbound_url = "https://stream.invalid/clip.mp4";
+
+    bind(
+        &engine,
+        ep1_url,
+        vec![item(&regular.episodes[0].id, None, None)],
+        600.0,
+        1440.0,
+    );
+    watched(&engine, &regular.episodes[0].id, true);
+    bind(
+        &engine,
+        ep2_url,
+        vec![item(&regular.episodes[1].id, None, None)],
+        300.0,
+        1440.0,
+    );
+    engine.db.remember(unbound_url, "网络片段", None, 90.0, 300.0);
+
+    engine.history_changed().unwrap();
+    assert!(engine.state.has_stage);
+    assert!(engine.state.has_watch_history);
+    assert_eq!(engine.state.watch_history_count, 3);
+    assert!(!engine.state.watch_history_open);
+
+    engine.show_watch_history(true).unwrap();
+    assert!(engine.state.watch_history_open);
+    assert_eq!(engine.state.watch_history.len(), 3);
+    // Newest first: unbound -> ep2 -> ep1.
+    assert_eq!(engine.state.watch_history[0].url, unbound_url);
+    assert_eq!(engine.state.watch_history[0].work_id, "");
+    assert_eq!(engine.state.watch_history[0].title, "网络片段");
+    assert_eq!(engine.state.watch_history[0].chapter, "");
+    assert_eq!(engine.state.watch_history[0].left, 4);
+    assert!((engine.state.watch_history[0].progress - 0.3).abs() < 1e-6);
+    assert!(!engine.state.watch_history[0].watched_at.is_empty());
+
+    assert_eq!(engine.state.watch_history[1].url, ep2_url);
+    assert_eq!(engine.state.watch_history[1].work_id, work.node.id.0);
+    assert_eq!(engine.state.watch_history[1].title, "旅途");
+    assert_eq!(engine.state.watch_history[1].chapter, "S01E02");
+    assert_eq!(engine.state.watch_history[1].left, 19);
+
+    // play_history closes the sheet for both bound and unbound entries.
+    engine.play_history(ep2_url.into()).unwrap();
+    assert!(!engine.state.watch_history_open);
+    engine.show_watch_history(true).unwrap();
+    engine.play_history(unbound_url.into()).unwrap();
+    assert!(!engine.state.watch_history_open);
+    assert_eq!(
+        engine.play_history("file:///missing.mkv".into()).unwrap_err().code,
+        "no_such_history"
+    );
+
+    // open_from_history closes the sheet and opens the work's details page.
+    engine.show_watch_history(true).unwrap();
+    engine.open_from_history(work.node.id.0.clone()).unwrap();
+    assert!(!engine.state.watch_history_open);
+    assert_eq!(engine.state.opened, work.node.id.0);
+
+    // remove_history deletes only the single URL.
+    engine.remove_history(unbound_url.into()).unwrap();
+    assert_eq!(engine.state.watch_history_count, 2);
+    assert!(!engine.state.watch_history.iter().any(|i| i.url == unbound_url));
+    assert!(engine.state.has_stage);
+
+    // remove_watching rejects invalid IDs and removes all recent rows for the work
+    // without touching library watched marks or bindings.
+    assert_eq!(
+        engine.remove_watching("not-a-uuid".into()).unwrap_err().code,
+        "unknown_show"
+    );
+    engine.remove_watching(work.node.id.0.clone()).unwrap();
+    assert!(!engine.state.has_stage);
+    assert!(!engine.state.has_watch_history);
+    assert_eq!(engine.state.watch_history_count, 0);
+    assert!(engine.state.watch_history.is_empty());
+    assert!(
+        engine
+            .db
+            .catalog_watched(&regular.episodes[0].id)
+            .unwrap()
+            .unwrap()
+            .watched
+    );
+    assert_eq!(engine.db.catalog_files(&work.node.id).unwrap().len(), 2);
+}

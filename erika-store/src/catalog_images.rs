@@ -2,10 +2,17 @@
 use crate::{Db, catalog::Result};
 use erika_catalog::artwork::{Asset, ImageConfiguration};
 
-const KEY: &str = "catalog.tmdb.images";
+pub(crate) const KEY: &str = "catalog.tmdb.images";
 #[derive(Default)]
 pub struct Images(Option<ImageConfiguration>);
 impl Images {
+    pub(crate) fn from_setting(setting: Option<&str>) -> Self {
+        Self(
+            setting
+                .and_then(|v| serde_json::from_str(v).ok())
+                .and_then(|v| ImageConfiguration::parse(&v).ok()),
+        )
+    }
     pub fn url(&self, asset: Option<&Asset>, width: u32) -> String {
         asset
             .and_then(|a| a.url(self.0.as_ref(), width).ok())
@@ -14,11 +21,7 @@ impl Images {
 }
 impl Db {
     pub fn catalog_images(&self) -> Images {
-        Images(
-            self.setting(KEY)
-                .and_then(|v| serde_json::from_str(&v).ok())
-                .and_then(|v| ImageConfiguration::parse(&v).ok()),
-        )
+        Images::from_setting(self.setting(KEY).as_deref())
     }
     pub fn catalog_images_fresh(&self, now: i64) -> bool {
         self.setting(KEY)

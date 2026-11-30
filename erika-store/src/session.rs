@@ -268,6 +268,15 @@ impl Db {
                 .map(str::to_owned)
                 .or_else(|| s.recents.get(url).and_then(|r| r.0.still.clone()));
             s.address(1, url, 0, 0, None);
+            // Later than every other, even within one second (matches SQLite).
+            let played_at = crate::now().max(
+                s.recents
+                    .values()
+                    .map(|(_, at)| *at)
+                    .max()
+                    .unwrap_or(0)
+                    + 1,
+            );
             s.recents.insert(
                 url.into(),
                 (
@@ -278,7 +287,7 @@ impl Db {
                         position,
                         duration,
                     },
-                    crate::now(),
+                    played_at,
                 ),
             );
         });

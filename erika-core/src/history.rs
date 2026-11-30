@@ -12,7 +12,7 @@ const SAVE_EVERY: f64 = 10.0;
 
 /// Where a video picks up: where it stopped, unless that was in its first
 /// seconds or at its very end.
-fn resume_point(position: f64, duration: f64) -> f64 {
+pub(super) fn resume_point(position: f64, duration: f64) -> f64 {
     if position > 5.0 && (duration <= 0.0 || position < duration - 15.0) {
         position
     } else {

@@ -902,6 +902,58 @@ impl erika::Commands for ErikaEngine {
         Ok(())
     }
 
+    fn play_history(
+        &mut self,
+        source: MediaSource,
+        title: String,
+        position: f64,
+    ) -> Result<(), CommandError> {
+        if !position.is_finite() || position < 0.0 {
+            return Err(CommandError::new("invalid_time", "播放位置不正确"));
+        }
+        if source.url.trim().is_empty() {
+            return Err(CommandError::new("invalid_source", "播放地址为空"));
+        }
+        let trimmed = title.trim();
+        let display_title = if !trimmed.is_empty() {
+            without_extension(trimmed)
+        } else {
+            self.source_name(&source)
+        };
+        let (file, fingerprint) = self.identify(&source);
+        let (start, progress) = if !self.state.preferences.remember_position {
+            (0.0, 0.0)
+        } else if let Some(file_id) = file
+            && self.db.progress(file_id).is_some()
+        {
+            self.saved_position(Some(file_id))
+        } else {
+            (history::resume_point(position, 0.0), 0.0)
+        };
+        self.launch_playback(player::PlaybackLaunch {
+            title: display_title,
+            subtitle: player::source_note(&source),
+            still: no_picture(),
+            progress,
+            source: Some(source),
+            start,
+            entry: bern::current_entry(),
+            file,
+            fingerprint,
+            recognize: true,
+            from_stage: false,
+            media_playing: None,
+            from_queue: false,
+            preserve_start_elapsed: false,
+        });
+        Ok(())
+    }
+
+    fn history_removed(&mut self) -> Result<(), CommandError> {
+        self.show_recents();
+        Ok(())
+    }
+
     fn play(
         &mut self,
         title: String,

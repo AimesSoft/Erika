@@ -75,10 +75,18 @@ pub fn desktop_home(app: erika::Client, anime: anime::Client) -> impl View {
                     Spacer
                 }
                 Canvas(height: 18)
+                Row(gap: 10, align: baseline) {
+                    Text(content: tr! { "zh-Hans" => "最近观看", "en" => "Recently watched" }, style: title3)
+                    Spacer
+                    Button(id: watch_history, label: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, prominence: plain, variant: more_link) => anime.show_watch_history(true)
+                }
+                Canvas(height: 12)
                 if anime.has_stage {
                     stage(anime: anime)
-                    Canvas(height: 30)
+                } else {
+                    stage_empty(height: if window.tv { 240.0 } else { 200.0 }, edge_height: if window.tv { 238.0 } else { 198.0 }, dash_height: if window.tv { 220.0 } else { 180.0 })
                 }
+                Canvas(height: 30)
                 timeline(app: app, anime: anime)
                 // The other modules' sections, as the library's recently added.
                 Slot(id: home_sections)
@@ -109,16 +117,142 @@ pub fn stage(anime: anime::Client) -> impl View {
     }
 }
 
+/// Empty dashed frame shown under "Recently watched" when no history exists.
+#[component]
+pub fn stage_empty(height: f64, edge_height: f64, dash_height: f64) -> impl View {
+    ui! {
+        Stack(align: center, height: height) {
+            Canvas(height: height) {
+                Shape(kind: rounded, corner: card, fill: fill.subtle)
+            }
+            Column(padding: 1) {
+                Canvas(height: edge_height) {
+                    Shape(kind: rounded, corner: frame_edge, stroke: text.placeholder, stroke_width: 2)
+                }
+            }
+            Column(padding: 10) {
+                Canvas(height: dash_height) {
+                    Shape(kind: rounded, corner: frame_dash, stroke: text.placeholder, stroke_width: 1.5, dash: 4.5, dash_gap: 3)
+                }
+            }
+            Column(gap: 8, align: center) {
+                Stack(variant: pure_symbol, width: 40, height: 40, align: center) {
+                    Label(title: tr! { "zh-Hans" => "最近观看", "en" => "Recently watched" }, icon: "play.rectangle", display: icon, font_size: 32)
+                }
+                Text(content: tr! { "zh-Hans" => "暂无观看记录", "en" => "No watch history yet" }, emphasis: secondary)
+            }
+        }
+    }
+}
+
+/// Detailed watch history sheet opened from the home page or foldable stage column.
+#[component]
+pub fn watch_history_modal(anime: anime::Client) -> impl View {
+    ui! {
+        Modal(width: 640, cover: compact, appear: pop_in, disappear: fade) {
+            Column(gap: 12, padding: 18) {
+                Row(gap: 10, align: center) {
+                    Text(content: tr! { "zh-Hans" => "观看记录", "en" => "Watch History" }, style: title3)
+                    if anime.has_watch_history {
+                        Text(content: tr! { "zh-Hans" => "{count} 条", "en" => "{count}"; count: anime.watch_history_count }, style: caption, emphasis: secondary)
+                    }
+                    Spacer
+                    IconButton(id: close_watch_history, icon: "xmark", prominence: plain, label: tr! { "zh-Hans" => "关闭", "en" => "Close" }) => anime.show_watch_history(false)
+                }
+                if anime.has_watch_history {
+                    Column(height: 420) {
+                        ScrollView {
+                            Column(gap: 4) {
+                                ForEach(items: anime.watch_history, key: url) |item| {
+                                    watch_history_row(anime: anime, item: item)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Stack(height: 420, align: center) {
+                        Column(gap: 8, align: center) {
+                            Stack(variant: pure_symbol, width: 40, height: 40, align: center) {
+                                Label(title: tr! { "zh-Hans" => "观看记录", "en" => "Watch History" }, icon: "play.rectangle", display: icon, font_size: 32)
+                            }
+                            Text(content: tr! { "zh-Hans" => "暂无观看记录", "en" => "No watch history yet" }, emphasis: secondary)
+                        }
+                    }
+                }
+            }
+        } => anime.show_watch_history(false)
+    }
+}
+
+#[component]
+pub fn watch_history_row(anime: anime::Client, item: anime::WatchHistoryItem) -> impl View {
+    ui! {
+        Button(id: history_row, label: item.title, variant: row, width: fill) {
+            Row(gap: 12, align: center) {
+                Stack(align: bottom_leading, width: 96, height: 54, variant: thumbnail) {
+                    if item.still.url != "" {
+                        Image(source: item.still, width: 96, height: 54, fit: cover, corner: thumb, label: item.title)
+                    } else {
+                        Stack(align: center, width: 96, height: 54) {
+                            Canvas(width: 96, height: 54) {
+                                Shape(kind: rect, corner: thumb, fill: fill.subtle)
+                            }
+                            Stack(variant: pure_symbol, width: 24, height: 24, align: center) {
+                                Label(title: item.title, icon: "play.rectangle", display: icon, font_size: 18)
+                            }
+                        }
+                    }
+                    if item.progress > 0.0 {
+                        Rail {
+                            Canvas(from: 0, to: item.progress, height: 3) {
+                                Shape(kind: rect, fill: accent)
+                            }
+                        }
+                    }
+                }
+                Column(gap: 3) {
+                    Text(content: item.title, style: headline, lines: 1)
+                    Row(gap: 8, align: center) {
+                        if item.chapter != "" {
+                            Text(content: item.chapter, style: caption, emphasis: secondary, lines: 1)
+                        }
+                        if item.left > 0 {
+                            Text(content: tr! { "zh-Hans" => "剩 {left} 分钟", "en" => "{left} min left"; left: item.left }, style: caption, emphasis: secondary, lines: 1)
+                        }
+                        if item.watched_at != "" {
+                            Text(content: item.watched_at, style: caption, emphasis: secondary, lines: 1)
+                        }
+                    }
+                }
+                Spacer
+            }
+            ContextMenu {
+                MenuItem(id: ctx_history_play, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => anime.play_history(item.url)
+                MenuItem(id: ctx_history_details, label: tr! { "zh-Hans" => "查看番剧详情", "en" => "Show Details" }, icon: "info.circle", enabled: item.work_id != "") => anime.open_from_history(item.work_id)
+                Divider
+                MenuItem(id: ctx_history_remove, label: tr! { "zh-Hans" => "移除观看记录", "en" => "Remove from History" }, icon: "trash", role: destructive) => anime.remove_history(item.url)
+            }
+        } => anime.play_history(item.url)
+    }
+}
+
 /// The frame of what was watched last, with its way to go on: what a
 /// foldable's right half shows while nothing is open there.
 #[component]
 pub fn stage_column(anime: anime::Client) -> impl View {
     ui! {
         ScrollView(appear: page_in) {
-            Column(gap: 16, padding_x: 16, padding_y: 16) {
+            Column(gap: 12, padding_x: 16, padding_y: 16) {
+                Row(gap: 10, align: baseline) {
+                    Text(content: tr! { "zh-Hans" => "最近观看", "en" => "Recently watched" }, style: title3)
+                    Spacer
+                    Button(id: fold_watch_history, label: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, prominence: plain, variant: more_link) => anime.show_watch_history(true)
+                }
                 if anime.has_stage {
                     phone_stage(anime: anime)
                     stage_side(anime: anime)
+                } else {
+                    stage_empty(height: 180.0, edge_height: 178.0, dash_height: 160.0)
                 }
             }
         }
@@ -150,6 +284,12 @@ pub fn stage_frame(anime: anime::Client) -> impl View {
                     } else {
                         Label(title: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill", display: icon, style: title2, appearance: dark, reveal: hover)
                     }
+                }
+                ContextMenu {
+                    MenuItem(id: ctx_stage_play, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => anime.resume(anime.stage.id)
+                    MenuItem(id: ctx_stage_details, label: tr! { "zh-Hans" => "查看番剧详情", "en" => "Show Details" }, icon: "info.circle") => anime.open(anime.stage.id)
+                    Divider
+                    MenuItem(id: ctx_stage_remove, label: tr! { "zh-Hans" => "移除观看记录", "en" => "Remove from History" }, icon: "trash", role: destructive) => anime.remove_watching(anime.stage.id)
                 }
             } => anime.resume(anime.stage.id)
     }
@@ -224,6 +364,12 @@ pub fn stage_side(anime: anime::Client) -> impl View {
                                     }
                                 } => anime.resume(watching.id)
                             }
+                            }
+                            ContextMenu {
+                                MenuItem(id: ctx_also_play, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => anime.resume(watching.id)
+                                MenuItem(id: ctx_also_details, label: tr! { "zh-Hans" => "查看番剧详情", "en" => "Show Details" }, icon: "info.circle") => anime.open(watching.id)
+                                Divider
+                                MenuItem(id: ctx_also_remove, label: tr! { "zh-Hans" => "移除观看记录", "en" => "Remove from History" }, icon: "trash", role: destructive) => anime.remove_watching(watching.id)
                             }
                         }
                     }
@@ -1237,6 +1383,16 @@ pub fn phone_home(app: erika::Client, anime: anime::Client) -> impl View {
             Column(gap: 0) {
                 // The shell's header row scrolls with the page.
                 Slot(id: page_header)
+                Column(gap: 0, padding_x: 16) {
+                    Row(gap: 10, align: baseline) {
+                        Text(content: tr! { "zh-Hans" => "最近观看", "en" => "Recently watched" }, style: title3)
+                        Spacer
+                        Button(id: phone_watch_history, label: tr! { "zh-Hans" => "观看记录", "en" => "History" }) {
+                            Text(content: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, font_size: 13, emphasis: secondary)
+                        } => anime.show_watch_history(true)
+                    }
+                    Canvas(height: 12)
+                }
                 if anime.has_stage {
                 Column(gap: 0, padding_x: 16) {
                     phone_stage(anime: anime)
@@ -1276,9 +1432,13 @@ pub fn phone_home(app: erika::Client, anime: anime::Client) -> impl View {
                         }
                     }
                 }
+                } else {
+                Column(gap: 0, padding_x: 16) {
+                    stage_empty(height: 140.0, edge_height: 138.0, dash_height: 120.0)
+                }
                 }
                 Column(gap: 0, padding_x: 16) {
-                    Canvas(height: if anime.has_stage { 32.7 } else { 4 })
+                    Canvas(height: if anime.has_stage { 32.7 } else { 24.0 })
                     Row(gap: 10, align: baseline) {
                         Text(content: tr! { "zh-Hans" => "今日更新", "en" => "Airing today" }, style: title3)
                         Spacer
@@ -1379,6 +1539,12 @@ pub fn phone_stage(anime: anime::Client) -> impl View {
                     Label(title: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill", display: icon, font_size: 28)
                 }
             }
+            ContextMenu {
+                MenuItem(id: ctx_phone_stage_play, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => anime.resume(anime.stage.id)
+                MenuItem(id: ctx_phone_stage_details, label: tr! { "zh-Hans" => "查看番剧详情", "en" => "Show Details" }, icon: "info.circle") => anime.open(anime.stage.id)
+                Divider
+                MenuItem(id: ctx_phone_stage_remove, label: tr! { "zh-Hans" => "移除观看记录", "en" => "Remove from History" }, icon: "trash", role: destructive) => anime.remove_watching(anime.stage.id)
+            }
         } => anime.resume(anime.stage.id)
     }
 }
@@ -1431,6 +1597,12 @@ pub fn phone_card(anime: anime::Client, watching: anime::Watching) -> impl View 
                     }
                     Canvas(width: 1, height: 10)
                 }
+            }
+            ContextMenu {
+                MenuItem(id: ctx_phone_card_play, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => anime.resume(watching.id)
+                MenuItem(id: ctx_phone_card_details, label: tr! { "zh-Hans" => "查看番剧详情", "en" => "Show Details" }, icon: "info.circle") => anime.open(watching.id)
+                Divider
+                MenuItem(id: ctx_phone_card_remove, label: tr! { "zh-Hans" => "移除观看记录", "en" => "Remove from History" }, icon: "trash", role: destructive) => anime.remove_watching(watching.id)
             }
         }
     }

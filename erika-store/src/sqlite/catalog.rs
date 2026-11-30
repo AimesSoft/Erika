@@ -961,6 +961,118 @@ impl Db {
         }
         Ok(result)
     }
+
+    /// Detailed watch history from `recent` (`source_id = OPENED`), newest first,
+    /// including both canonically bound works and unbound local/network videos.
+    pub fn watch_history(&self, limit: usize) -> Vec<crate::WatchHistoryEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let images = self.catalog_images();
+        super::logged(
+            (|| -> rusqlite::Result<Vec<crate::WatchHistoryEntry>> {
+                let mut stmt = self.conn.prepare(
+                    "SELECT r.path, r.title, r.still,
+                            coalesce(p.position, r.position),
+                            coalesce(p.duration, r.duration),
+                            r.played_at,
+                            ad.file_id
+                     FROM recent r
+                     LEFT JOIN address ad ON ad.source_id = r.source_id AND ad.path = r.path
+                     LEFT JOIN progress p ON p.file_id = ad.file_id
+                     WHERE r.source_id = ?1
+                     ORDER BY r.played_at DESC, r.path
+                     LIMIT ?2",
+                )?;
+                let rows = stmt
+                    .query_map(params![super::OPENED, limit as i64], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, f64>(3)?,
+                            r.get::<_, f64>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, Option<i64>>(6)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut entries = Vec::with_capacity(rows.len());
+                for (url, recent_title, still, position, duration, played_at, file_id) in rows {
+                    let mut entry = crate::WatchHistoryEntry {
+                        url,
+                        title: recent_title,
+                        still,
+                        position,
+                        duration,
+                        played_at,
+                        work_id: None,
+                        episode_id: None,
+                        season: None,
+                        episode: None,
+                        backdrop: None,
+                        poster: None,
+                    };
+                    if let Some(file_id) = file_id
+                        && let Ok(Some(binding)) = self.catalog_binding(file_id)
+                        && let Some(first) = binding.items.first()
+                        && let Ok(Some(node)) = self.catalog_node(&first.media)
+                        && let Ok(Some(work)) = self.catalog_node(&node.root)
+                        && work.kind.work()
+                    {
+                        if !work.title.trim().is_empty() {
+                            entry.title = work.title.clone();
+                        }
+                        entry.work_id = Some(work.id.clone());
+                        let playing = binding
+                            .playing_item(position, duration)
+                            .and_then(|item| self.catalog_node(&item.media).ok().flatten());
+                        entry.episode_id = playing.as_ref().map(|e| e.id.clone());
+                        entry.season = playing
+                            .as_ref()
+                            .and_then(|e| e.season_number.map(i64::from));
+                        entry.episode = playing
+                            .as_ref()
+                            .and_then(|e| e.episode_number.map(i64::from));
+                        let backdrop = images.url(work.artwork.backdrop.as_ref(), 780);
+                        entry.backdrop = (!backdrop.is_empty()).then_some(backdrop);
+                        let poster = images.url(work.artwork.poster.as_ref(), 342);
+                        entry.poster = (!poster.is_empty()).then_some(poster);
+                    }
+                    entries.push(entry);
+                }
+                Ok(entries)
+            })(),
+            "read watch history",
+        )
+        .unwrap_or_default()
+    }
+
+    /// Remove every `recent` row (`source_id = OPENED`) linked to `work_id`.
+    /// Never removes addresses, files, bindings, media nodes, watched marks, or progress.
+    pub fn remove_recent_for_work(&self, work_id: MediaId) -> usize {
+        let Ok(work_id) = MediaId::parse(&work_id.0) else {
+            return 0;
+        };
+        super::logged(
+            self.conn.execute(
+                "DELETE FROM recent
+                 WHERE source_id = ?1
+                   AND path IN (
+                       SELECT ad.path
+                       FROM address ad
+                       JOIN file_binding b ON b.file_id = ad.file_id
+                       JOIN file_binding_item bi ON bi.file_id = b.file_id
+                       JOIN media_node n ON n.id = bi.media_id
+                       WHERE ad.source_id = ?1
+                         AND n.root_id = ?2
+                   )",
+                params![super::OPENED, work_id.0],
+            ),
+            "remove recent videos for work",
+        )
+        .unwrap_or(0)
+    }
 }
 
 #[path = "catalog/requests.rs"]

@@ -236,6 +236,50 @@ fn chapter(node: &MediaNode) -> String {
     }
 }
 
+pub(super) fn watch_history_item(
+    entry: &erika_store::WatchHistoryEntry,
+    clock: &crate::clock::Clock,
+) -> anime::WatchHistoryItem {
+    let still = entry
+        .still
+        .as_deref()
+        .filter(|s| std::path::Path::new(s).exists())
+        .map(MediaSource::file)
+        .or_else(|| {
+            entry
+                .backdrop
+                .as_deref()
+                .or(entry.poster.as_deref())
+                .map(MediaSource::new)
+        })
+        .unwrap_or_else(|| MediaSource::new(""));
+    let chapter = match (entry.season, entry.episode) {
+        (Some(s), Some(e)) => format!("S{s:02}E{e:02}"),
+        (None, Some(e)) => format!("E{e:02}"),
+        _ => String::new(),
+    };
+    let left = ((entry.duration - entry.position).max(0.0) / 60.0).ceil() as i64;
+    let progress = if entry.duration > 0.0 {
+        (entry.position / entry.duration).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    anime::WatchHistoryItem {
+        url: entry.url.clone(),
+        work_id: entry
+            .work_id
+            .as_ref()
+            .map(|id| id.0.clone())
+            .unwrap_or_default(),
+        title: entry.title.clone(),
+        chapter,
+        still,
+        left,
+        progress,
+        watched_at: clock.format_watched_at(entry.played_at),
+    }
+}
+
 pub(super) struct SelectedFile {
     pub file: MediaFile,
     pub span: Option<(f64, Option<f64>)>,
