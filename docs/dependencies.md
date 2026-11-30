@@ -1,6 +1,6 @@
 # Cargo 依赖与本地联调
 
-仓库内 `Cargo.toml` 的 Bern 固定到 `v0.3.5`（提交 `0177b73634011b99ddee6250be1521e892b440d0`，包含 `ScrollView` 跨平台滚动位置恢复、全端本地回环 HTTP 链接打开、WinUI 3 深色主题与标题栏/合并菜单栏修复及 Web 模糊合成优化等）；liberika 用 Git 依赖，固定到提交。GitHub 或另一台电脑检出 Erika 后，Cargo 会下载同一份源码，无需本机的绝对路径。
+仓库内 `Cargo.toml` 的 Bern 固定到 `v0.3.5`（提交 `51592cbce85699b7936b6a4ae61dc24ce6c86fc3`，包含 `ScrollView` 跨平台滚动位置恢复、全端本地回环 HTTP 链接打开、WinUI 3 深色主题与标题栏/合并菜单栏修复及 Web 模糊合成优化等）；liberika 用 Git 依赖，固定到提交。GitHub 或另一台电脑检出 Erika 后，Cargo 会下载同一份源码，无需本机的绝对路径。
 
 liberika 当前固定到提交 `03ea6871820bef7776bf1c812df6d04d59a8bc5a`（HDR10 主控元数据保留与异常峰值过滤、渲染器设备丢失恢复、音频按播放时长限流预充、退出媒体时中断挂起 HTTP 打开、Web 端嵌入 ASS 长字幕与全画布弹幕修复等）。后续升级时更新版本或 `rev`，以及 `Cargo.lock`。
 
@@ -9,7 +9,7 @@ liberika 当前固定到提交 `03ea6871820bef7776bf1c812df6d04d59a8bc5a`（HDR1
 `bern` 命令与 `Cargo.toml` 里的 Bern 同一版本：命令带着生成各平台工程的模板，与应用依赖的 Bern 一致才能构建。
 
 ```sh
-cargo install --locked --git https://github.com/AimesSoft/Bern --rev 0177b73634011b99ddee6250be1521e892b440d0 bern-cli
+cargo install --locked --git https://github.com/AimesSoft/Bern --rev 51592cbce85699b7936b6a4ae61dc24ce6c86fc3 bern-cli
 ```
 
 升级 Bern 时，根目录 `Cargo.toml` 的 `bern`、`erika-core/Cargo.toml` 的 `bern-script`、`.github/workflows/release.yml` 的 `BERN_REV` 与这条命令一起换，再装一次。之后在 Erika 根目录运行 `bern run`、`bern build --target <目标>`、`bern package --target <目标>`；`bern doctor` 列出本机构建各目标还缺什么。
