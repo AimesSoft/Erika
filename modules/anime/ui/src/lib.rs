@@ -78,7 +78,7 @@ pub fn desktop_home(app: erika::Client, anime: anime::Client) -> impl View {
                 Row(gap: 10, align: baseline) {
                     Text(content: tr! { "zh-Hans" => "最近观看", "en" => "Recently watched" }, style: title3)
                     Spacer
-                    Button(id: watch_history, label: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, prominence: plain, variant: more_link) => anime.show_watch_history(true)
+                    Button(id: watch_history, label: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, prominence: plain, variant: more_link, anchor: watch_history) => anime.show_watch_history(true)
                 }
                 Canvas(height: 12)
                 if anime.has_stage {
@@ -149,7 +149,7 @@ pub fn stage_empty(height: f64, edge_height: f64, dash_height: f64) -> impl View
 #[component]
 pub fn watch_history_modal(anime: anime::Client) -> impl View {
     ui! {
-        Modal(width: 640, cover: compact, appear: pop_in, disappear: fade) {
+        Modal(width: 640, cover: compact, from: watch_history) {
             Column(gap: 12, padding: 18) {
                 Row(gap: 10, align: center) {
                     Text(content: tr! { "zh-Hans" => "观看记录", "en" => "Watch History" }, style: title3)
@@ -157,7 +157,6 @@ pub fn watch_history_modal(anime: anime::Client) -> impl View {
                         Text(content: tr! { "zh-Hans" => "{count} 条", "en" => "{count}"; count: anime.watch_history_count }, style: caption, emphasis: secondary)
                     }
                     Spacer
-                    IconButton(id: close_watch_history, icon: "xmark", prominence: plain, label: tr! { "zh-Hans" => "关闭", "en" => "Close" }) => anime.show_watch_history(false)
                 }
                 if anime.has_watch_history {
                     Column(height: 420) {
@@ -246,7 +245,7 @@ pub fn stage_column(anime: anime::Client) -> impl View {
                 Row(gap: 10, align: baseline) {
                     Text(content: tr! { "zh-Hans" => "最近观看", "en" => "Recently watched" }, style: title3)
                     Spacer
-                    Button(id: fold_watch_history, label: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, prominence: plain, variant: more_link) => anime.show_watch_history(true)
+                    Button(id: fold_watch_history, label: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, prominence: plain, variant: more_link, anchor: watch_history) => anime.show_watch_history(true)
                 }
                 if anime.has_stage {
                     phone_stage(anime: anime)
@@ -540,6 +539,21 @@ pub fn details(
             if anime.episode_list_open {
                 episode_list_modal(app: app, anime: anime)
             }
+            if anime.comments_open {
+                Modal(width: 460, cover: compact, from: detail_comments) {
+                    comments_popover(anime: anime)
+                } => anime.show_comments(false)
+            }
+            if anime.review_open {
+                Modal(width: 440, cover: compact, from: detail_review) {
+                    rate_review_popover(anime: anime)
+                } => anime.show_review(false)
+            }
+            if anime.mapping_open {
+                Modal(width: 460, cover: compact, from: detail_provider) {
+                    provider_popover(anime: anime)
+                } => anime.show_mappings(false)
+            }
         }
     }
 }
@@ -552,7 +566,7 @@ pub fn episode_list_modal(
     #[session] draft: AnimeDraft,
 ) -> impl View {
     ui! {
-        Modal(width: 640, cover: compact) {
+        Modal(width: 640, cover: compact, from: episode_list) {
             Column(gap: 12, padding: 18) {
                 if anime.episode_jump_target != "" {
                     Watch(value: anime.episode_jump_seq) => draft.episode_list_pos.set(anime.episode_jump_target)
@@ -718,11 +732,11 @@ pub fn status_popover(anime: anime::Client) -> impl View {
     }
 }
 
-/// Bangumi reviews bubble opened from the comments icon beside status.
+/// Bangumi reviews sheet opened from the comments icon beside status.
 #[component]
 pub fn comments_popover(anime: anime::Client) -> impl View {
     ui! {
-        Column(gap: 12, width: 420, height: 420) {
+        Column(gap: 12, padding: 18, height: 420) {
             Row(gap: 8, align: center) {
                 Text(content: tr! { "zh-Hans" => "评论", "en" => "Comments" }, style: headline)
                 Spacer
@@ -735,11 +749,11 @@ pub fn comments_popover(anime: anime::Client) -> impl View {
     }
 }
 
-/// Combined watch-status, rating and review bubble opened from the compose icon.
+/// Combined watch-status, rating and review sheet opened from the compose icon.
 #[component]
 pub fn rate_review_popover(anime: anime::Client, #[session] draft: AnimeDraft) -> impl View {
     ui! {
-        Column(gap: 12, width: 380) {
+        Column(gap: 12, padding: 18) {
             if !anime.review_loading {
                 Watch(value: anime.review_loading) => draft.review.set(anime.review_text)
             }
@@ -816,16 +830,10 @@ pub fn detail_action_capsule(anime: anime::Client) -> impl View {
             PopoverButton(id: status, icon: "heart", label: anime.show.status, open: anime.status_open) {
                 status_popover(anime: anime)
             } => anime.show_status(anime.status_open)
-            PopoverButton(id: comments, icon: "bubble.left.and.bubble.right", label: tr! { "zh-Hans" => "评论", "en" => "Comments" }, open: anime.comments_open) {
-                comments_popover(anime: anime)
-            } => anime.show_comments(anime.comments_open)
-            PopoverButton(id: review_rate, icon: "square.and.pencil", label: tr! { "zh-Hans" => "评价与打分", "en" => "Rate and review" }, open: anime.review_open) {
-                rate_review_popover(anime: anime)
-            } => anime.show_review(anime.review_open)
+            IconButton(id: comments, icon: "bubble.left.and.bubble.right", label: tr! { "zh-Hans" => "评论", "en" => "Comments" }, anchor: detail_comments) => anime.show_comments(true)
+            IconButton(id: review_rate, icon: "square.and.pencil", label: tr! { "zh-Hans" => "评价与打分", "en" => "Rate and review" }, anchor: detail_review) => anime.show_review(true)
             if anime.can_map {
-                PopoverButton(id: provider_links, icon: "link", label: tr! { "zh-Hans" => "提供方关联", "en" => "Provider links" }, open: anime.mapping_open) {
-                    provider_popover(anime: anime)
-                } => anime.show_mappings(anime.mapping_open)
+                IconButton(id: provider_links, icon: "link", label: tr! { "zh-Hans" => "提供方关联", "en" => "Provider links" }, anchor: detail_provider) => anime.show_mappings(true)
             }
         }
     }
@@ -981,7 +989,7 @@ pub fn desktop_details_film(anime: anime::Client, #[session] draft: AnimeDraft) 
                 ControlGroup(label: tr! { "zh-Hans" => "剧集翻页", "en" => "Page episodes" }, height: 36) {
                     IconButton(id: film_back, icon: "chevron.left", label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }) => draft.film_page.add(-1)
                     IconButton(id: film_on, icon: "chevron.right", label: tr! { "zh-Hans" => "下一页", "en" => "Next" }) => draft.film_page.add(1)
-                    IconButton(id: film_list, icon: "list.bullet", label: tr! { "zh-Hans" => "剧集列表", "en" => "Episodes" }) => anime.show_episode_list(true)
+                    IconButton(id: film_list, icon: "list.bullet", label: tr! { "zh-Hans" => "剧集列表", "en" => "Episodes" }, anchor: episode_list) => anime.show_episode_list(true)
                 }
             }
             Canvas(height: 4)
@@ -1387,7 +1395,7 @@ pub fn phone_home(app: erika::Client, anime: anime::Client) -> impl View {
                     Row(gap: 10, align: baseline) {
                         Text(content: tr! { "zh-Hans" => "最近观看", "en" => "Recently watched" }, style: title3)
                         Spacer
-                        Button(id: phone_watch_history, label: tr! { "zh-Hans" => "观看记录", "en" => "History" }) {
+                        Button(id: phone_watch_history, label: tr! { "zh-Hans" => "观看记录", "en" => "History" }, anchor: watch_history) {
                             Text(content: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, font_size: 13, emphasis: secondary)
                         } => anime.show_watch_history(true)
                     }
@@ -1689,7 +1697,7 @@ pub fn phone_details(anime: anime::Client, #[session] draft: AnimeDraft) -> impl
                         ControlGroup(label: tr! { "zh-Hans" => "剧集翻页", "en" => "Page episodes" }, height: 36) {
                             IconButton(id: phone_film_back, icon: "chevron.left", label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }) => draft.film_page.add(-1)
                             IconButton(id: phone_film_on, icon: "chevron.right", label: tr! { "zh-Hans" => "下一页", "en" => "Next" }) => draft.film_page.add(1)
-                            IconButton(id: phone_film_list, icon: "list.bullet", label: tr! { "zh-Hans" => "剧集列表", "en" => "Episodes" }) => anime.show_episode_list(true)
+                            IconButton(id: phone_film_list, icon: "list.bullet", label: tr! { "zh-Hans" => "剧集列表", "en" => "Episodes" }, anchor: episode_list) => anime.show_episode_list(true)
                         }
                     }
                     Canvas(height: 6)
