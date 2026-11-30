@@ -118,6 +118,28 @@ pub mod anime {
         pub progress: f64,
     }
 
+    /// One row in the detailed watch history sheet (bound canonical works and
+    /// unbound local files or network streams).
+    #[value]
+    pub struct WatchHistoryItem {
+        pub url: String,
+        /// Bound canonical work UUID, or empty string when unbound.
+        pub work_id: String,
+        #[content]
+        pub title: String,
+        /// Season/episode label such as `S01E03` or `E03`, empty when absent.
+        #[content]
+        pub chapter: String,
+        pub still: MediaSource,
+        /// Minutes left of the video, rounded up.
+        pub left: i64,
+        /// How far the video has played, in `0.0..=1.0`.
+        pub progress: f64,
+        /// Compact readable last-watched timestamp (e.g. `今天 08:20`, `昨天 22:15`, `11-28 21:00`).
+        #[content]
+        pub watched_at: String,
+    }
+
     /// One show airing today, in its group on the timeline.
     #[value]
     pub struct Airing {
@@ -508,6 +530,11 @@ pub mod anime {
         pub mapping_rows: Vec<MappingRow>,
         #[content]
         pub mapping_error: String,
+        /// The detailed watch history sheet and its entries.
+        pub watch_history_open: bool,
+        pub has_watch_history: bool,
+        pub watch_history_count: i64,
+        pub watch_history: Vec<WatchHistoryItem>,
     }
 
     #[value]
@@ -532,6 +559,14 @@ pub mod anime {
         /// Play an exact file position in seconds. Empty media means file-only
         /// resume (a collection whose active item cannot be established).
         fn play_media(&self, media: String, source: MediaSource, position: f64, from_stage: bool);
+
+        /// Play a watch-history entry that has no single bound episode (unbound
+        /// local file, network stream, or untimed collection).
+        fn play_history(&self, source: MediaSource, title: String, position: f64);
+
+        /// One or more `recent` watch-history entries were removed; the shell
+        /// refreshes its own recent-play list.
+        fn history_removed(&self);
 
         /// The user asked to play episode `episode` of a show, from the
         /// file at `source` (empty when the user has none of it); the
@@ -582,6 +617,24 @@ pub mod anime {
         /// Play show `id` from where it was left.
         #[errors("unknown_show")]
         fn resume(&mut self, id: String) -> Result<(), CommandError>;
+
+        /// Open or close the detailed watch history sheet.
+        fn show_watch_history(&mut self, open: bool) -> Result<(), CommandError>;
+
+        /// Play a watch history item by its recorded address URL.
+        #[errors("no_such_history")]
+        fn play_history(&mut self, url: String) -> Result<(), CommandError>;
+
+        /// Open the details page for a work from the watch history sheet.
+        #[errors("unknown_show")]
+        fn open_from_history(&mut self, work_id: String) -> Result<(), CommandError>;
+
+        /// Remove a work from Continue Watching (deletes only its `recent` rows).
+        #[errors("unknown_show")]
+        fn remove_watching(&mut self, id: String) -> Result<(), CommandError>;
+
+        /// Remove a single watch history entry by URL (deletes only its `recent` row).
+        fn remove_history(&mut self, url: String) -> Result<(), CommandError>;
 
         fn select_season(&mut self, id: String) -> Result<(), CommandError>;
 

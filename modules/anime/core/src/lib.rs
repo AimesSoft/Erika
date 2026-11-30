@@ -33,6 +33,8 @@ use sync::Intent;
 
 /// The most shows the stage and the rows beside it hold.
 const WATCHING: usize = 5;
+/// The most entries loaded into the detailed watch history sheet.
+const WATCH_HISTORY_LIMIT: usize = 200;
 fn season_cache(source: &SeasonSource) -> &'static str {
     match source {
         SeasonSource::Dandanplay => "anime.calendar.dandanplay.v1",
@@ -62,6 +64,7 @@ pub struct AnimeEngine {
     schedule: Schedule,
     schedule_loading: bool,
     watching: Vec<erika_store::catalog::MediaWatching>,
+    watch_history: Vec<erika_store::WatchHistoryEntry>,
     syncs: sync::Syncs,
     inbox: Arc<Mutex<Vec<Done>>>,
     /// Whether the first wake, as the app starts, has come.
@@ -120,6 +123,7 @@ impl AnimeEngine {
             schedule,
             schedule_loading: false,
             watching: db.catalog_watching(WATCHING).unwrap_or_default(),
+            watch_history: Vec::new(),
             db,
             syncs: sync::Syncs::default(),
             inbox: Arc::default(),
@@ -208,10 +212,15 @@ impl AnimeEngine {
                 mapping_episode: false,
                 mapping_rows: Vec::new(),
                 mapping_error: String::new(),
+                watch_history_open: false,
+                has_watch_history: false,
+                watch_history_count: 0,
+                watch_history: Vec::new(),
             },
         };
         engine.show_season();
         engine.show_watching();
+        engine.refresh_watch_history();
         engine
     }
 }
@@ -282,6 +291,19 @@ impl AnimeEngine {
         self.state.has_stage = stage.is_some();
         self.state.stage = stage.unwrap_or_else(shows::nothing_watched);
         self.state.also = rows.collect();
+    }
+
+    /// Refresh the detailed watch history list and summary counters from `recent`.
+    fn refresh_watch_history(&mut self) {
+        let entries = self.db.watch_history(WATCH_HISTORY_LIMIT);
+        let clock = Clock::now();
+        self.state.has_watch_history = !entries.is_empty();
+        self.state.watch_history_count = entries.len() as i64;
+        self.state.watch_history = entries
+            .iter()
+            .map(|entry| content::watch_history_item(entry, &clock))
+            .collect();
+        self.watch_history = entries;
     }
 
     /// Ask the available catalogue for the season's list, and bangumi-data for the
@@ -686,6 +708,7 @@ impl anime::Commands for AnimeEngine {
         self.state.review_open = false;
         self.state.mapping_open = false;
         self.state.episode_list_open = false;
+        self.state.watch_history_open = false;
         self.state.episode_filter = EpisodeFilter::All;
         self.state.episode_sort = EpisodeSort::Ascending;
         self.state.episode_jump_target.clear();
@@ -738,6 +761,7 @@ impl anime::Commands for AnimeEngine {
         self.state.review_open = false;
         self.state.mapping_open = false;
         self.state.episode_list_open = false;
+        self.state.watch_history_open = false;
         self.state.episode_jump_error.clear();
         self.reviews.cancel();
         Ok(())
@@ -778,6 +802,70 @@ impl anime::Commands for AnimeEngine {
             CommandError::new("unknown_show", format!("show {id} is not being watched"))
         })?;
         self.play_watching(&watching, true);
+        Ok(())
+    }
+
+    fn show_watch_history(&mut self, open: bool) -> Result<(), CommandError> {
+        self.state.watch_history_open = open;
+        if open {
+            self.refresh_watch_history();
+        }
+        Ok(())
+    }
+
+    fn play_history(&mut self, url: String) -> Result<(), CommandError> {
+        self.state.watch_history_open = false;
+        let entry = self
+            .watch_history
+            .iter()
+            .find(|e| e.url == url)
+            .cloned()
+            .or_else(|| {
+                self.refresh_watch_history();
+                self.watch_history.iter().find(|e| e.url == url).cloned()
+            })
+            .ok_or_else(|| CommandError::new("no_such_history", "没有这条观看记录"))?;
+        if let Some(episode_id) = entry.episode_id {
+            anime::emit::play_media(
+                episode_id.0,
+                MediaSource::new(entry.url),
+                entry.position,
+                false,
+            );
+        } else {
+            anime::emit::play_history(MediaSource::new(entry.url), entry.title, entry.position);
+        }
+        Ok(())
+    }
+
+    fn open_from_history(&mut self, work_id: String) -> Result<(), CommandError> {
+        self.state.watch_history_open = false;
+        self.open(work_id)
+    }
+
+    fn remove_watching(&mut self, id: String) -> Result<(), CommandError> {
+        let work_id = erika_catalog::MediaId::parse(&id)
+            .map_err(|_| CommandError::new("unknown_show", format!("unknown show {id}")))?;
+        self.db.remove_recent_for_work(work_id);
+        self.watching = self
+            .db
+            .catalog_watching(WATCHING)
+            .map_err(content::command)?;
+        self.show_watching();
+        self.refresh_watch_history();
+        anime::emit::history_removed();
+        Ok(())
+    }
+
+    fn remove_history(&mut self, url: String) -> Result<(), CommandError> {
+        self.db.remove_recent(&url);
+        self.watching = self
+            .db
+            .catalog_watching(WATCHING)
+            .map_err(content::command)?;
+        self.show_watching();
+        self.refresh_watch_history();
+        anime::emit::history_removed();
         Ok(())
     }
 
@@ -1188,6 +1276,7 @@ impl anime::Commands for AnimeEngine {
             .catalog_watching(WATCHING)
             .map_err(content::command)?;
         self.show_watching();
+        self.refresh_watch_history();
         self.show_opened();
         self.sync_played();
         Ok(())

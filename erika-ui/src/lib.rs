@@ -20,7 +20,10 @@ use bern::prelude::*;
 #[cfg(feature = "bern-module-anime")]
 use erika_anime_protocol::anime::{self, BackTo};
 #[cfg(feature = "bern-module-anime")]
-use erika_anime_ui::{details, details_props, stage_column, stage_column_props};
+use erika_anime_ui::{
+    details, details_props, stage_column, stage_column_props, watch_history_modal,
+    watch_history_modal_props,
+};
 #[cfg(feature = "bern-module-downloads")]
 use erika_downloads_protocol::downloads;
 use erika_protocol::erika::{self, AppIcon, PlaybackSpeed};
@@ -821,6 +824,9 @@ pub fn main_window(
             }
             if build.modules.account && app.features.account {
                 account_dialogs(app: app, settings_window: false)
+            }
+            if build.modules.anime && anime.watch_history_open {
+                watch_history_modal(anime: anime)
             }
             info_dialogs(app: app)
             danmaku_preload_dialog(app: app)

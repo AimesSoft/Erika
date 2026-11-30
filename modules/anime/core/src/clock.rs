@@ -49,6 +49,37 @@ impl Clock {
     pub fn seconds(&self) -> i64 {
         (self.unix + self.offset).rem_euclid(DAY)
     }
+
+    /// Compact human-readable last-watched timestamp:
+    /// `今天 HH:MM`, `昨天 HH:MM`, `MM-DD HH:MM` (same year), or `YYYY-MM-DD HH:MM`.
+    pub fn format_watched_at(&self, unix: i64) -> String {
+        if unix <= 0 {
+            return String::new();
+        }
+        let now_local = self.unix + self.offset;
+        let then_local = unix + self.offset;
+        let today_days = now_local.div_euclid(DAY);
+        let then_days = then_local.div_euclid(DAY);
+        let secs = then_local.rem_euclid(DAY);
+        let hour = secs / 3600;
+        let minute = (secs % 3600) / 60;
+        if then_days == today_days {
+            format!("今天 {hour:02}:{minute:02}")
+        } else if then_days == today_days - 1 {
+            format!("昨天 {hour:02}:{minute:02}")
+        } else {
+            let today = date_of(today_days);
+            let date = date_of(then_days);
+            if date.year == today.year {
+                format!("{:02}-{:02} {hour:02}:{minute:02}", date.month, date.day)
+            } else {
+                format!(
+                    "{:04}-{:02}-{:02} {hour:02}:{minute:02}",
+                    date.year, date.month, date.day
+                )
+            }
+        }
+    }
 }
 
 /// Days since 1970-01-01 of a date (Howard Hinnant's `days_from_civil`).
@@ -154,5 +185,35 @@ mod tests {
         }
         assert_eq!(days_of(CalendarDate::new(1970, 1, 2)), 1);
         assert_eq!(parse_utc("1970-01-02"), Some(DAY));
+    }
+
+    #[test]
+    fn watched_at_formats_today_yesterday_same_year_and_older() {
+        // 2026-11-30 10:00:00 +08:00 == 2026-11-30T02:00:00Z
+        let clock = Clock {
+            unix: parse_utc("2026-11-30T02:00:00Z").unwrap(),
+            offset: 8 * 3600,
+        };
+        // Today 08:20 +08:00 == 2026-11-30T00:20:00Z
+        assert_eq!(
+            clock.format_watched_at(parse_utc("2026-11-30T00:20:00Z").unwrap()),
+            "今天 08:20"
+        );
+        // Yesterday 22:15 +08:00 == 2026-11-29T14:15:00Z
+        assert_eq!(
+            clock.format_watched_at(parse_utc("2026-11-29T14:15:00Z").unwrap()),
+            "昨天 22:15"
+        );
+        // Same year 11-28 21:00 +08:00 == 2026-11-28T13:00:00Z
+        assert_eq!(
+            clock.format_watched_at(parse_utc("2026-11-28T13:00:00Z").unwrap()),
+            "11-28 21:00"
+        );
+        // Previous year 2025-12-31 23:45 +08:00 == 2025-12-31T15:45:00Z
+        assert_eq!(
+            clock.format_watched_at(parse_utc("2025-12-31T15:45:00Z").unwrap()),
+            "2025-12-31 23:45"
+        );
+        assert_eq!(clock.format_watched_at(0), "");
     }
 }

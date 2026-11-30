@@ -1426,6 +1426,20 @@ pub mod erika {
             from_stage: bool,
         ) -> Result<(), CommandError>;
 
+        /// Play a watch-history entry (unbound local file, network link, or
+        /// untimed collection) from its saved position.
+        #[cfg_attr(feature = "bern-module-anime", on(anime::play_history))]
+        fn play_history(
+            &mut self,
+            source: MediaSource,
+            title: String,
+            position: f64,
+        ) -> Result<(), CommandError>;
+
+        /// Sync the shell's recent-play list after watch-history entries were removed.
+        #[cfg_attr(feature = "bern-module-anime", on(anime::history_removed))]
+        fn history_removed(&mut self) -> Result<(), CommandError>;
+
         /// Play what a module asks for, such as the next episode;
         /// `from_stage` when the home page's stage asked, whose picture
         /// flies into the frame.

@@ -97,6 +97,26 @@ pub struct Recent {
     pub duration: f64,
 }
 
+/// One entry in the detailed watch history (bound canonical works as well as
+/// unbound local files and network streams), newest first in [`Db::watch_history`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatchHistoryEntry {
+    pub url: String,
+    /// Canonical work title when bound to a work, otherwise the recorded recent title.
+    pub title: String,
+    pub still: Option<String>,
+    pub position: f64,
+    pub duration: f64,
+    pub played_at: i64,
+    /// Set only when bound to a canonical work (`node.kind.work()`).
+    pub work_id: Option<erika_catalog::MediaId>,
+    pub episode_id: Option<erika_catalog::MediaId>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub backdrop: Option<String>,
+    pub poster: Option<String>,
+}
+
 /// An anime as the app last saw it, by its dandanplay id.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Anime {

@@ -389,6 +389,188 @@ macro_rules! contract {
             let report=resolve::FileResolution {recognition:Some(resolve::Recognition {episode:Some(dm(f).reference),..Default::default()}),recognition_error:None,resolution:Err(Error::unavailable())};
             assert_eq!(db.catalog_finish_resolution(&job.id,0,&report).unwrap().state,"stale");assert!(db.catalog_danmaku(f).unwrap().is_none());
         }
+        #[test]
+        fn watch_history_returns_bound_and_unbound_entries_sorted_by_played_at_desc() {
+            let db = Db::in_memory();
+            let work = tmdb::parse_work(
+                Kind::Tv,
+                77,
+                &json!({
+                    "id": 77,
+                    "name": "测试番剧",
+                    "poster_path": "/p77.jpg",
+                    "backdrop_path": "/b77.jpg",
+                    "seasons": [{"id": 770, "season_number": 1, "name": "第一季"}]
+                }),
+            )
+            .unwrap();
+            let season = tmdb::parse_season(
+                &work,
+                1,
+                &json!({
+                    "id": 770,
+                    "season_number": 1,
+                    "name": "第一季",
+                    "episodes": [
+                        {"id": 7701, "season_number": 1, "episode_number": 1, "name": "第一话"},
+                        {"id": 7702, "season_number": 1, "episode_number": 2, "name": "第二话"}
+                    ]
+                }),
+            )
+            .unwrap();
+            let mut nodes = vec![work.node.clone(), season.node.clone()];
+            nodes.extend(season.episodes.clone());
+
+            let ep1_url = "file:///anime/ep01.mkv";
+            let ep2_url = "file:///anime/ep02.mkv";
+            let unbound_local = "file:///local/clip.mp4";
+            let unbound_web = "https://stream.invalid/live.m3u8";
+
+            let f1 = db.opened(ep1_url, Some(&crate::Fingerprint { md5: "1".repeat(32), size: 100 })).unwrap();
+            let f2 = db.opened(ep2_url, Some(&crate::Fingerprint { md5: "2".repeat(32), size: 100 })).unwrap();
+            db.catalog_apply(
+                &nodes,
+                &[],
+                &[
+                    binding(f1, &season.episodes[0], 0, Decision::Manual),
+                    binding(f2, &season.episodes[1], 0, Decision::Manual),
+                ],
+                &[],
+            )
+            .unwrap();
+
+            db.remember(ep1_url, "ep01.mkv", Some("/tmp/s1.png"), 120.0, 1440.0);
+            db.save_progress(f1, 300.0, 1440.0);
+            db.remember(unbound_local, "本地片段", None, 45.0, 600.0);
+            db.remember(ep2_url, "ep02.mkv", None, 400.0, 1440.0);
+            db.remember(unbound_web, "网络流", None, 80.0, 3600.0);
+
+            assert!(db.watch_history(0).is_empty());
+            let all = db.watch_history(10);
+            assert_eq!(all.len(), 4);
+            assert_eq!(all[0].url, unbound_web);
+            assert_eq!(all[0].title, "网络流");
+            assert_eq!(all[0].work_id, None);
+            assert_eq!(all[0].episode_id, None);
+            assert_eq!(all[0].position, 80.0);
+            assert!(all[0].played_at >= all[1].played_at);
+
+            assert_eq!(all[1].url, ep2_url);
+            assert_eq!(all[1].title, "测试番剧");
+            assert_eq!(all[1].work_id.as_ref(), Some(&work.node.id));
+            assert_eq!(all[1].episode_id.as_ref(), Some(&season.episodes[1].id));
+            assert_eq!(all[1].season, Some(1));
+            assert_eq!(all[1].episode, Some(2));
+            assert!(all[1].backdrop.as_deref().is_some_and(|u| u.ends_with("/b77.jpg")));
+            assert!(all[1].poster.as_deref().is_some_and(|u| u.ends_with("/p77.jpg")));
+
+            assert_eq!(all[2].url, unbound_local);
+            assert_eq!(all[2].title, "本地片段");
+            assert_eq!(all[2].work_id, None);
+
+            // Progress table overrides older recent position.
+            assert_eq!(all[3].url, ep1_url);
+            assert_eq!(all[3].title, "测试番剧");
+            assert_eq!(all[3].position, 300.0);
+            assert_eq!(all[3].still.as_deref(), Some("/tmp/s1.png"));
+            assert_eq!(all[3].season, Some(1));
+            assert_eq!(all[3].episode, Some(1));
+
+            let top2 = db.watch_history(2);
+            assert_eq!(top2.len(), 2);
+            assert_eq!(top2[0].url, unbound_web);
+            assert_eq!(top2[1].url, ep2_url);
+        }
+        #[test]
+        fn remove_recent_and_remove_recent_for_work_only_delete_recent_rows() {
+            let db = Db::in_memory();
+            let work_a = tmdb::parse_work(
+                Kind::Tv,
+                88,
+                &json!({
+                    "id": 88,
+                    "name": "番剧A",
+                    "seasons": [{"id": 880, "season_number": 1, "name": "第一季"}]
+                }),
+            )
+            .unwrap();
+            let season_a = tmdb::parse_season(
+                &work_a,
+                1,
+                &json!({
+                    "id": 880,
+                    "season_number": 1,
+                    "name": "第一季",
+                    "episodes": [
+                        {"id": 8801, "season_number": 1, "episode_number": 1, "name": "A1"},
+                        {"id": 8802, "season_number": 1, "episode_number": 2, "name": "A2"}
+                    ]
+                }),
+            )
+            .unwrap();
+            let film_b = movie(89);
+            let mut nodes = vec![work_a.node.clone(), season_a.node.clone(), film_b.clone()];
+            nodes.extend(season_a.episodes.clone());
+
+            let a1_url = "file:///a/1.mkv";
+            let a2_url = "file:///a/2.mkv";
+            let b_url = "file:///b/movie.mkv";
+            let loose_url = "file:///loose/clip.mp4";
+
+            let fa1 = db.opened(a1_url, Some(&crate::Fingerprint { md5: "a".repeat(32), size: 100 })).unwrap();
+            let fa2 = db.opened(a2_url, Some(&crate::Fingerprint { md5: "b".repeat(32), size: 100 })).unwrap();
+            let fb = db.opened(b_url, Some(&crate::Fingerprint { md5: "c".repeat(32), size: 100 })).unwrap();
+            db.catalog_apply(
+                &nodes,
+                &[],
+                &[
+                    binding(fa1, &season_a.episodes[0], 0, Decision::Manual),
+                    binding(fa2, &season_a.episodes[1], 0, Decision::Manual),
+                    binding(fb, &film_b, 0, Decision::Manual),
+                ],
+                &[],
+            )
+            .unwrap();
+            db.catalog_set_watched(&Watched {
+                media: season_a.episodes[0].id.clone(),
+                watched: true,
+                manual: true,
+                updated_at: 10,
+                revision: 0,
+            })
+            .unwrap();
+            db.save_progress(fa1, 600.0, 1440.0);
+            db.remember(a1_url, "a1", None, 600.0, 1440.0);
+            db.remember(a2_url, "a2", None, 200.0, 1440.0);
+            db.remember(b_url, "b", None, 900.0, 5400.0);
+            db.remember(loose_url, "loose", None, 30.0, 120.0);
+
+            // remove_recent deletes only the single targeted URL.
+            db.remove_recent(loose_url);
+            let after_single = db.watch_history(10);
+            assert_eq!(after_single.len(), 3);
+            assert!(!after_single.iter().any(|e| e.url == loose_url));
+
+            // remove_recent_for_work deletes all recent rows for work_a, leaves film_b,
+            // and preserves addresses, bindings, media_node, media_watched, progress, and shelves.
+            let removed = db.remove_recent_for_work(work_a.node.id.clone());
+            assert_eq!(removed, 2);
+            assert_eq!(db.remove_recent_for_work(work_a.node.id.clone()), 0);
+            let remaining = db.watch_history(10);
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].url, b_url);
+            assert_eq!(db.catalog_watching(10).unwrap().len(), 1);
+            assert_eq!(db.catalog_watching(10).unwrap()[0].work.id, film_b.id);
+
+            // Safety invariants: catalogue, bindings, watched marks, and progress remain intact.
+            assert!(db.catalog_node(&work_a.node.id).unwrap().is_some());
+            assert!(db.catalog_binding(fa1).unwrap().is_some());
+            assert!(db.catalog_binding(fa2).unwrap().is_some());
+            assert!(db.catalog_watched(&season_a.episodes[0].id).unwrap().unwrap().watched);
+            assert_eq!(db.progress(fa1), Some((600.0, 1440.0)));
+            assert_eq!(db.catalog_files(&work_a.node.id).unwrap().len(), 2);
+            assert!(db.catalog_shelf(None).unwrap().iter().any(|s| s.node.id == work_a.node.id));
+        }
     }};
 }
 #[cfg(not(target_arch = "wasm32"))]
