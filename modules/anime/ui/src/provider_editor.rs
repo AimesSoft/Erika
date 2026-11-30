@@ -12,7 +12,7 @@ pub struct MappingDraft {
 #[component]
 pub fn provider_popover(anime: anime::Client, #[session] draft: MappingDraft) -> impl View {
     ui! {
-        Column(gap: 12, width: 380) {
+        Column(gap: 12, padding: 18) {
             Text(content: tr! { "zh-Hans" => "提供方关联", "en" => "Provider links" }, style: headline)
             Column(height: 96) {
                 ScrollView {
