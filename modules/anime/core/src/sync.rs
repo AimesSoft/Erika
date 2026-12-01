@@ -779,6 +779,7 @@ impl AnimeEngine {
         self.state.my_score = rating.map_or(Score::Unrated, crate::marks::score);
         self.state.sync_targets = self.targets(&media);
         self.state.syncing = self.syncs.busy(&media);
+        self.state.bangumi_signed_in = self.accounts.bangumi;
         self.state.can_rate = self
             .subject_targets(&media, &Intent::Rate(1))
             .is_ok_and(|t| !t.is_empty());

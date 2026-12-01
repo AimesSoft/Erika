@@ -523,6 +523,7 @@ pub mod library {
         pub folder: LibraryFolder,
         pub matching: Matching,
         pub notice: Option<LibraryNotice>,
+        pub has_notice: bool,
         pub notice_revision: i64,
         pub catalog_result: Option<CatalogReceipt>,
     }
@@ -666,6 +667,9 @@ pub mod library {
         fn match_confirm(&mut self) -> Result<(), CommandError>;
         fn match_unlink(&mut self) -> Result<(), CommandError>;
         fn match_cancel(&mut self) -> Result<(), CommandError>;
+        /// Clear `notice` once its display duration has elapsed so remounting
+        /// overlays or views does not replay stale notices.
+        fn expire_notice(&mut self) -> Result<(), CommandError>;
     }
 
     #[queries]

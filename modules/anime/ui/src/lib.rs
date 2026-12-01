@@ -815,8 +815,16 @@ pub fn rate_review_popover(anime: anime::Client, #[session] draft: AnimeDraft) -
                         Button(id: review_send, label: tr! { "zh-Hans" => "提交", "en" => "Send" }, enabled: !anime.review_loading) => anime.submit_review(draft.review)
                     }
                 }
+            } else if anime.bangumi_signed_in {
+                Row(gap: 10, align: center) {
+                    Text(content: tr! { "zh-Hans" => "未关联 Bangumi 条目", "en" => "Not linked to Bangumi" }, style: caption, emphasis: secondary)
+                    Spacer
+                    if anime.can_map {
+                        Button(id: review_link_bangumi, label: tr! { "zh-Hans" => "关联 Bangumi", "en" => "Link Bangumi" }, icon: "link") => anime.show_mappings(true)
+                    }
+                }
             } else {
-                Text(content: tr! { "zh-Hans" => "登录 Bangumi 并确认关联后可打分与发布评价", "en" => "Sign in to Bangumi and confirm the link to rate and review" }, style: caption, emphasis: secondary)
+                Text(content: tr! { "zh-Hans" => "登录 Bangumi 后可打分与发布评价", "en" => "Sign in to Bangumi to rate and review" }, style: caption, emphasis: secondary)
             }
         }
     }

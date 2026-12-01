@@ -48,6 +48,7 @@ enum Done {
     Metadata(metadata::Finished),
     Schedule(Result<(i64, Vec<schedule::Slot>), String>),
     Reviews(reviews::Finished),
+    MappingSearch(provider_editor::SearchFinished),
     Synced(sync::Synced),
     RetryWatches,
     RetryMetadata,
@@ -136,6 +137,7 @@ impl AnimeEngine {
             provider_editor: provider_editor::Editor::default(),
             state: State {
                 signed_in: accounts.signed_in(),
+                bangumi_signed_in: accounts.bangumi,
                 season_source,
                 can_choose_season_source: accounts.can_choose(),
                 loading: false,
@@ -212,6 +214,9 @@ impl AnimeEngine {
                 mapping_episode: false,
                 mapping_rows: Vec::new(),
                 mapping_error: String::new(),
+                mapping_searching: false,
+                mapping_has_results: false,
+                mapping_results: Vec::new(),
                 watch_history_open: false,
                 has_watch_history: false,
                 watch_history_count: 0,
@@ -646,6 +651,7 @@ impl AnimeEngine {
                     }
                 }
                 Done::Reviews(result) => self.take_reviews(result),
+                Done::MappingSearch(result) => self.take_mapping_search(result),
                 Done::Synced(synced) => self.take_synced(synced),
                 Done::RetryWatches => self.resume_watch_retry(),
                 Done::RetryMetadata => self.resume_metadata_retry(),
@@ -706,7 +712,7 @@ impl anime::Commands for AnimeEngine {
         self.state.comments_open = false;
         self.state.rating_open = false;
         self.state.review_open = false;
-        self.state.mapping_open = false;
+        self.close_provider_editor();
         self.state.episode_list_open = false;
         self.state.watch_history_open = false;
         self.state.episode_filter = EpisodeFilter::All;
@@ -759,7 +765,7 @@ impl anime::Commands for AnimeEngine {
         self.state.comments_open = false;
         self.state.rating_open = false;
         self.state.review_open = false;
-        self.state.mapping_open = false;
+        self.close_provider_editor();
         self.state.episode_list_open = false;
         self.state.watch_history_open = false;
         self.state.episode_jump_error.clear();
@@ -998,8 +1004,7 @@ impl anime::Commands for AnimeEngine {
 
     fn show_mappings(&mut self, open: bool) -> Result<(), CommandError> {
         if !open {
-            self.state.mapping_open = false;
-            self.provider_editor = Default::default();
+            self.close_provider_editor();
             return Ok(());
         }
         self.state.status_open = false;
@@ -1032,6 +1037,22 @@ impl anime::Commands for AnimeEngine {
 
     fn confirm_provider_mapping(&mut self, row: String) -> Result<(), CommandError> {
         let result = self.confirm_mapping(&row);
+        self.mapping_result(result)
+    }
+
+    fn submit_provider_mapping(
+        &mut self,
+        provider: anime::MappingProvider,
+        kind: anime::MappingKind,
+        relation: anime::MappingRelation,
+        input: String,
+    ) -> Result<(), CommandError> {
+        let result = self.submit_mapping(provider, kind, relation, &input);
+        self.mapping_result(result)
+    }
+
+    fn pick_provider_mapping(&mut self, subject_id: String) -> Result<(), CommandError> {
+        let result = self.pick_mapping_candidate(&subject_id);
         self.mapping_result(result)
     }
 
@@ -1071,7 +1092,7 @@ impl anime::Commands for AnimeEngine {
         }
         self.syncs.change_view(&mut self.state);
         self.state.review_open = false;
-        self.state.mapping_open = false;
+        self.close_provider_editor();
         self.state.rating_open = false;
         self.state.review_loading = false;
         self.state.review_saving = false;
@@ -1226,6 +1247,7 @@ impl anime::Commands for AnimeEngine {
     fn bangumi_account_changed(&mut self, signed_in: bool) -> Result<(), CommandError> {
         self.accounts.bangumi = signed_in;
         self.state.signed_in = self.accounts.signed_in();
+        self.state.bangumi_signed_in = self.accounts.bangumi;
         self.refresh();
         self.load_reviews();
         self.accounts_changed(signed_in);

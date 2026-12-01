@@ -333,17 +333,114 @@ fn days_from_ymd(text: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
+pub async fn search_subjects(keyword: &str) -> Result<Vec<Subject>> {
+    let keyword = keyword.trim();
+    if keyword.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = post_search(keyword).await?;
+    parse_search_subjects(&body)
+}
+
+fn parse_search_subjects(body: &Value) -> Result<Vec<Subject>> {
+    let rows = body["data"]
+        .as_array()
+        .ok_or_else(|| Error::new("Bangumi 搜索结果格式不正确"))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut subjects = Vec::new();
+    for row in rows {
+        let Some(id) = anime_id(row).and_then(subject_id) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Ok(subject) = parse_subject(id, row) {
+            subjects.push(subject);
+        }
+    }
+    Ok(subjects)
+}
+
+fn build_search_queries(titles: &[String], season_number: Option<u32>) -> Vec<String> {
+    let mut base = Vec::new();
+    for t in titles {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && !base.iter().any(|existing: &String| existing == trimmed) {
+            base.push(trimmed.to_string());
+            if base.len() >= 3 {
+                break;
+            }
+        }
+    }
+    let mut queries = base.clone();
+    if let Some(n) = season_number.filter(|n| *n > 1) {
+        for title in &base {
+            if erika_catalog::names::sequel_base(title).is_none() {
+                let sq = format!("{title} 第{n}季");
+                if !queries.contains(&sq) {
+                    queries.push(sq);
+                }
+            }
+        }
+    }
+    queries.truncate(5);
+    queries
+}
+
+fn rank_subject_match(
+    subject_titles: &[String],
+    raw_norms: &[String],
+    base_norms: &[String],
+    season_number: Option<u32>,
+) -> u8 {
+    if season_number.is_some_and(|n| n > 1)
+        && subject_titles.iter().any(|st| {
+            erika_catalog::names::sequel_base(st)
+                .is_some_and(|(b, s)| s == season_number && base_norms.contains(&norm(&b)))
+        })
+    {
+        return 3;
+    }
+    if subject_titles.iter().any(|st| {
+        let full = norm(st);
+        !full.is_empty()
+            && raw_norms.contains(&full)
+            && (!season_number.is_some_and(|n| n > 1)
+                || erika_catalog::names::sequel_base(st)
+                    .is_none_or(|(_, s)| s == season_number))
+    }) {
+        return 2;
+    }
+    if subject_titles.iter().any(|st| {
+        let full = norm(st);
+        let stripped = erika_catalog::names::sequel_base(st)
+            .map(|(b, _)| norm(&b))
+            .unwrap_or_default();
+        (!full.is_empty() && base_norms.contains(&full))
+            || (!stripped.is_empty() && base_norms.contains(&stripped))
+    }) {
+        return 1;
+    }
+    0
+}
+
 /// Locate the unique Bangumi anime subject matching `titles` and premiering
-/// within 45 days of `premiere_date`. Used as a read-only fallback when no
-/// explicit Bangumi link is stored yet.
+/// within 45 days of `premiere_date`. Used as a fallback when no explicit
+/// Bangumi link is stored yet.
 pub async fn find_subject(
     titles: &[String],
     season_number: Option<u32>,
     premiere_date: &str,
 ) -> Option<Subject> {
     let target_days = days_from_ymd(premiere_date)?;
+    let mut raw_norms = Vec::new();
     let mut base_norms = Vec::new();
     for t in titles {
+        let rn = norm(t);
+        if !rn.is_empty() && !raw_norms.contains(&rn) {
+            raw_norms.push(rn);
+        }
         for candidate in [
             Some(t.as_str()),
             erika_catalog::names::sequel_base(t)
@@ -362,23 +459,9 @@ pub async fn find_subject(
     if base_norms.is_empty() {
         return None;
     }
-    let mut queries = Vec::new();
-    for t in titles.iter().take(2) {
-        let trimmed = t.trim();
-        if !trimmed.is_empty() {
-            if let Some(n) = season_number.filter(|n| *n > 1) {
-                let sq = format!("{trimmed} 第{n}季");
-                if !queries.contains(&sq) {
-                    queries.push(sq);
-                }
-            }
-            if !queries.iter().any(|q| q == trimmed) {
-                queries.push(trimmed.to_string());
-            }
-        }
-    }
-    let mut matched: Vec<(Subject, bool, i64)> = Vec::new();
-    for query in queries.into_iter().take(3) {
+    let queries = build_search_queries(titles, season_number);
+    let mut matched: Vec<(Subject, u8, i64)> = Vec::new();
+    for query in queries {
         let Ok(body) = post_search(&query).await else {
             continue;
         };
@@ -399,32 +482,20 @@ pub async fn find_subject(
             if diff > 45 {
                 continue;
             }
-            let exact_tier = subject.titles.iter().any(|st| {
-                if season_number.is_some_and(|n| n > 1) {
-                    erika_catalog::names::sequel_base(st)
-                        .is_some_and(|(b, s)| s == season_number && base_norms.contains(&norm(&b)))
-                } else {
-                    base_norms.contains(&norm(st))
-                }
-            });
-            let loose_ok = exact_tier
-                || subject.titles.iter().any(|st| {
-                    let full = norm(st);
-                    let stripped = erika_catalog::names::sequel_base(st)
-                        .map(|(b, _)| norm(&b))
-                        .unwrap_or_default();
-                    base_norms.contains(&full)
-                        || (!stripped.is_empty() && base_norms.contains(&stripped))
-                });
-            if loose_ok && !matched.iter().any(|(s, _, _)| s.id == subject.id) {
-                matched.push((subject, exact_tier, diff));
+            let tier = rank_subject_match(&subject.titles, &raw_norms, &base_norms, season_number);
+            if tier > 0 && !matched.iter().any(|(s, _, _)| s.id == subject.id) {
+                matched.push((subject, tier, diff));
             }
         }
-        if matched.iter().filter(|(_, exact, _)| *exact).count() == 1 {
+        if matched.iter().filter(|(_, tier, _)| *tier >= 2).count() == 1 {
             break;
         }
     }
-    let exact: Vec<_> = matched.iter().filter(|(_, e, _)| *e).collect();
+    let sequel_exact: Vec<_> = matched.iter().filter(|(_, tier, _)| *tier == 3).collect();
+    if sequel_exact.len() == 1 {
+        return Some(sequel_exact[0].0.clone());
+    }
+    let exact: Vec<_> = matched.iter().filter(|(_, tier, _)| *tier >= 2).collect();
     if exact.len() == 1 {
         return Some(exact[0].0.clone());
     }
@@ -675,5 +746,54 @@ mod tests {
         assert_eq!(episode.episode_number, "1");
         assert_eq!(episode.air_date.as_deref(), Some("2026-10-07T00:00:00"));
         assert_ne!(episode.episode_id, 1743433);
+    }
+
+    #[test]
+    fn season_title_queries_lead_and_rank_exact_matches() {
+        let titles = vec![
+            "伪物语".to_string(),
+            "物語シリーズ".to_string(),
+            "物语系列".to_string(),
+        ];
+        let queries = build_search_queries(&titles, Some(2));
+        assert_eq!(queries[0], "伪物语");
+        assert_eq!(queries[1], "物語シリーズ");
+        assert_eq!(queries[2], "物语系列");
+        let raw_norms: Vec<_> = titles.iter().map(|t| norm(t)).collect();
+        let base_norms = raw_norms.clone();
+        assert_eq!(
+            rank_subject_match(
+                &["伪物语".into(), "偽物語".into()],
+                &raw_norms,
+                &base_norms,
+                Some(2),
+            ),
+            2
+        );
+        // Standard numbered sequel outranks a plain title on season > 1.
+        let series_titles = vec!["青之芦苇".to_string()];
+        let series_norms: Vec<_> = series_titles.iter().map(|t| norm(t)).collect();
+        assert_eq!(
+            rank_subject_match(
+                &["青之芦苇 第二季".into()],
+                &series_norms,
+                &series_norms,
+                Some(2),
+            ),
+            3
+        );
+        // parse_search_subjects preserves raw Bangumi subject IDs and air dates.
+        let parsed = parse_search_subjects(&json!({
+            "data": [
+                {"id": 1671, "type": 2, "name": "化物語", "name_cn": "化物语", "date": "2009-07-03"},
+                {"id": 1671, "type": 2, "name": "化物語", "name_cn": "化物语", "date": "2009-07-03"},
+                {"id": 9999, "type": 1, "name": "Manga"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, 1671);
+        assert_eq!(parsed[0].name_cn, "化物语");
+        assert_eq!(parsed[0].date, "2009-07-03");
     }
 }

@@ -39,7 +39,7 @@ pub fn player(
     #[session] draft: PlayerDraft,
 ) -> impl View {
     ui! {
-        Stack(appearance: dark, variant: player_black) {
+        Stack(appearance: dark, tint: text.primary, variant: player_black) {
             Watch(value: draft.enhancement_open) => draft.enhancement_page.set("")
             Watch(value: app.player.tab) => draft.enhancement_page.set("")
             // Every device has the desktop's layout at its own size: the title
@@ -397,10 +397,12 @@ pub fn player_tv_scene(
                                     Stack(variant: player_overlay, enabled: !app.player.sending_danmaku) {
                                         TextInput(id: danmaku_text_tv, label: tr! { "zh-Hans" => "发弹幕", "en" => "Send danmaku" }, label_hidden: true, prompt: tr! { "zh-Hans" => "发个友善的弹幕…", "en" => "Say something kind…" }, value: draft.text, clear_key: app.player.danmaku_sent_revision) => app.send_danmaku(draft.text)
                                     }
-                                    PopoverButton(panel_appearance: surface, id: danmaku_color_tv, icon: "paintpalette", label: tr! { "zh-Hans" => "弹幕颜色", "en" => "Danmaku color" }) {
-                                        Column(gap: 12, width: 320, padding: 10) {
-                                            Text(content: tr! { "zh-Hans" => "弹幕颜色", "en" => "Danmaku color" }, style: title3)
-                                            player_danmaku_colors(app: app)
+                                    PopoverButton(id: danmaku_color_tv, icon: "paintpalette", label: tr! { "zh-Hans" => "弹幕颜色", "en" => "Danmaku color" }) {
+                                        Stack(appearance: dark, tint: text.primary) {
+                                            Column(gap: 12, width: 320, padding: 10) {
+                                                Text(content: tr! { "zh-Hans" => "弹幕颜色", "en" => "Danmaku color" }, style: title3)
+                                                player_danmaku_colors(app: app)
+                                            }
                                         }
                                     }
                                     IconButton(id: unsay_tv, icon: "xmark", label: tr! { "zh-Hans" => "收起", "en" => "Close" }, height: 40) => draft.saying.set(false)
@@ -474,10 +476,14 @@ pub fn player_tv_top(app: erika::Client) -> impl View {
             Spacer
             ControlGroup(label: tr! { "zh-Hans" => "播放选项", "en" => "Playback options" }, height: 46) {
                 if (build.modules.danmaku && app.features.danmaku) {
-                    PopoverButton(panel_appearance: surface, id: match_danmaku_tv, icon: "link", label: tr! { "zh-Hans" => "弹幕匹配", "en" => "Match danmaku" }, open: app.matching.open) { player_matching(app: app) } => app.show_matching(app.matching.open)
+                    PopoverButton(id: match_danmaku_tv, icon: "link", label: tr! { "zh-Hans" => "弹幕匹配", "en" => "Match danmaku" }, open: app.matching.open) {
+                        Stack(appearance: dark, tint: text.primary) { player_matching(app: app) }
+                    } => app.show_matching(app.matching.open)
                 }
-                PopoverButton(panel_appearance: surface, id: settings_tv, icon: "slider.horizontal.3", label: tr! { "zh-Hans" => "播放设置", "en" => "Playback settings" }, open: app.player.panel) {
-                    player_panel(app: app)
+                PopoverButton(id: settings_tv, icon: "slider.horizontal.3", label: tr! { "zh-Hans" => "播放设置", "en" => "Playback settings" }, open: app.player.panel) {
+                    Stack(appearance: dark, tint: text.primary) {
+                        player_panel(app: app)
+                    }
                 } => app.player_panel(app.player.panel)
                 IconButton(id: screenshot_tv, label: tr! { "zh-Hans" => "截图", "en" => "Screenshot" }, icon: "camera") => app.screenshot()
             }
@@ -517,8 +523,10 @@ pub fn player_tv_controls(app: erika::Client, #[session] draft: PlayerDraft) -> 
             player_tv_subtitle_menu(app: app)
             Picker(id: rate_tv, label: tr! { "zh-Hans" => "倍速", "en" => "Speed" }, selected: app.preferences.speed, label_hidden: true, style: menu, shape: capsule, height: 46) => app.set_speed(app.preferences.speed)
             if (build.modules.enhance && app.features.enhance) {
-                PopoverButton(panel_appearance: surface, id: enhancement_tv, icon: "sparkles", label: tr! { "zh-Hans" => "画质增强", "en" => "Enhancement" }, shape: capsule, height: 46, presented: draft.enhancement_open) {
-                    player_enhancement_menu(app: app)
+                PopoverButton(id: enhancement_tv, icon: "sparkles", label: tr! { "zh-Hans" => "画质增强", "en" => "Enhancement" }, shape: capsule, height: 46, presented: draft.enhancement_open) {
+                    Stack(appearance: dark, tint: text.primary) {
+                        player_enhancement_menu(app: app)
+                    }
                 }
             }
         }
@@ -1348,7 +1356,7 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                     Button(id: subtitle_track, label: track.name, variant: player_picture) {
                                         Row(gap: 12, height: 46, padding_x: 4, align: center) {
                                             Text(content: track.name, lines: 1) Spacer
-                                            if app.player.subtitle_track == track.id { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) }
+                                            if app.player.subtitle_track == track.id { Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) } }
                                         }
                                     } => app.select_subtitle_track(track.id)
                                     Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
@@ -1356,7 +1364,7 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                 Button(id: subtitles_off, label: tr! { "zh-Hans" => "关闭字幕", "en" => "Subtitles off" }, variant: player_picture) {
                                     Row(gap: 12, height: 46, padding_x: 4, align: center) {
                                         Text(content: tr! { "zh-Hans" => "关闭字幕", "en" => "Subtitles off" }) Spacer
-                                        if app.player.subtitle_track < 0 { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) }
+                                        if app.player.subtitle_track < 0 { Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) } }
                                     }
                                 } => app.select_subtitle_track(-1)
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
@@ -1382,7 +1390,7 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                     Button(id: audio_track, label: track.name, variant: player_picture) {
                                         Row(gap: 12, height: 46, padding_x: 4, align: center) {
                                             Text(content: track.name, lines: 1) Spacer
-                                            if app.player.audio_track == track.id { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) }
+                                            if app.player.audio_track == track.id { Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) } }
                                         }
                                     } => app.select_audio_track(track.id)
                                     Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
@@ -1400,7 +1408,7 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                             Row(gap: 12, height: 40, padding_x: 4, align: center) {
                                                 Text(content: tr! { "zh-Hans" => "{time, duration, mm:ss}", "en" => "{time, duration, mm:ss}"; time: chapter.start }, style: caption)
                                                 Text(content: chapter.title, lines: 1) Spacer
-                                                if app.player.current_chapter == chapter.id { Label(title: tr! { "zh-Hans" => "当前章节", "en" => "Current chapter" }, icon: "checkmark", display: icon) }
+                                                if app.player.current_chapter == chapter.id { Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "当前章节", "en" => "Current chapter" }, icon: "checkmark", display: icon) } }
                                             }
                                         } => app.seek_chapter(chapter.id)
                                     }
@@ -1585,7 +1593,7 @@ pub fn matching_show_summary(show: MatchingShow, detailed: bool) -> impl View {
                 }
             }
             if !detailed {
-                Stack(variant: player_accent) { Label(title: tr! { "zh-Hans" => "选择集数", "en" => "Choose episode" }, icon: "chevron.right", display: icon) }
+                Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "选择集数", "en" => "Choose episode" }, icon: "chevron.right", display: icon) }
             }
         }
     }
@@ -1616,7 +1624,7 @@ pub fn player_matching(app: erika::Client, #[session] draft: PlayerDraft) -> imp
                                     Row(gap: 8) {
                                         Text(content: season.name)
                                         Spacer
-                                        if app.matching.season == season.id { Label(title: tr! { "zh-Hans" => "已选择", "en" => "Selected" }, icon: "checkmark", display: icon) }
+                                        if app.matching.season == season.id { Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "已选择", "en" => "Selected" }, icon: "checkmark", display: icon) } }
                                     }
                                 } => app.choose_match_season(season.id)
                             }
@@ -1626,7 +1634,7 @@ pub fn player_matching(app: erika::Client, #[session] draft: PlayerDraft) -> imp
                                     Row(gap: 12, align: center, height: 24) {
                                         Text(content: episode.name, lines: 1)
                                         Spacer
-                                        Stack(variant: player_accent) { Label(title: tr! { "zh-Hans" => "匹配", "en" => "Match" }, icon: "link", display: icon) }
+                                        Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "匹配", "en" => "Match" }, icon: "link", display: icon) }
                                     }
                                 } => app.confirm_match_episode(episode.id)
                             }

@@ -96,6 +96,7 @@ pub struct LibraryEngine {
     contents: HashMap<i64, catalog_view::Content>,
     names: HashMap<String, String>,
     browse_sources: Option<catalog_view::SourceWalls>,
+    notice_at: Option<web_time::Instant>,
 }
 
 /// Run `work` on another thread, handing what it sends to the engine,
@@ -287,6 +288,7 @@ impl LibraryEngine {
                 folder: no_folder(),
                 matching: matching::closed(),
                 notice: None,
+                has_notice: false,
                 notice_revision: 0,
                 catalog_result: None,
             },
@@ -307,6 +309,7 @@ impl LibraryEngine {
             contents: HashMap::new(),
             names: HashMap::new(),
             browse_sources: None,
+            notice_at: None,
         };
         engine.load();
         engine
@@ -314,7 +317,20 @@ impl LibraryEngine {
 
     fn notify(&mut self, notice: LibraryNotice) {
         self.state.notice = Some(notice);
+        self.state.has_notice = true;
         self.state.notice_revision += 1;
+        self.notice_at = Some(web_time::Instant::now());
+    }
+
+    fn clear_expired_notice(&mut self) {
+        if self
+            .notice_at
+            .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(3))
+        {
+            self.state.notice = None;
+            self.state.has_notice = false;
+            self.notice_at = None;
+        }
     }
 
     /// Refresh source management independently of the poster query, including
@@ -1862,6 +1878,11 @@ impl library::Commands for LibraryEngine {
         self.update_matching();
         Ok(())
     }
+
+    fn expire_notice(&mut self) -> Result<(), CommandError> {
+        self.clear_expired_notice();
+        Ok(())
+    }
 }
 
 impl library::Queries for LibraryEngine {
@@ -1912,6 +1933,7 @@ impl library::Engine for LibraryEngine {
     /// Scans and requests come back; as the app starts, every folder is
     /// scanned for what changed while it was closed.
     fn wake(&mut self) {
+        self.clear_expired_notice();
         self.take_done();
         if !self.started {
             self.started = true;

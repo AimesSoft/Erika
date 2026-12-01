@@ -1278,73 +1278,62 @@ pub fn settings_plugins(app: erika::Client, #[session] draft: PluginsDraft) -> i
     ui! {
         Stack(align: top) {
         Timer(interval: 1, enabled: app.plugins_starting) => app.plugins_tick()
-        Column(gap: 0, appear: settings_page_in) {
-        Slot(id: scroll_header)
-        // The phone's page keeps 16 from its sides (`phHTML`), as the
-        // market's tool strip needs to fit the prototype's chips per line.
-        Column(gap: 0, padding_x: if window.compact { 16.0 } else { 28.0 }) {
-            Canvas(height: if window.compact { 14.0 } else { 22.0 })
-            Stack(variant: settings_banner, height: 100, align: leading, appearance: dark) {
-                Canvas {
-                    Pattern(name: academy)
-                }
-                Row(padding_x: 26) {
-                    Text(content: tr! { "zh-Hans" => "插件市场", "en" => "Plugin Market" }, style: title2)
-                }
-            }
-            Canvas(height: 18)
-            // `.m-tools`: the segmented control, then the category chips at
-            // the end of the line; where the line is too narrow, the chips
-            // that do not fit wrap onto the next one.
-            Flow(gap: 10) {
-                Picker(id: plugin_tab, label: tr! { "zh-Hans" => "插件", "en" => "Plugins" }, selected: app.plugin_tab, style: segmented, label_hidden: true) {
-                    PickerOption(value: PluginTab::Market, label: tr! { "zh-Hans" => "市场", "en" => "Market" })
-                    PickerOption(value: PluginTab::Installed, label: tr! { "zh-Hans" => "已安装 {count}", "en" => "Installed {count}"; count: app.installed_count })
-                } => app.set_plugin_tab(app.plugin_tab)
-                Spacer
-                Picker(id: plugin_category, label: tr! { "zh-Hans" => "分类", "en" => "Category" }, selected: app.plugin_category, style: chips, label_hidden: true) => app.set_plugin_category(app.plugin_category)
-                if app.plugin_tab == PluginTab::Market {
-                    IconButton(id: refresh_plugins, icon: "arrow.triangle.2.circlepath", label: tr! { "zh-Hans" => "刷新", "en" => "Refresh" }, prominence: plain, enabled: !app.plugins_loading) => app.refresh_plugins()
-                }
-            }
-            if app.plugin_tab == PluginTab::Market {
-                if app.plugins_loading {
-                    Canvas(height: 10)
-                    Text(content: tr! { "zh-Hans" => "正在读取插件市场…", "en" => "Reading the market…" }, style: caption, emphasis: secondary)
-                } else if "" != app.plugins_error {
-                    Canvas(height: 10)
-                    Text(content: tr! { "zh-Hans" => "插件市场读取失败：{error}", "en" => "The market could not be read: {error}"; error: app.plugins_error }, style: caption, emphasis: secondary, lines: 2)
-                }
-            } else {
-                Canvas(height: 12)
-                Column(gap: 8) {
-                    Text(content: tr! { "zh-Hans" => "可以导入 Erika 插件包（.epk）、插件文件夹，或 NipaPlay 的 .js 插件。", "en" => "Import an Erika plugin package (.epk), a plugin folder, or a NipaPlay .js plugin." }, style: caption, emphasis: secondary, lines: 2)
-                    // A television has no files to pick from.
-                    if !window.tv {
-                        Row(gap: 10, align: center) {
-                            Button(id: import_plugin_script, label: tr! { "zh-Hans" => "导入文件", "en" => "Import File" }, icon: "plus", prominence: plain, pick: draft.script, files: ".epk .js") => app.import_plugin(draft.script)
-                            Button(id: import_plugin_folder, label: tr! { "zh-Hans" => "导入文件夹", "en" => "Import Folder" }, icon: "folder", prominence: plain, pick: draft.folder, files: "folder") => app.import_plugin(draft.folder)
+        ScrollView(appear: settings_page_in) {
+            Column(gap: 0) {
+                Slot(id: scroll_header)
+                // The phone's page keeps 16 from its sides (`phHTML`), as the
+                // market's tool strip needs to fit the prototype's chips per line.
+                Column(gap: 0, padding_x: if window.compact { 16.0 } else { 28.0 }) {
+                    Canvas(height: if window.compact { 14.0 } else { 22.0 })
+                    // `.m-tools`: the segmented control, then the category chips at
+                    // the end of the line; where the line is too narrow, the chips
+                    // that do not fit wrap onto the next one.
+                    Flow(gap: 10) {
+                        Picker(id: plugin_tab, label: tr! { "zh-Hans" => "插件", "en" => "Plugins" }, selected: app.plugin_tab, style: segmented, label_hidden: true) {
+                            PickerOption(value: PluginTab::Market, label: tr! { "zh-Hans" => "市场", "en" => "Market" })
+                            PickerOption(value: PluginTab::Installed, label: tr! { "zh-Hans" => "已安装 {count}", "en" => "Installed {count}"; count: app.installed_count })
+                        } => app.set_plugin_tab(app.plugin_tab)
+                        Spacer
+                        Picker(id: plugin_category, label: tr! { "zh-Hans" => "分类", "en" => "Category" }, selected: app.plugin_category, style: chips, label_hidden: true) => app.set_plugin_category(app.plugin_category)
+                        if app.plugin_tab == PluginTab::Market {
+                            IconButton(id: refresh_plugins, icon: "arrow.triangle.2.circlepath", label: tr! { "zh-Hans" => "刷新", "en" => "Refresh" }, prominence: plain, enabled: !app.plugins_loading) => app.refresh_plugins()
                         }
                     }
-                }
-            }
-            Canvas(height: 14)
-        }
-        ScrollView {
-            Column(gap: 0, padding_x: if window.compact { 16.0 } else { 28.0 }) {
-                if app.plugin_tab == PluginTab::Installed && app.installed_count == 0 {
-                    Text(content: tr! { "zh-Hans" => "还没有安装插件。去「市场」里挑一个，或者导入一个。", "en" => "No plugins yet. Pick one in the market, or import one." }, emphasis: secondary)
-                }
-                // Cards as tall as what they say, each in the column it fits
-                // under first.
-                Grid(min_width: 300, gap: 12, masonry: true) {
-                    ForEach(items: app.plugins, key: id) |plugin| {
-                        plugin_card(app: app, plugin: plugin)
+                    if app.plugin_tab == PluginTab::Market {
+                        if app.plugins_loading {
+                            Canvas(height: 10)
+                            Text(content: tr! { "zh-Hans" => "正在读取插件市场…", "en" => "Reading the market…" }, style: caption, emphasis: secondary)
+                        } else if "" != app.plugins_error {
+                            Canvas(height: 10)
+                            Text(content: tr! { "zh-Hans" => "插件市场读取失败：{error}", "en" => "The market could not be read: {error}"; error: app.plugins_error }, style: caption, emphasis: secondary, lines: 2)
+                        }
+                    } else {
+                        Canvas(height: 12)
+                        Column(gap: 8) {
+                            Text(content: tr! { "zh-Hans" => "可以导入 Erika 插件包（.epk）、插件文件夹，或 NipaPlay 的 .js 插件。", "en" => "Import an Erika plugin package (.epk), a plugin folder, or a NipaPlay .js plugin." }, style: caption, emphasis: secondary, lines: 2)
+                            // A television has no files to pick from.
+                            if !window.tv {
+                                Row(gap: 10, align: center) {
+                                    Button(id: import_plugin_script, label: tr! { "zh-Hans" => "导入文件", "en" => "Import File" }, icon: "plus", prominence: plain, pick: draft.script, files: ".epk .js") => app.import_plugin(draft.script)
+                                    Button(id: import_plugin_folder, label: tr! { "zh-Hans" => "导入文件夹", "en" => "Import Folder" }, icon: "folder", prominence: plain, pick: draft.folder, files: "folder") => app.import_plugin(draft.folder)
+                                }
+                            }
+                        }
                     }
+                    Canvas(height: 14)
+                    if app.plugin_tab == PluginTab::Installed && app.installed_count == 0 {
+                        Text(content: tr! { "zh-Hans" => "还没有安装插件。去「市场」里挑一个，或者导入一个。", "en" => "No plugins yet. Pick one in the market, or import one." }, emphasis: secondary)
+                    }
+                    // Cards as tall as what they say, each in the column it fits
+                    // under first.
+                    Grid(min_width: 300, gap: 12, masonry: true) {
+                        ForEach(items: app.plugins, key: id) |plugin| {
+                            plugin_card(app: app, plugin: plugin)
+                        }
+                    }
+                    Canvas(height: 22)
                 }
-                Canvas(height: 22)
             }
-        }
         }
         if app.plugin_info.open {
             plugin_info(app: app)

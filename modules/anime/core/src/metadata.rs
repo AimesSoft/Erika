@@ -81,6 +81,7 @@ pub(super) struct Candidates {
     pub recorded: bool,
 }
 pub(super) const CALENDAR_EVIDENCE: &str = "新番表关联，待确认";
+pub(super) const CALENDAR_EXACT_EVIDENCE: &str = "新番表自动关联";
 pub(super) enum Finished {
     Configuration(erika_catalog::Result<ImageConfiguration>),
     Bundle {
@@ -1008,6 +1009,9 @@ impl AnimeEngine {
                         self.show_season();
                         self.show_opened();
                         self.show_watching();
+                        if !self.state.opened.is_empty() {
+                            self.sync_opened_refresh();
+                        }
                         self.warm_calendar_bangumi();
                     }
                 }
@@ -1043,6 +1047,7 @@ impl AnimeEngine {
                                     if !self.state.comments_loading && !self.state.has_comments {
                                         self.load_reviews();
                                     }
+                                    self.sync_opened_refresh();
                                 }
                             }
                             Err(e) => self.state.error = e.message,
@@ -1135,6 +1140,7 @@ impl AnimeEngine {
                         self.show_season();
                         self.load_reviews();
                         self.sync_opened();
+                        self.sync_opened_refresh();
                     }
                     Err(e) => {
                         self.state.details_failed = true;
@@ -1241,7 +1247,9 @@ impl AnimeEngine {
     }
 
     /// Record the calendar's own subjects on the season they air as (the work
-    /// itself for a film), unconfirmed. A user's decision is never replaced.
+    /// itself for a film). Unambiguous single-season or movie Bangumi subjects
+    /// without conflicts become confirmed `Exact` automatic links; multi-cour
+    /// `PartOf` entries stay unconfirmed. A user's decision is never replaced.
     fn keep_candidates(
         &self,
         work: &MediaId,
@@ -1264,18 +1272,19 @@ impl AnimeEngine {
         if candidates.subjects.is_empty() {
             return Ok(());
         }
-        let (target, relation) = match &candidates.season {
+        let (target, can_exact, fallback_relation) = match &candidates.season {
             Some(season) => (
                 self.db
                     .catalog_by_ref(season)?
                     .into_iter()
                     .find(|n| n.kind == Kind::Season && &n.root == work),
+                true,
                 Relation::Related,
             ),
             None => {
                 let root = self.db.catalog_node(work)?;
                 if root.as_ref().is_some_and(|n| n.kind == Kind::Movie) {
-                    (root, Relation::Related)
+                    (root, true, Relation::Related)
                 } else {
                     // A multi-cour anime TMDB keeps inside one season (such as
                     // S01 with 60 episodes): attach to its newest regular
@@ -1293,7 +1302,7 @@ impl AnimeEngine {
                                 .cmp(&b.date)
                                 .then(a.season_number.cmp(&b.season_number))
                         });
-                    (season.or(root), Relation::PartOf)
+                    (season.or(root), false, Relation::PartOf)
                 }
             }
         };
@@ -1314,28 +1323,43 @@ impl AnimeEngine {
             }
         }
         let existing = self.db.catalog_links(&target.id)?;
-        let links: Vec<_> = candidates
-            .subjects
-            .iter()
-            .filter_map(|reference| {
-                let previous = existing.iter().find(|l| &l.reference == reference);
-                if previous
-                    .is_some_and(|l| l.manual || l.confirmed || l.evidence == CALENDAR_EVIDENCE)
-                {
-                    return None;
-                }
-                Some(ProviderLink {
-                    media: target.id.clone(),
-                    reference: reference.clone(),
-                    relation,
-                    coverage: Vec::new(),
-                    evidence: CALENDAR_EVIDENCE.into(),
-                    confirmed: false,
-                    manual: false,
-                    revision: previous.map_or(0, |l| l.revision),
-                })
-            })
-            .collect();
+        let mut links: Vec<ProviderLink> = Vec::new();
+        for reference in &candidates.subjects {
+            let previous = existing.iter().find(|l| &l.reference == reference);
+            let want_exact = can_exact
+                && reference.provider == Provider::Bangumi
+                && reviews::can_confirm_exact_link(&self.db, &target.id, reference)
+                && !links.iter().any(|l| {
+                    l.confirmed
+                        && l.relation == Relation::Exact
+                        && l.reference.provider == reference.provider
+                        && l.reference.kind == reference.kind
+                        && l.reference.scope == reference.scope
+                });
+            if previous.is_some_and(|l| {
+                l.manual || l.confirmed || (!want_exact && l.evidence == CALENDAR_EVIDENCE)
+            }) {
+                continue;
+            }
+            links.push(ProviderLink {
+                media: target.id.clone(),
+                reference: reference.clone(),
+                relation: if want_exact {
+                    Relation::Exact
+                } else {
+                    fallback_relation
+                },
+                coverage: Vec::new(),
+                evidence: if want_exact {
+                    CALENDAR_EXACT_EVIDENCE.into()
+                } else {
+                    CALENDAR_EVIDENCE.into()
+                },
+                confirmed: want_exact,
+                manual: false,
+                revision: previous.map_or(0, |l| l.revision),
+            });
+        }
         if links.is_empty() {
             return Ok(());
         }
@@ -2193,25 +2217,31 @@ mod candidate_tests {
     }
 
     #[test]
-    fn calendar_subjects_show_reviews_for_their_season_without_account_permission() {
+    fn calendar_subjects_confirm_exact_bangumi_for_matched_season_and_keep_part_of_unconfirmed() {
         let (mut e, root, second) = resolved();
         let links = e.db.catalog_links(&second).unwrap();
         assert_eq!(links.len(), 2);
-        assert!(
-            links
-                .iter()
-                .all(|l| !l.confirmed && !l.manual && l.relation == Relation::Related)
-        );
+        let bgm = links
+            .iter()
+            .find(|l| l.reference.provider == Provider::Bangumi)
+            .unwrap();
+        assert!(bgm.confirmed && !bgm.manual && bgm.relation == Relation::Exact);
+        let ddp = links
+            .iter()
+            .find(|l| l.reference.provider == Provider::Dandanplay)
+            .unwrap();
+        assert!(!ddp.confirmed && !ddp.manual && ddp.relation == Relation::Related);
         assert!(e.db.catalog_links(&root).unwrap().is_empty());
         e.open_scheduled(root.0.clone()).unwrap();
         // Opens on the season this calendar entry airs as.
         assert_eq!(e.state.selected_season, second.0);
         assert_eq!(e.review_subject(), Some(555605));
-        // Reading is not writing: no account target, no rating permission.
-        assert_eq!(
-            crate::sync::subject(&e.db, &second, Provider::Bangumi),
-            Ok(None)
-        );
+        // Matched season Bangumi subject is an exact confirmed link, while
+        // rating still requires a signed-in Bangumi account.
+        let confirmed_bgm = crate::sync::subject(&e.db, &second, Provider::Bangumi)
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmed_bgm.reference.id, "555605");
         assert!(!e.state.can_rate);
         let first = e
             .state
@@ -2223,6 +2253,67 @@ mod candidate_tests {
             .clone();
         e.select_season(first).unwrap();
         assert_eq!(e.review_subject(), None);
+
+        // Multi-cour ambiguity (candidates.season = None on a TV series) stays
+        // unconfirmed PartOf and never grants exact write permission.
+        let cour = tmdb::parse_work(
+            Kind::Tv,
+            720,
+            &json!({
+                "id":720,"name":"长篇分割","first_air_date":"2026-01-01",
+                "seasons":[{"id":721,"season_number":1,"name":"第 1 季","air_date":"2026-01-01"}]
+            }),
+        )
+        .unwrap();
+        let (cour_root, _) = e.save_metadata(&cour, None).unwrap();
+        e.keep_candidates(
+            &cour_root,
+            &Candidates {
+                season: None,
+                subjects: vec![subject(Provider::Bangumi, "777001")],
+                summaries: Vec::new(),
+                recorded: true,
+            },
+        )
+        .unwrap();
+        let cour_s1 = e
+            .db
+            .catalog_by_ref(cour.seasons[0].reference.as_ref().unwrap())
+            .unwrap()[0]
+            .id
+            .clone();
+        let cour_links = e.db.catalog_links(&cour_s1).unwrap();
+        assert_eq!(cour_links.len(), 1);
+        assert!(
+            !cour_links[0].confirmed
+                && !cour_links[0].manual
+                && cour_links[0].relation == Relation::PartOf
+        );
+        assert_eq!(
+            crate::sync::subject(&e.db, &cour_s1, Provider::Bangumi),
+            Ok(None)
+        );
+
+        // Movies with candidates.season = None still confirm Exact Bangumi.
+        let film = tmdb::parse_work(Kind::Movie, 722, &json!({"id":722,"title":"剧场版"})).unwrap();
+        let (film_root, _) = e.save_metadata(&film, None).unwrap();
+        e.keep_candidates(
+            &film_root,
+            &Candidates {
+                season: None,
+                subjects: vec![subject(Provider::Bangumi, "777002")],
+                summaries: Vec::new(),
+                recorded: true,
+            },
+        )
+        .unwrap();
+        let film_link = crate::sync::subject(&e.db, &film_root, Provider::Bangumi)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (film_link.reference.id.as_str(), film_link.relation, film_link.manual),
+            ("777002", Relation::Exact, false)
+        );
     }
 
     #[test]
@@ -2232,34 +2323,44 @@ mod candidate_tests {
         e.show_mappings(true).unwrap();
         assert_eq!(e.state.mapping_target, second.0);
         assert_eq!(e.state.mapping_rows.len(), 2);
-        assert!(e.state.mapping_rows.iter().all(|r| !r.confirmed));
-        let bangumi = e
+        let bgm_row = e
             .state
             .mapping_rows
             .iter()
             .find(|r| r.provider == MappingProvider::Bangumi)
-            .unwrap()
-            .id
-            .clone();
-        e.confirm_provider_mapping(bangumi).unwrap();
-        let link = crate::sync::subject(&e.db, &second, Provider::Bangumi)
-            .unwrap()
             .unwrap();
-        assert_eq!(
-            (link.reference.id.as_str(), link.relation, link.manual),
-            ("555605", Relation::Exact, true)
-        );
-        let dandanplay = e
+        assert!(bgm_row.confirmed);
+        let bangumi = bgm_row.id.clone();
+        let ddp_row = e
             .state
             .mapping_rows
             .iter()
             .find(|r| r.provider == MappingProvider::Dandanplay && !r.confirmed)
+            .unwrap();
+        let dandanplay = ddp_row.id.clone();
+        e.confirm_provider_mapping(dandanplay).unwrap();
+        let ddp_link = crate::sync::subject(&e.db, &second, Provider::Dandanplay)
             .unwrap()
-            .id
-            .clone();
-        e.remove_provider_mapping(dandanplay).unwrap();
+            .unwrap();
+        assert_eq!(
+            (ddp_link.reference.id.as_str(), ddp_link.relation, ddp_link.manual),
+            ("19318", Relation::Exact, true)
+        );
+        // Re-fetch Bangumi row ID after commit_mapping refreshed mapping_rows.
+        let bangumi = e
+            .state
+            .mapping_rows
+            .iter()
+            .find(|r| r.provider == MappingProvider::Bangumi && r.confirmed)
+            .map(|r| r.id.clone())
+            .unwrap_or(bangumi);
+        e.remove_provider_mapping(bangumi).unwrap();
         assert_eq!(e.state.mapping_rows.len(), 1);
-        // A later calendar refresh does not bring dismissed or confirmed back.
+        assert_eq!(
+            crate::sync::subject(&e.db, &second, Provider::Bangumi),
+            Ok(None)
+        );
+        // A later calendar refresh does not bring unlinked or manually confirmed back.
         let candidates = Candidates {
             season: work().seasons[2].reference.clone(),
             subjects: vec![
@@ -2272,7 +2373,7 @@ mod candidate_tests {
         e.keep_candidates(&root, &candidates).unwrap();
         let links = e.db.catalog_links(&second).unwrap();
         assert!(links.iter().all(|l| l.manual));
-        assert_eq!(e.review_subject(), Some(555605));
+        assert_eq!(e.review_subject(), None);
         // Another cour in the same year is not close enough to steal a sequel
         // whose TMDB season date is still missing.
         let split_cour = tmdb::parse_work(

@@ -38,3 +38,5 @@ component = "library_page"
 [contributes]
 # The home page's section of recently added shows.
 home_sections = ["library_recent"]
+# Transient library notices and their expiry timer.
+background = ["library_clock"]

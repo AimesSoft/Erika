@@ -38,9 +38,14 @@ pub fn provider_popover(anime: anime::Client, #[session] draft: MappingDraft) ->
                         ForEach(items: anime.mapping_rows, key: id) |link| {
                             Row(gap: 10, align: center) {
                                 Column(gap: 2) {
-                                    Row(gap: 6) {
+                                    Row(gap: 6, align: baseline) {
                                         Text(content: link.provider, style: headline)
-                                        Text(content: link.reference)
+                                        if link.title != "" {
+                                            Text(content: link.title, lines: 1)
+                                            Text(content: link.reference, style: caption, emphasis: secondary)
+                                        } else {
+                                            Text(content: link.reference)
+                                        }
                                     }
                                     Row(gap: 6) {
                                         Text(content: link.kind, style: caption, emphasis: secondary)
@@ -66,7 +71,37 @@ pub fn provider_popover(anime: anime::Client, #[session] draft: MappingDraft) ->
             if anime.mapping_movie {
                 Picker(id: mapping_kind, label: tr! { "zh-Hans" => "类型", "en" => "Type" }, value: draft.kind, style: segmented)
             }
-            TextInput(id: mapping_reference, label: tr! { "zh-Hans" => "条目 ID", "en" => "Entry ID" }, value: draft.reference, prompt: tr! { "zh-Hans" => "正整数 ID", "en" => "Positive numeric ID" })
+            if draft.provider == MappingProvider::Bangumi && !anime.mapping_episode && (!anime.mapping_movie || draft.kind == MappingKind::Subject) {
+                TextInput(id: mapping_reference, label: tr! { "zh-Hans" => "条目", "en" => "Entry" }, value: draft.reference, prompt: tr! { "zh-Hans" => "输入作品名搜索或 Bangumi ID", "en" => "Search title or enter Bangumi ID" }) => anime.submit_provider_mapping(draft.provider, if anime.mapping_movie { draft.kind } else { MappingKind::Subject }, draft.relation, draft.reference)
+            } else {
+                TextInput(id: mapping_reference_id, label: tr! { "zh-Hans" => "条目 ID", "en" => "Entry ID" }, value: draft.reference, prompt: tr! { "zh-Hans" => "正整数 ID", "en" => "Positive numeric ID" }) => anime.submit_provider_mapping(draft.provider, if anime.mapping_movie { draft.kind } else if anime.mapping_episode { MappingKind::Episode } else { MappingKind::Subject }, draft.relation, draft.reference)
+            }
+            if anime.mapping_searching {
+                Text(content: tr! { "zh-Hans" => "正在搜索 Bangumi…", "en" => "Searching Bangumi…" }, style: caption, emphasis: secondary)
+            } else if anime.mapping_has_results {
+                Column(height: 132) {
+                    ScrollView {
+                        Column(gap: 4) {
+                            ForEach(items: anime.mapping_results, key: id) |item| {
+                                Button(id: mapping_candidate, label: item.title, clears: draft.reference) {
+                                    Row(gap: 8, padding_x: 4, padding_y: 4, align: center) {
+                                        Column(gap: 2) {
+                                            Text(content: item.title, lines: 1)
+                                            Row(gap: 6) {
+                                                if item.date != "" {
+                                                    Text(content: item.date, style: caption, emphasis: secondary)
+                                                }
+                                                Text(content: item.id, style: caption, emphasis: secondary)
+                                            }
+                                        }
+                                        Spacer
+                                    }
+                                } => anime.pick_provider_mapping(item.id)
+                            }
+                        }
+                    }
+                }
+            }
             Picker(id: mapping_relation, label: tr! { "zh-Hans" => "关系", "en" => "Relation" }, value: draft.relation)
             if anime.mapping_error != "" {
                 Text(content: anime.mapping_error, style: caption)
@@ -74,7 +109,11 @@ pub fn provider_popover(anime: anime::Client, #[session] draft: MappingDraft) ->
             }
             Row(gap: 10) {
                 Spacer
-                Button(id: mapping_save, label: tr! { "zh-Hans" => "保存关联", "en" => "Save link" }, enabled: draft.reference != "") => anime.save_provider_mapping(draft.provider, if anime.mapping_movie { draft.kind } else if anime.mapping_episode { MappingKind::Episode } else { MappingKind::Subject }, draft.relation, draft.reference)
+                if draft.provider == MappingProvider::Bangumi && !anime.mapping_episode && (!anime.mapping_movie || draft.kind == MappingKind::Subject) {
+                    Button(id: mapping_submit, label: tr! { "zh-Hans" => "搜索 / 绑定", "en" => "Search / Link" }, enabled: draft.reference != "" && !anime.mapping_searching) => anime.submit_provider_mapping(draft.provider, if anime.mapping_movie { draft.kind } else { MappingKind::Subject }, draft.relation, draft.reference)
+                } else {
+                    Button(id: mapping_save, label: tr! { "zh-Hans" => "保存关联", "en" => "Save link" }, enabled: draft.reference != "") => anime.submit_provider_mapping(draft.provider, if anime.mapping_movie { draft.kind } else if anime.mapping_episode { MappingKind::Episode } else { MappingKind::Subject }, draft.relation, draft.reference)
+                }
             }
         }
     }

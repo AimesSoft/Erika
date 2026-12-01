@@ -1135,12 +1135,15 @@ fn remote_alignment_separates_specials_handles_sequel_offsets_and_split_cours() 
 
 #[test]
 fn single_season_falls_back_to_root_link_and_merged_seasons_read_all_seasons() {
-    // Part A: Single-season work stores unconfirmed link on root; S01 inherits read-only sync.
+    // Part A: Single-season work stores unconfirmed link on root; opening promotes it
+    // to an exact confirmed link on S01, unlocking rating/review and syncing watched state.
     let mut e = crate::tests::engine();
     let (work, _special, regular) = crate::tests::series(&e, 2);
     session(&mut e, Provider::Bangumi);
     auto_link(&e, &work.node.id, Provider::Bangumi, "6001", Relation::Related);
     e.open(work.node.id.0.clone()).unwrap();
+    assert!(e.state.bangumi_signed_in);
+    assert!(e.state.can_rate && e.state.can_review);
     assert_eq!(e.syncs.dispatched.len(), 1);
     assert_eq!(e.syncs.dispatched[0].0.media, regular.node.id);
     assert_eq!(e.syncs.dispatched[0].0.subject.reference.id, "6001");
@@ -1247,4 +1250,55 @@ fn provider_editor_save_and_remove_refresh_remote_watched_immediately() {
         e.state.episodes.iter().map(|ep| ep.watched).collect::<Vec<_>>(),
         vec![false, false]
     );
+}
+
+#[test]
+fn auto_confirmed_exact_bangumi_unlocks_rating_while_revoked_and_part_of_stay_locked() {
+    let mut e = crate::tests::engine();
+    let (work, special, regular) = crate::tests::series(&e, 2);
+    session(&mut e, Provider::Bangumi);
+    // Automatic high-confidence exact Bangumi link (manual: false, confirmed: true)
+    // immediately unlocks rating and review without manual ID entry.
+    let mut auto_exact = e
+        .db
+        .catalog_link(&ProviderLink {
+            media: regular.node.id.clone(),
+            reference: ProviderRef {
+                provider: Provider::Bangumi,
+                scope: String::new(),
+                kind: Kind::Subject,
+                id: "9001".into(),
+            },
+            relation: Relation::Exact,
+            coverage: Vec::new(),
+            evidence: "auto exact".into(),
+            confirmed: true,
+            manual: false,
+            revision: 0,
+        })
+        .unwrap();
+    // Multi-cour PartOf on specials remains unconfirmed and locked.
+    auto_link(&e, &special.node.id, Provider::Bangumi, "9002", Relation::PartOf);
+
+    e.open(work.node.id.0.clone()).unwrap();
+    assert!(e.state.bangumi_signed_in);
+    assert!(e.state.can_rate && e.state.can_review);
+    assert_eq!(e.state.sync_targets, SyncTargets::Bangumi);
+    e.rate(9).unwrap();
+    assert_eq!(e.state.my_score, Score::Nine);
+
+    // Revoking the auto-confirmed link immediately locks rating/review while keeping bangumi_signed_in.
+    auto_exact.confirmed = false;
+    auto_exact.manual = true;
+    e.db.catalog_link(&auto_exact).unwrap();
+    e.show_opened();
+    assert!(e.state.bangumi_signed_in);
+    assert!(!e.state.can_rate && !e.state.can_review);
+    assert!(e.rate(8).is_err());
+
+    // Switching to the unconfirmed PartOf season keeps rating/review locked.
+    e.select_season(special.node.id.0.clone()).unwrap();
+    assert!(e.state.bangumi_signed_in);
+    assert!(!e.state.can_rate && !e.state.can_review);
+    assert!(e.rate(7).is_err());
 }

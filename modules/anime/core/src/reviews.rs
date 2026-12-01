@@ -7,6 +7,126 @@ use erika_dandanplay::reviews::{self as api, Review};
 use std::collections::HashSet;
 
 const AUTO_BRIDGE_EVIDENCE: &str = "弹弹/Bangumi 自动桥接，待确认";
+const AUTO_BRIDGE_EXACT_EVIDENCE: &str = "弹弹/Bangumi 自动关联";
+
+/// Returns true iff `media` can safely receive a confirmed `Exact` automatic
+/// link to `reference` without violating uniqueness or overriding manual choices.
+pub(super) fn can_confirm_exact_link(
+    db: &erika_store::Db,
+    media: &MediaId,
+    reference: &erika_catalog::ProviderRef,
+) -> bool {
+    let Ok(existing) = db.catalog_links(media) else {
+        return false;
+    };
+    if existing.iter().any(|l| {
+        l.reference.provider == reference.provider
+            && l.reference.kind == reference.kind
+            && l.reference.scope == reference.scope
+            && ((l.manual && l.reference == *reference)
+                || (l.manual && !l.confirmed)
+                || (l.confirmed && l.relation == Relation::Exact && l.reference != *reference))
+    }) {
+        return false;
+    }
+    let Ok(claimed) = db.catalog_by_ref(reference) else {
+        return false;
+    };
+    claimed.iter().all(|n| &n.id == media)
+}
+
+fn is_generic_season_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "specials"
+            | "special"
+            | "ova"
+            | "oad"
+            | "ona"
+            | "sp"
+            | "extra"
+            | "extras"
+            | "特别篇"
+            | "特別篇"
+            | "特典"
+            | "番外"
+            | "番外篇"
+    ) {
+        return true;
+    }
+    for prefix in ["season", "series", "part", "cour"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('s')
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix('第') {
+        let rest = rest.trim();
+        for suffix in ["季", "期", "部分", "部", "章", "クール"] {
+            if let Some(mid) = rest.strip_suffix(suffix) {
+                let mid = mid.trim();
+                if !mid.is_empty()
+                    && mid.chars().all(|c| {
+                        c.is_ascii_digit()
+                            || matches!(
+                                c,
+                                '零' | '〇'
+                                    | '一'
+                                    | '二'
+                                    | '两'
+                                    | '三'
+                                    | '四'
+                                    | '五'
+                                    | '六'
+                                    | '七'
+                                    | '八'
+                                    | '九'
+                                    | '十'
+                                    | '百'
+                            )
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn bridge_titles(
+    work_node: &erika_catalog::MediaNode,
+    season_node: Option<&erika_catalog::MediaNode>,
+) -> Vec<String> {
+    let mut titles = Vec::new();
+    let mut push = |value: &str| {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && !titles.iter().any(|t| t == trimmed) {
+            titles.push(trimmed.to_string());
+        }
+    };
+    if let Some(season) = season_node
+        && !is_generic_season_title(&season.title)
+    {
+        push(&season.title);
+    }
+    push(&work_node.original_title);
+    push(&work_node.title);
+    titles
+}
 
 pub(super) struct Finished {
     generation: u64,
@@ -182,7 +302,92 @@ impl AnimeEngine {
         }
         None
     }
+    /// For single-season shows whose Bangumi subject was recorded on the root
+    /// work node (e.g. by local file recognition), promote that link onto S01
+    /// when S01 itself has no Bangumi link and no manual decision or conflict.
+    fn promote_single_season_root_bangumi(&mut self) {
+        let Ok(target) = self.account_media() else {
+            return;
+        };
+        let Ok(root) = MediaId::parse(&self.state.opened) else {
+            return;
+        };
+        if target == root {
+            return;
+        }
+        let Ok(Some(target_node)) = self.db.catalog_node(&target) else {
+            return;
+        };
+        if target_node.kind != Kind::Season || !target_node.season_number.is_some_and(|n| n > 0) {
+            return;
+        }
+        let state_regular = self.state.seasons.iter().filter(|s| s.number > 0).count();
+        let db_regular = self
+            .db
+            .catalog_children(&root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| n.kind == Kind::Season && n.season_number.is_some_and(|s| s > 0))
+            .count();
+        if state_regular > 1 || db_regular > 1 {
+            return;
+        }
+        if reading_subject(&self.db, &target).is_some() {
+            return;
+        }
+        let target_links = self.db.catalog_links(&target).unwrap_or_default();
+        if target_links.iter().any(|l| {
+            l.manual
+                && l.reference.provider == Provider::Bangumi
+                && l.reference.kind == Kind::Subject
+                && l.reference.scope.is_empty()
+        }) {
+            return;
+        }
+        let Some(subject_id) = reading_subject(&self.db, &root) else {
+            return;
+        };
+        let reference = erika_catalog::ProviderRef {
+            provider: Provider::Bangumi,
+            scope: String::new(),
+            kind: Kind::Subject,
+            id: subject_id.to_string(),
+        };
+        let root_links = self.db.catalog_links(&root).unwrap_or_default();
+        if root_links
+            .iter()
+            .find(|l| l.reference == reference)
+            .is_some_and(|l| l.relation == Relation::PartOf)
+        {
+            return;
+        }
+        if !can_confirm_exact_link(&self.db, &target, &reference) {
+            return;
+        }
+        let previous = target_links.iter().find(|l| l.reference == reference);
+        if previous.is_some_and(|l| l.manual || l.confirmed) {
+            return;
+        }
+        let link = ProviderLink {
+            media: target,
+            reference,
+            relation: Relation::Exact,
+            coverage: Vec::new(),
+            evidence: AUTO_BRIDGE_EXACT_EVIDENCE.into(),
+            confirmed: true,
+            manual: false,
+            revision: previous.map_or(0, |l| l.revision),
+        };
+        if self.db.catalog_apply(&[], &[link], &[], &[]).is_ok() {
+            self.catalog_written = true;
+            self.show_account_marks();
+            if self.syncs.opened.is_some() {
+                self.sync_opened_refresh();
+            }
+        }
+    }
     pub(super) fn load_reviews(&mut self) {
+        self.promote_single_season_root_bangumi();
         let current_target = self.account_media().ok();
         let subject = self.review_subject();
         // If an auto-bridge for this exact target is already in flight and no
@@ -313,10 +518,7 @@ impl AnimeEngine {
         }
         self.reviews.attempted_bridge.insert(target.clone());
         self.reviews.in_flight_bridge = Some(target.clone());
-        let mut titles = vec![work_node.title.clone()];
-        if !work_node.original_title.is_empty() && !titles.contains(&work_node.original_title) {
-            titles.insert(0, work_node.original_title.clone());
-        }
+        let titles = bridge_titles(&work_node, season_node.as_ref());
         self.state.comments_loading = true;
         let generation = self.reviews.generation;
         let id = self.state.opened.clone();
@@ -458,10 +660,7 @@ impl AnimeEngine {
             .unwrap_or_else(|| work_node.date.clone());
         self.reviews.attempted_dandanplay_bridge.insert(target.clone());
         self.reviews.in_flight_dandanplay_bridge = Some(target.clone());
-        let mut titles = vec![work_node.title.clone()];
-        if !work_node.original_title.is_empty() && !titles.contains(&work_node.original_title) {
-            titles.insert(0, work_node.original_title.clone());
-        }
+        let titles = bridge_titles(&work_node, season_node.as_ref());
         Some((target, work_ref, titles, premiere_date))
     }
     pub(super) fn take_reviews(&mut self, result: Finished) {
@@ -481,6 +680,26 @@ impl AnimeEngine {
             && self.account_media().ok().as_ref() == Some(target)
         {
             let existing = self.db.catalog_links(target).unwrap_or_default();
+            let target_is_specific = self
+                .db
+                .catalog_node(target)
+                .ok()
+                .flatten()
+                .is_some_and(|n| match n.kind {
+                    Kind::Movie | Kind::Season => true,
+                    Kind::Tv => {
+                        self.db
+                            .catalog_children(&n.id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|c| {
+                                c.kind == Kind::Season && c.season_number.is_some_and(|s| s > 0)
+                            })
+                            .count()
+                            <= 1
+                    }
+                    _ => false,
+                });
             let mut links = Vec::new();
             let mut refs = Vec::new();
             if let Some(bridge) = &result.bridged {
@@ -497,13 +716,31 @@ impl AnimeEngine {
                 if previous.is_some_and(|l| l.manual || l.confirmed) {
                     continue;
                 }
+                let exact_ok = target_is_specific
+                    && reference.provider == Provider::Bangumi
+                    && can_confirm_exact_link(&self.db, target, reference)
+                    && !links.iter().any(|l: &ProviderLink| {
+                        l.confirmed
+                            && l.relation == Relation::Exact
+                            && l.reference.provider == reference.provider
+                            && l.reference.kind == reference.kind
+                            && l.reference.scope == reference.scope
+                    });
                 links.push(ProviderLink {
                     media: target.clone(),
                     reference: reference.clone(),
-                    relation: Relation::Related,
+                    relation: if exact_ok {
+                        Relation::Exact
+                    } else {
+                        Relation::Related
+                    },
                     coverage: Vec::new(),
-                    evidence: AUTO_BRIDGE_EVIDENCE.into(),
-                    confirmed: false,
+                    evidence: if exact_ok {
+                        AUTO_BRIDGE_EXACT_EVIDENCE.into()
+                    } else {
+                        AUTO_BRIDGE_EVIDENCE.into()
+                    },
+                    confirmed: exact_ok,
                     manual: false,
                     revision: previous.map_or(0, |l| l.revision),
                 });
@@ -524,7 +761,20 @@ impl AnimeEngine {
             }
         }
         if bridged_saved {
+            self.show_account_marks();
             self.sync_opened_refresh();
+            if self.state.review_open
+                && self.state.can_review
+                && !self.state.review_loading
+                && self.state.review_text.is_empty()
+            {
+                self.state.review_error.clear();
+                self.state.review_loading = true;
+                if let Err(error) = self.sync_intent(Intent::ReadReview) {
+                    self.state.review_loading = false;
+                    self.state.review_error = error.message;
+                }
+            }
         }
         let Some(subject) = result.subject else {
             self.state.comments_loading = false;
@@ -787,5 +1037,146 @@ mod tests {
         assert_ne!(e.reviews.generation, gen_before);
         assert!(e.reviews.in_flight_bridge.is_none());
         assert!(!e.reviews.attempted_bridge.contains(&regular.node.id));
+    }
+
+    #[test]
+    fn bridge_titles_prioritize_specific_season_title_and_skip_generic_names() {
+        let work = tmdb::parse_work(
+            Kind::Tv,
+            46195,
+            &serde_json::json!({
+                "id": 46195,
+                "name": "物语系列",
+                "original_name": "物語シリーズ",
+                "seasons": [
+                    {"id": 1, "season_number": 1, "name": "化物语"},
+                    {"id": 2, "season_number": 2, "name": "第 2 季"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            bridge_titles(&work.node, Some(&work.seasons[0])),
+            vec!["化物语", "物語シリーズ", "物语系列"]
+        );
+        assert_eq!(
+            bridge_titles(&work.node, Some(&work.seasons[1])),
+            vec!["物語シリーズ", "物语系列"]
+        );
+        for generic in ["第 1 季", "第一季", "第2期", "Season 2", "S01", "Specials", "特别篇", "OVA"] {
+            assert!(is_generic_season_title(generic), "expected generic: {generic}");
+        }
+        for specific in ["化物语", "伪物语", "游郭篇", "第08MS小队"] {
+            assert!(!is_generic_season_title(specific), "expected specific: {specific}");
+        }
+    }
+
+    #[test]
+    fn auto_bridge_confirms_exact_bangumi_unless_conflicting_or_revoked() {
+        use erika_anime_protocol::anime::Commands;
+        let mut e = crate::tests::engine();
+        let (work, special, regular) = crate::tests::series(&e, 2);
+        e.open(work.node.id.0.clone()).unwrap();
+        let bgm_ref = ProviderRef {
+            provider: Provider::Bangumi,
+            scope: String::new(),
+            kind: Kind::Subject,
+            id: "1671".into(),
+        };
+        let ddp_ref = ProviderRef {
+            provider: Provider::Dandanplay,
+            scope: String::new(),
+            kind: Kind::Subject,
+            id: "555".into(),
+        };
+        e.take_reviews(Finished {
+            generation: e.reviews.generation,
+            id: e.state.opened.clone(),
+            target: Some(regular.node.id.clone()),
+            bridged: Some(erika_dandanplay::catalog::Bridge {
+                bangumi: bgm_ref.clone(),
+                dandanplay: Some(ddp_ref),
+                summary: String::new(),
+            }),
+            bridged_dandanplay: None,
+            subject: Some(1671),
+            result: Ok(Vec::new()),
+            subject_info: Ok(erika_dandanplay::bangumi::Subject::default()),
+        });
+        let bgm_link = sync::subject(&e.db, &regular.node.id, Provider::Bangumi)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bgm_link.reference, bgm_ref);
+        assert!(bgm_link.confirmed && !bgm_link.manual && bgm_link.relation == Relation::Exact);
+        // Dandanplay remains an unconfirmed candidate.
+        assert_eq!(
+            sync::subject(&e.db, &regular.node.id, Provider::Dandanplay),
+            Ok(None)
+        );
+
+        // If another season tries to auto-bridge to the same Bangumi subject,
+        // conflict detection downgrades it to unconfirmed Related instead of stealing Exact.
+        e.select_season(special.node.id.0.clone()).unwrap();
+        e.take_reviews(Finished {
+            generation: e.reviews.generation,
+            id: e.state.opened.clone(),
+            target: Some(special.node.id.clone()),
+            bridged: Some(erika_dandanplay::catalog::Bridge {
+                bangumi: bgm_ref.clone(),
+                dandanplay: None,
+                summary: String::new(),
+            }),
+            bridged_dandanplay: None,
+            subject: Some(1671),
+            result: Ok(Vec::new()),
+            subject_info: Ok(erika_dandanplay::bangumi::Subject::default()),
+        });
+        assert_eq!(
+            sync::subject(&e.db, &special.node.id, Provider::Bangumi),
+            Ok(None)
+        );
+        let special_links = e.db.catalog_links(&special.node.id).unwrap();
+        assert_eq!(special_links.len(), 1);
+        assert!(!special_links[0].confirmed && special_links[0].relation == Relation::Related);
+    }
+
+    #[test]
+    fn single_season_root_bangumi_link_promotes_to_s01_unless_revoked() {
+        use erika_anime_protocol::anime::Commands;
+        let mut e = crate::tests::engine();
+        let (work, _special, regular) = crate::tests::series(&e, 2);
+        e.db.catalog_link(&ProviderLink {
+            media: work.node.id.clone(),
+            reference: ProviderRef {
+                provider: Provider::Bangumi,
+                scope: String::new(),
+                kind: Kind::Subject,
+                id: "6001".into(),
+            },
+            relation: Relation::Related,
+            coverage: Vec::new(),
+            evidence: "file recognition".into(),
+            confirmed: false,
+            manual: false,
+            revision: 0,
+        })
+        .unwrap();
+        e.open(work.node.id.0.clone()).unwrap();
+        let promoted = sync::subject(&e.db, &regular.node.id, Provider::Bangumi)
+            .unwrap()
+            .unwrap();
+        assert_eq!(promoted.reference.id, "6001");
+        assert!(promoted.confirmed && !promoted.manual && promoted.relation == Relation::Exact);
+
+        // Once manually revoked on S01, reopening must NOT promote it again.
+        let mut revoked = promoted;
+        revoked.confirmed = false;
+        revoked.manual = true;
+        e.db.catalog_link(&revoked).unwrap();
+        e.load_reviews();
+        assert_eq!(
+            sync::subject(&e.db, &regular.node.id, Provider::Bangumi),
+            Ok(None)
+        );
     }
 }

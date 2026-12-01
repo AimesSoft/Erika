@@ -102,13 +102,19 @@ style! {
     }
 
     Stack.player_black { background: color(light: "#000000", dark: "#000000"), foreground: color(light: "#FFFFFF", dark: "#FFFFFF") }
-    // Two-layer pure element shadows (tight contact shadow + soft ambient halo)
-    // keep bare white text, seek bars, and icons crisp even over pure white
-    // frames without adding dark gradient scrims over the picture.
-    #[target(macos, ios, tvos, browser, windows, linux)]
+    // Pure element shadows keep bare white text, seek bars, and icons crisp
+    // even over pure white frames without adding dark gradient scrims over the
+    // picture. Browser/Windows/Linux use a two-layer shadow (tight contact
+    // shadow + soft ambient halo); Apple platforms use a single lighter layer
+    // because SwiftUI's `.shadow(radius:)` uses Gaussian sigma = r (much
+    // heavier than WinUI 3's r/3) and nesting `player_ambient` over
+    // `player_overlay` casts a double offscreen shadow that blackens controls.
+    #[target(browser, windows, linux)]
     Stack.player_ambient { shadow: shadow(11, y: 2, opacity: 0.48) }
-    #[target(macos, ios, tvos, browser, windows, linux)]
+    #[target(browser, windows, linux)]
     Stack.player_overlay { shadow: shadow(3.5, y: 0.8, opacity: 0.90) }
+    #[target(macos, ios, tvos)]
+    Stack.player_overlay { shadow: shadow(2.5, y: 1, opacity: 0.35) }
     // Control groups without glass (Windows' bare glyphs, Linux's faint
     // capsule): what they show casts the same two-layer shadow over the picture.
     #[target(windows, linux)]
@@ -123,9 +129,12 @@ style! {
     Row.player_groups { gap: 2 }
     // Desktop player top bar: on Windows it sits flush with the window's top
     // edge so its buttons share the native title-bar strip with the system
-    // caption buttons; other desktops keep the 8 pt top clearance and 12 pt
-    // horizontal inset.
+    // caption buttons; on macOS the 6 pt top inset centers the 40 pt glass
+    // capsules at y = 26 pt to match the unified titlebar's traffic lights;
+    // other desktops keep the 8 pt top clearance and 12 pt horizontal inset.
     Column.player_top_wrap { padding_x: 12, padding_y: 8 }
+    #[target(macos)]
+    Column.player_top_wrap { padding_x: 12, padding_y: 6 }
     #[target(windows)]
     Column.player_top_wrap { padding_x: 0, padding_y: 0 }
     Row.player_top_row { height: 40 }
@@ -157,12 +166,21 @@ style! {
     // All four bare transport glyphs stay opaque white, including disabled
     // episode navigation; enabled still controls whether an action can run.
     IconButton.player_plain { foreground: color(light: "#FFFFFF", dark: "#FFFFFF"), padding: 6, pressed: scale(0.94, press), disabled: foreground(color(light: "#FFFFFF", dark: "#FFFFFF")) }
-    #[target(macos, ios, tvos, browser, windows, linux)]
+    // Pure element shadows for bare player controls: keep the stronger shadow
+    // on Browser/Windows/Linux, and use a lighter single-layer shadow on Apple
+    // platforms to match SwiftUI/CoreAnimation's Gaussian blur radius.
+    #[target(browser, windows, linux)]
     Button.player_plain { shadow: shadow(3.5, y: 0.8, opacity: 0.90) }
-    #[target(macos, ios, tvos, browser, windows, linux)]
+    #[target(browser, windows, linux)]
     IconButton.player_plain { shadow: shadow(3.5, y: 0.8, opacity: 0.90) }
-    #[target(macos, ios, tvos, browser, windows, linux)]
+    #[target(browser, windows, linux)]
     IconButton.transport { shadow: shadow(3.5, y: 0.8, opacity: 0.90) }
+    #[target(macos, ios, tvos)]
+    Button.player_plain { shadow: shadow(2.5, y: 1, opacity: 0.35) }
+    #[target(macos, ios, tvos)]
+    IconButton.player_plain { shadow: shadow(2.5, y: 1, opacity: 0.35) }
+    #[target(macos, ios, tvos)]
+    IconButton.transport { shadow: shadow(2.5, y: 1, opacity: 0.38) }
     Stack.player_gold { foreground: color(light: "#FFD24A", dark: "#FFD24A") }
     Stack.player_cyan { foreground: color(light: "#8EE3FF", dark: "#8EE3FF") }
     Stack.player_pink { foreground: color(light: "#FFB3C7", dark: "#FFB3C7") }
@@ -171,8 +189,10 @@ style! {
     // the remote's focus without showing it.
     Button.remote_surface { hover: none, pressed: none, focus: none }
     IconButton.player_primary { font_size: 38, foreground: color(light: "#FFFFFF", dark: "#FFFFFF"), padding: 6, hover: scale(1.08, snappy), pressed: scale(0.90, press), settle: jelly }
-    #[target(macos, ios, tvos, browser, windows, linux)]
+    #[target(browser, windows, linux)]
     IconButton.player_primary { shadow: shadow(5, y: 1, opacity: 0.85) }
+    #[target(macos, ios, tvos)]
+    IconButton.player_primary { shadow: shadow(3.5, y: 1, opacity: 0.40) }
     IconButton.transport { font_size: 16, foreground: color(light: "#FFFFFF", dark: "#FFFFFF"), padding: 6, pressed: scale(0.94, press), disabled: foreground(color(light: "#FFFFFF", dark: "#FFFFFF")) }
     Stack.onboarding_art { background: color(light: "#232A52", dark: "#232A52") }
     // Cards and groups take the system's neutral fill (P2); only the
@@ -194,7 +214,6 @@ style! {
     Stack.document_block { background: fill.subtle, corner: 10 }
     // The parts of a plugin's card that open its page.
     Button.plugin_card_area { hover: none, pressed: opacity(0.6, press) }
-    Stack.settings_banner { background: color(light: "#232A52", dark: "#232A52"), corner: large }
     pattern { academy: check(gap(22), band(color(light: "#000000", dark: "#000000"), 34, 0.3), gap(6), band(accent, 3, 0.92), gap(6), band(color(light: "#000000", dark: "#000000"), 34, 0.3), gap(15), band(color(light: "#FFFFFF", dark: "#FFFFFF"), 1.5, 0.5), gap(16.5), twill: true) }
     Button.theme_swatch { hover: scale(1.08, snappy), pressed: scale(0.94, press) }
     Stack.crimson_swatch { background: color(light: "#FF2E55", dark: "#FF2E55"), corner: 15 }

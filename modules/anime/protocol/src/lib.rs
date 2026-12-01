@@ -402,10 +402,23 @@ pub mod anime {
         pub kind: MappingKind,
         #[content]
         pub reference: String,
+        /// Cached display title for the external entry, empty when unknown.
+        #[content]
+        pub title: String,
         pub relation: MappingRelation,
-        /// False for a candidate the calendar recorded; it shows public
-        /// reviews but writes no account until confirmed.
+        /// False for an unconfirmed candidate; it shows public reviews but
+        /// writes no account until confirmed.
         pub confirmed: bool,
+    }
+
+    #[value]
+    pub struct MappingCandidate {
+        /// Provider subject ID (positive integer as string), used as list key.
+        pub id: String,
+        #[content]
+        pub title: String,
+        #[content]
+        pub date: String,
     }
 
     #[state]
@@ -413,6 +426,8 @@ pub mod anime {
         /// Whether either catalogue account is signed in. Public browsing
         /// remains available without an account.
         pub signed_in: bool,
+        /// Whether a Bangumi account is signed in.
+        pub bangumi_signed_in: bool,
         /// Effective first choice; a single signed-in account takes precedence.
         pub season_source: SeasonSource,
         pub can_choose_season_source: bool,
@@ -530,6 +545,9 @@ pub mod anime {
         pub mapping_rows: Vec<MappingRow>,
         #[content]
         pub mapping_error: String,
+        pub mapping_searching: bool,
+        pub mapping_has_results: bool,
+        pub mapping_results: Vec<MappingCandidate>,
         /// The detailed watch history sheet and its entries.
         pub watch_history_open: bool,
         pub has_watch_history: bool,
@@ -700,6 +718,17 @@ pub mod anime {
         fn remove_provider_mapping(&mut self, row: String) -> Result<(), CommandError>;
         /// Confirm a recorded candidate as an exact link.
         fn confirm_provider_mapping(&mut self, row: String) -> Result<(), CommandError>;
+        /// Dual-mode input from the provider editor: positive numeric IDs bind directly;
+        /// non-numeric keywords search Bangumi subjects in the background.
+        fn submit_provider_mapping(
+            &mut self,
+            provider: MappingProvider,
+            kind: MappingKind,
+            relation: MappingRelation,
+            input: String,
+        ) -> Result<(), CommandError>;
+        /// Bind a Bangumi search result directly as a confirmed manual exact link.
+        fn pick_provider_mapping(&mut self, subject_id: String) -> Result<(), CommandError>;
 
         /// Sync the open show's marks with the accounts now.
         fn sync_marks(&mut self) -> Result<(), CommandError>;

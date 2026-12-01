@@ -58,6 +58,20 @@ pub struct LibraryDraft {
     pub anime_open: bool,
 }
 
+/// Mounted everywhere: expires transient notices once their display
+/// duration ends, and shows what the library says.
+#[component]
+pub fn library_clock(library: library::Client) -> impl View {
+    ui! {
+        Stack {
+            Timer(interval: 1.0, enabled: library.has_notice) => library.expire_notice()
+            if let Some(notice) = library.notice {
+                Toast(content: notice, key: library.notice_revision, duration: 3)
+            }
+        }
+    }
+}
+
 #[component]
 pub fn library_page(
     library: library::Client,
@@ -119,9 +133,6 @@ pub fn library_page(
                         }
                     }
                 }
-            }
-            if let Some(notice) = library.notice {
-                Toast(content: notice, key: library.notice_revision, duration: 3)
             }
         }
     }
