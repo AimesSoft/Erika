@@ -299,13 +299,20 @@ pub fn choose(
         .filter(|a| a.kind == kind && a.validate().is_ok())
         .collect();
     valid.sort_by(|a, b| {
+        let a_enough = a.width >= target_width;
+        let b_enough = b.width >= target_width;
         rank(a, preferred)
             .cmp(&rank(b, preferred))
-            .then_with(|| (b.width >= target_width).cmp(&(a.width >= target_width)))
+            .then_with(|| b_enough.cmp(&a_enough))
             .then_with(|| b.image_vote.total_cmp(&a.image_vote))
             .then_with(|| b.image_votes.cmp(&a.image_votes))
-            .then_with(|| b.width.cmp(&a.width))
-            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| {
+                if !a_enough && !b_enough {
+                    b.width.cmp(&a.width)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
     });
     valid.first().map(|v| (*v).clone())
 }
@@ -546,5 +553,68 @@ mod tests {
         ] {
             assert_eq!(accelerate_bangumi_image(unchanged), unchanged);
         }
+    }
+
+    #[test]
+    fn choose_preserves_tmdb_order_when_equal_votes_meet_target_width() {
+        let owner = ProviderRef::tmdb(Kind::Tv, 45790).unwrap();
+        let preferred = logo_languages("zh-CN", "ja");
+
+        // Equal language + 0 votes + both meet target_width (640): earlier TMDB entry wins.
+        let images = parse_images(
+            &owner,
+            &json!({
+                "id": 45790,
+                "logos": [
+                    {"file_path": "/main_series.png", "iso_639_1": "ja", "width": 1123, "vote_average": 0.0, "vote_count": 0},
+                    {"file_path": "/later_arc.png", "iso_639_1": "ja", "width": 1530, "vote_average": 0.0, "vote_count": 0}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            choose(&images, ArtworkKind::Logo, &preferred, 640)
+                .unwrap()
+                .file_path,
+            "/main_series.png"
+        );
+
+        // Higher votes still win over earlier 0-vote entries when both meet target_width.
+        let voted = parse_images(
+            &owner,
+            &json!({
+                "id": 45790,
+                "logos": [
+                    {"file_path": "/main_series.png", "iso_639_1": "ja", "width": 1123, "vote_average": 0.0, "vote_count": 0},
+                    {"file_path": "/voted.png", "iso_639_1": "ja", "width": 800, "vote_average": 5.0, "vote_count": 1}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            choose(&voted, ArtworkKind::Logo, &preferred, 640)
+                .unwrap()
+                .file_path,
+            "/voted.png"
+        );
+
+        // When both are below target_width, the wider image still wins.
+        let small = parse_images(
+            &owner,
+            &json!({
+                "id": 45790,
+                "logos": [
+                    {"file_path": "/small.png", "iso_639_1": "ja", "width": 300, "vote_average": 0.0, "vote_count": 0},
+                    {"file_path": "/wider_small.png", "iso_639_1": "ja", "width": 500, "vote_average": 0.0, "vote_count": 0}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            choose(&small, ArtworkKind::Logo, &preferred, 640)
+                .unwrap()
+                .file_path,
+            "/wider_small.png"
+        );
     }
 }

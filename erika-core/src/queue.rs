@@ -134,10 +134,7 @@ impl ErikaEngine {
             }
             let (note, label) = match (node.kind, node.season_number, node.episode_number) {
                 (erika_catalog::Kind::Episode, Some(season), Some(episode)) => (
-                    PlayingNote::SeasonEpisode {
-                        season: season.into(),
-                        episode: episode.into(),
-                    },
+                    crate::catalog_playback::episode_note(season, episode, &node.title),
                     format!("S{season:02}E{episode:02} · {}", node.title),
                 ),
                 (erika_catalog::Kind::Movie, _, _) => (PlayingNote::Movie, node.title.clone()),

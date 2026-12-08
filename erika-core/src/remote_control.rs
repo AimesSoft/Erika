@@ -24,6 +24,10 @@ impl ErikaEngine {
         let player = &state.player;
         let position = (state.elapsed * 1000.0).round() as i64;
         let duration = (state.duration * 1000.0).round() as i64;
+        let episode_title = match &state.subtitle {
+            erika::PlayingNote::SeasonEpisodeTitled { title, .. } => title.as_str(),
+            _ => "",
+        };
         json!({
             "status": status,
             "hasVideo": state.playing,
@@ -40,7 +44,7 @@ impl ErikaEngine {
             "seekStepSeconds": 10.0,
             "currentVideoPath": state.title,
             "animeTitle": state.title,
-            "episodeTitle": "",
+            "episodeTitle": episode_title,
             "animeId": null,
             "episodeId": null,
             "danmakuTrackCount": i64::from(player.danmaku_count > 0),

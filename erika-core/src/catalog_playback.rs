@@ -96,10 +96,11 @@ impl ErikaEngine {
             self.state.player.episode = active.and_then(|n| n.episode_number).map_or(0, i64::from);
             self.state.subtitle = match active {
                 Some(node) if node.kind == Kind::Movie => PlayingNote::Movie,
-                Some(node) if node.kind == Kind::Episode => PlayingNote::SeasonEpisode {
-                    season: i64::from(node.season_number.expect("validated season")),
-                    episode: i64::from(node.episode_number.expect("validated episode")),
-                },
+                Some(node) if node.kind == Kind::Episode => episode_note(
+                    node.season_number.expect("validated season"),
+                    node.episode_number.expect("validated episode"),
+                    &node.title,
+                ),
                 Some(node) => PlayingNote::Media {
                     label: node.title.clone(),
                 },
@@ -150,6 +151,77 @@ impl ErikaEngine {
             Err(error) => self.notify(Notice::OperationFailed {
                 reason: error.message,
             }),
+        }
+    }
+}
+
+pub(super) fn episode_note(season: u32, episode: u32, title: &str) -> PlayingNote {
+    let season = i64::from(season);
+    let episode = i64::from(episode);
+    let trimmed = title.trim();
+    if is_generic_episode_title(trimmed) {
+        PlayingNote::SeasonEpisode { season, episode }
+    } else {
+        PlayingNote::SeasonEpisodeTitled {
+            season,
+            episode,
+            title: trimmed.to_owned(),
+        }
+    }
+}
+
+fn is_generic_episode_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix('第') {
+        let rest = rest.trim_start();
+        let digits_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if digits_end > 0 {
+            let suffix = rest[digits_end..].trim();
+            if matches!(suffix, "集" | "话" | "話") {
+                return true;
+            }
+        }
+    }
+    let lower = t.to_ascii_lowercase();
+    for prefix in ["episode", "ep.", "ep"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn episode_note_keeps_real_titles_and_suppresses_generic_placeholders() {
+        assert_eq!(
+            episode_note(3, 10, " 西都 "),
+            PlayingNote::SeasonEpisodeTitled {
+                season: 3,
+                episode: 10,
+                title: "西都".into(),
+            }
+        );
+        for generic in ["", "   ", "第 10 集", "第60集", "第1话", "第10話", "Episode 10", "Ep 3", "Ep. 3"] {
+            assert_eq!(
+                episode_note(3, 12, generic),
+                PlayingNote::SeasonEpisode {
+                    season: 3,
+                    episode: 12,
+                },
+                "expected generic title for {generic:?}"
+            );
         }
     }
 }

@@ -2373,9 +2373,10 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             e.state.subtitle,
-            PlayingNote::SeasonEpisode {
+            PlayingNote::SeasonEpisodeTitled {
                 season: 0,
-                episode: 1
+                episode: 1,
+                title: "上篇".into(),
             }
         );
         assert_eq!(e.state.player.queue_index, 1);
@@ -2390,9 +2391,10 @@ pub(crate) mod tests {
         e.player_tick().unwrap();
         assert_eq!(
             e.state.subtitle,
-            PlayingNote::SeasonEpisode {
+            PlayingNote::SeasonEpisodeTitled {
                 season: 0,
-                episode: 2
+                episode: 2,
+                title: "下篇".into(),
             }
         );
         assert_eq!(e.media_playing, Some(binding.items[1].media.clone()));

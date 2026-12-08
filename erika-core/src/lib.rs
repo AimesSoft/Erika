@@ -392,7 +392,9 @@ impl ErikaEngine {
             0.0
         };
         self.reset_player(match subtitle {
-            PlayingNote::Episode { episode } => Some(episode),
+            PlayingNote::Episode { episode }
+            | PlayingNote::SeasonEpisode { episode, .. }
+            | PlayingNote::SeasonEpisodeTitled { episode, .. } => Some(episode),
             _ => None,
         });
         // The player comes in at once unless the caller says the frame

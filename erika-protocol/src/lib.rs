@@ -730,6 +730,13 @@ pub mod erika {
         Episode { episode: i64 },
         #[label(tr! { "zh-Hans" => "第 {season} 季 · 第 {episode} 集", "en" => "Season {season} · Episode {episode}" })]
         SeasonEpisode { season: i64, episode: i64 },
+        #[label(tr! { "zh-Hans" => "第 {season} 季 · 第 {episode} 集 · {title}", "en" => "Season {season} · Episode {episode} · {title}" })]
+        SeasonEpisodeTitled {
+            season: i64,
+            episode: i64,
+            #[content]
+            title: String,
+        },
         #[label(tr! { "zh-Hans" => "电影", "en" => "Movie" })]
         Movie,
         #[label(tr! { "zh-Hans" => "{label}", "en" => "{label}" })]

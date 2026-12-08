@@ -470,7 +470,7 @@ pub fn player_tv_top(app: erika::Client) -> impl View {
             Stack(variant: player_overlay) {
                 Column(gap: 2) {
                     Stack(variant: player_text) { Text(content: app.title, style: title3, lines: 1) }
-                    Stack(variant: player_secondary) { Text(content: app.subtitle, style: caption) }
+                    Stack(variant: player_secondary) { Text(content: app.subtitle, style: caption, lines: 1) }
                 }
             }
             Spacer
@@ -649,7 +649,7 @@ pub fn player_top(app: erika::Client, desktop: bool, #[session] draft: PlayerDra
                         Stack(variant: player_overlay) {
                             Column(gap: 1, variant: player_title) {
                                 Stack(variant: player_text) { Text(content: app.title, style: title3, lines: 1) }
-                                Stack(variant: player_secondary) { Text(content: app.subtitle, style: caption) }
+                                Stack(variant: player_secondary) { Text(content: app.subtitle, style: caption, lines: 1) }
                             }
                         }
                     }
@@ -673,7 +673,7 @@ pub fn player_top(app: erika::Client, desktop: bool, #[session] draft: PlayerDra
                         Stack(variant: player_overlay) {
                             Column(gap: 1, padding_x: 4) {
                                 Stack(variant: player_text) { Text(content: app.title, style: title3, lines: 1) }
-                                Stack(variant: player_secondary) { Text(content: app.subtitle, style: caption) }
+                                Stack(variant: player_secondary) { Text(content: app.subtitle, style: caption, lines: 1) }
                             }
                         }
                     }

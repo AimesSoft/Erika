@@ -95,9 +95,10 @@ fn specials_keep_season_zero_and_cannot_be_replaced_by_stale_confirmation() {
     e.confirm_catalog_item(item.id.0.clone()).unwrap();
     assert_eq!(
         e.state.subtitle,
-        PlayingNote::SeasonEpisode {
+        PlayingNote::SeasonEpisodeTitled {
             season: 0,
-            episode: 1
+            episode: 1,
+            title: "特别篇一".into(),
         }
     );
     assert_eq!(e.media_playing, Some(item.id));
@@ -108,9 +109,10 @@ fn specials_keep_season_zero_and_cannot_be_replaced_by_stale_confirmation() {
     assert!(e.confirm_catalog_item(id).is_err());
     assert_eq!(
         e.state.subtitle,
-        PlayingNote::SeasonEpisode {
+        PlayingNote::SeasonEpisodeTitled {
             season: 0,
-            episode: 1
+            episode: 1,
+            title: "特别篇一".into(),
         }
     );
 }
