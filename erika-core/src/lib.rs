@@ -10,6 +10,7 @@ mod account;
 #[cfg(feature = "bern-module-account")]
 mod bangumi;
 
+mod assistant;
 mod catalog_matching;
 mod catalog_playback;
 mod chapters;
@@ -46,6 +47,8 @@ const LENGTH: f64 = 1455.0;
 const STILL: &str = "design/assets/still1.jpg";
 
 pub struct ErikaEngine {
+    #[cfg(feature = "bern-agent")]
+    chat: assistant::Runtime,
     pub(crate) state: State,
     feedback_remaining: f64,
     pub(crate) plugins: plugins::Plugins,
@@ -227,7 +230,10 @@ impl Default for ErikaEngine {
             first_still_at: 0.0,
             plugins: plugins::Plugins::default(),
             rate_override: None,
+            #[cfg(feature = "bern-agent")]
+            chat: assistant::Runtime::default(),
             state: State {
+                chat: assistant::initial(),
                 onboarding: onboarding::initial(),
                 preferences: settings::default_preferences(),
                 features: settings::feature_selection(
@@ -304,6 +310,8 @@ impl Default for ErikaEngine {
                 keys_changed: false,
             },
         };
+        #[cfg(feature = "bern-agent")]
+        engine.restore_chat_history();
         engine.restore_welcome_preferences();
         engine.restore_playback_preferences();
         engine.restore_shortcuts();
@@ -424,6 +432,44 @@ impl ErikaEngine {
 }
 
 impl erika::Commands for ErikaEngine {
+    fn chat_save(
+        &mut self,
+        endpoint: String,
+        model: String,
+        key: String,
+    ) -> Result<(), CommandError> {
+        self.assistant_save(endpoint, model, key)
+    }
+    fn chat_test(
+        &mut self,
+        endpoint: String,
+        model: String,
+        key: String,
+    ) -> Result<(), CommandError> {
+        self.assistant_test(endpoint, model, key)
+    }
+    fn chat_clear_key(&mut self) -> Result<(), CommandError> {
+        self.assistant_clear_key()
+    }
+    fn chat_ask(&mut self, prompt: String, context: String) -> Result<(), CommandError> {
+        self.assistant_ask(prompt, context)
+    }
+    fn chat_cancel(&mut self) -> Result<(), CommandError> {
+        self.assistant_cancel()
+    }
+    fn chat_approve(&mut self, allow: bool) -> Result<(), CommandError> {
+        self.assistant_approve(allow)
+    }
+    fn chat_open_thread(&mut self, id: String) -> Result<(), CommandError> {
+        self.assistant_open_thread(id)
+    }
+    fn chat_new_chat(&mut self) -> Result<(), CommandError> {
+        self.assistant_new_chat()
+    }
+    fn chat_set_reasoning_open(&mut self, id: i64, expanded: bool) -> Result<(), CommandError> {
+        self.assistant_set_reasoning_open(id, expanded)
+    }
+
     fn open_onboarding(&mut self) -> Result<(), CommandError> {
         self.state.onboarding = onboarding::initial();
         Ok(())
@@ -1528,6 +1574,8 @@ impl erika::Engine for ErikaEngine {
     /// Work done on other threads comes back; once as the app starts, the
     /// account's token is renewed when it is old.
     fn wake(&mut self) {
+        #[cfg(feature = "bern-agent")]
+        self.chat_wake();
         self.take_kernel_results();
         self.plugins_wake();
         #[cfg(feature = "bern-module-account")]

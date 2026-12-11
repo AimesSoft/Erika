@@ -674,6 +674,9 @@ pub mod library {
 
     #[queries]
     pub trait Queries {
+        /// Page through the currently open folder, or unmatched files across sources when no folder is open.
+        /// Use each file key with catalog_inspect. An empty page is the end.
+        fn catalog_files(&self, offset: i64, answer: Answer<Vec<LibraryFile>>);
         fn catalog_inspect(&self, file: i64, answer: Answer<CatalogInspection>);
         fn catalog_media(&self, id: String, answer: Answer<CatalogNode>);
         fn catalog_children(&self, id: String, answer: Answer<Vec<CatalogNode>>);

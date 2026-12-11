@@ -539,21 +539,7 @@ pub fn details(
             if anime.episode_list_open {
                 episode_list_modal(app: app, anime: anime)
             }
-            if anime.comments_open {
-                Modal(width: 460, cover: compact, from: detail_comments) {
-                    comments_popover(anime: anime)
-                } => anime.show_comments(false)
-            }
-            if anime.review_open {
-                Modal(width: 440, cover: compact, from: detail_review) {
-                    rate_review_popover(anime: anime)
-                } => anime.show_review(false)
-            }
-            if anime.mapping_open {
-                Modal(width: 460, cover: compact, from: detail_provider) {
-                    provider_popover(anime: anime)
-                } => anime.show_mappings(false)
-            }
+
         }
     }
 }
@@ -732,7 +718,7 @@ pub fn status_popover(anime: anime::Client) -> impl View {
     }
 }
 
-/// Bangumi reviews sheet opened from the comments icon beside status.
+/// Bangumi reviews popover opened from the comments icon beside status.
 #[component]
 pub fn comments_popover(anime: anime::Client) -> impl View {
     ui! {
@@ -749,7 +735,7 @@ pub fn comments_popover(anime: anime::Client) -> impl View {
     }
 }
 
-/// Combined watch-status, rating and review sheet opened from the compose icon.
+/// Combined watch-status, rating and review popover opened from the compose icon.
 #[component]
 pub fn rate_review_popover(anime: anime::Client, #[session] draft: AnimeDraft) -> impl View {
     ui! {
@@ -838,10 +824,16 @@ pub fn detail_action_capsule(anime: anime::Client) -> impl View {
             PopoverButton(id: status, icon: "heart", label: anime.show.status, open: anime.status_open) {
                 status_popover(anime: anime)
             } => anime.show_status(anime.status_open)
-            IconButton(id: comments, icon: "bubble.left.and.bubble.right", label: tr! { "zh-Hans" => "评论", "en" => "Comments" }, anchor: detail_comments) => anime.show_comments(true)
-            IconButton(id: review_rate, icon: "square.and.pencil", label: tr! { "zh-Hans" => "评价与打分", "en" => "Rate and review" }, anchor: detail_review) => anime.show_review(true)
+            PopoverButton(id: comments, icon: "bubble.left.and.bubble.right", label: tr! { "zh-Hans" => "评论", "en" => "Comments" }, open: anime.comments_open) {
+                Column(width: if window.compact { 310.0 } else { 460.0 }) { comments_popover(anime: anime) }
+            } => anime.show_comments(anime.comments_open)
+            PopoverButton(id: review_rate, icon: "square.and.pencil", label: tr! { "zh-Hans" => "评价与打分", "en" => "Rate and review" }, open: anime.review_open) {
+                Column(width: if window.compact { 310.0 } else { 440.0 }) { rate_review_popover(anime: anime) }
+            } => anime.show_review(anime.review_open)
             if anime.can_map {
-                IconButton(id: provider_links, icon: "link", label: tr! { "zh-Hans" => "提供方关联", "en" => "Provider links" }, anchor: detail_provider) => anime.show_mappings(true)
+                PopoverButton(id: provider_links, icon: "link", label: tr! { "zh-Hans" => "提供方关联", "en" => "Provider links" }, open: anime.mapping_open) {
+                    Column(width: if window.compact { 310.0 } else { 460.0 }) { provider_popover(anime: anime) }
+                } => anime.show_mappings(anime.mapping_open)
             }
         }
     }

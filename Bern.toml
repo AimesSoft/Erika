@@ -67,13 +67,19 @@ expanded_below = 1440
 # The primary logo and monochrome brand mark, plus the still of the downloads'
 # sample media.
 [resources]
-paths = ["design/assets/icon.png", "erika-ui/assets/erika-wordmark.png", "design/brand/erika-icon-export/logo/erika-logo-icon-512.png", "design/brand/erika-icon-animated.svg", "design/brand/erika-icon-export/logo/erika-logo-icon.svg", "design/brand/erika-icon-export/skin/logo/erika-logo-icon-128.png", "design/brand/erika-icon-export/skin/logo/erika-logo-icon-512.png", "design/brand/erika-icon-export/skin/logo/erika-logo-icon.svg", "design/brand/erika-icon-export/png/mono-black/erika-mono-black-128.png", "design/brand/erika-icon-export/svg/erika-mono-white.svg", "design/assets/still1.jpg", "design/brand/erika-icon-export/png/app-thumb/erika-app-thumb-256.png", "design/brand/erika-icon-export/skin/png/app-thumb/erika-app-thumb-256.png"]
+paths = ["design/assets/icon.png", "erika-ui/assets/erika-wordmark.png", "design/brand/erika-icon-export/logo/erika-logo-icon-512.png", "design/brand/erika-icon-animated.svg", "design/brand/erika-icon-chat.svg", "design/brand/erika-icon-export/logo/erika-logo-icon.svg", "design/brand/erika-icon-export/skin/logo/erika-logo-icon-128.png", "design/brand/erika-icon-export/skin/logo/erika-logo-icon-512.png", "design/brand/erika-icon-export/skin/logo/erika-logo-icon.svg", "design/brand/erika-icon-export/png/mono-black/erika-mono-black-128.png", "design/brand/erika-icon-export/svg/erika-mono-white.svg", "design/assets/still1.jpg", "design/brand/erika-icon-export/png/app-thumb/erika-app-thumb-256.png", "design/brand/erika-icon-export/skin/png/app-thumb/erika-app-thumb-256.png"]
 
 # `channels = ["ipc"]` lets the generated command line and MCP server drive
 # the running app. Remove it to ship an app that listens to nothing.
 
+[agent]
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+step_timeout_ms = 120000
+
 [targets.macos]
 javascript = true
+agent = true
 platform = "macos"
 channels = ["ipc"]
 web_ui = "web_ui"
@@ -82,6 +88,7 @@ web_ui = "web_ui"
 # simulator that is running.
 [targets.ios]
 javascript = true
+agent = true
 platform = "ios"
 channels = ["ipc"]
 web_ui = "web_ui"
@@ -93,12 +100,14 @@ frontends = ["swiftui", "swiftui-16"]
 # the `tv` ones of the design (6.2), driven by the remote's focus.
 [targets.tvos]
 javascript = true
+agent = true
 platform = "tvos"
 channels = ["ipc"]
 web_ui = "web_ui"
 
 [targets.windows]
 javascript = true
+agent = true
 platform = "windows"
 channels = ["ipc"]
 web_ui = "web_ui"
@@ -108,6 +117,7 @@ web_ui = "web_ui"
 
 [targets.linux]
 javascript = true
+agent = true
 platform = "linux"
 channels = ["ipc"]
 web_ui = "web_ui"
@@ -116,6 +126,7 @@ web_ui = "web_ui"
 # connected device and starts it.
 [targets.android]
 javascript = true
+agent = true
 platform = "android"
 channels = ["ipc"]
 web_ui = "web_ui"
@@ -126,6 +137,7 @@ android = { network = true, multicast = true, cxx_runtime = true }
 
 [targets.web_app]
 javascript = true
+agent = true
 channels = ["ipc"]
 # Pure Web application: UI and Rust engine both run in the browser.
 # `ui` chooses the renderer; `web_mode = "app"` embeds the engine as WASM.

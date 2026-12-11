@@ -12,10 +12,29 @@ use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 /// The blocks of `source`; addresses it names relative to itself resolve
 /// beside `base`, where it was read from.
 pub fn blocks(source: &str, base: &str) -> Vec<DocBlock> {
-    let mut doc = Doc {
-        base,
-        ..Doc::default()
-    };
+    parse(
+        source,
+        Doc {
+            base,
+            ..Doc::default()
+        },
+    )
+}
+
+/// Messages can contain arbitrary provider text. Render image descriptions inline,
+/// and keep only explicit web links, without initiating image or local file loads.
+#[cfg(feature = "bern-agent")]
+pub fn chat_blocks(source: &str) -> Vec<DocBlock> {
+    parse(
+        source,
+        Doc {
+            chat: true,
+            ..Doc::default()
+        },
+    )
+}
+
+fn parse(source: &str, mut doc: Doc<'_>) -> Vec<DocBlock> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     for event in Parser::new_ext(source, options) {
         doc.event(event);
@@ -73,6 +92,7 @@ fn escape(words: &str) -> String {
 #[derive(Default)]
 struct Doc<'a> {
     base: &'a str,
+    chat: bool,
     blocks: Vec<DocBlock>,
     /// The words of the block being read.
     words: String,
@@ -251,14 +271,29 @@ impl Doc<'_> {
                 self.write("~~")
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
-                self.links.push(self.resolve(&dest_url));
-                self.write("[");
+                let url = if self.chat {
+                    url::Url::parse(&dest_url)
+                        .ok()
+                        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+                        .map(|u| u.as_str().replace('(', "%28").replace(')', "%29"))
+                        .unwrap_or_default()
+                } else {
+                    self.resolve(&dest_url)
+                };
+                if !url.is_empty() {
+                    self.write("[");
+                }
+                self.links.push(url);
             }
             Event::End(TagEnd::Link) => {
                 let address = self.links.pop().unwrap_or_default();
-                self.write(&format!("]({address})"));
+                if !address.is_empty() {
+                    self.write(&format!("]({address})"));
+                }
             }
-            Event::Start(Tag::Image { dest_url, .. }) => self.image = Some(self.resolve(&dest_url)),
+            Event::Start(Tag::Image { dest_url, .. }) if !self.chat => {
+                self.image = Some(self.resolve(&dest_url))
+            }
             Event::Text(text) => self.write(&escape(&text)),
             Event::Code(code) => {
                 let fence = if code.contains('`') { "``" } else { "`" };

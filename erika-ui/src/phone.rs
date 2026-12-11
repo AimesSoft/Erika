@@ -3,6 +3,7 @@
 //! every page with search last, and above each page its header row, the
 //! large title with grouped actions and settings, or the way back while
 //! a show's details are open.
+use crate::assistant::{assistant_chat, assistant_chat_props};
 use crate::pure::{phone_pure, phone_pure_props};
 use crate::search::{search_results, search_results_props};
 use crate::settings::*;
@@ -116,6 +117,11 @@ pub fn phone_shell(
                     phone_tab_content(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
                 }
             }
+            if app.chat.enabled {
+                Tab(value: MainPage::Assistant, label: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "sparkles") {
+                    if draft.assistant_context == "" { assistant_chat(app: app, context: draft.assistant_context, library: false, page: true) }
+                }
+            }
             Tab(value: MainPage::Search, label: tr! { "zh-Hans" => "搜索", "en" => "Search" }, icon: "magnifyingglass") {
                 phone_tab_content(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
             }
@@ -180,14 +186,29 @@ pub fn phone_tab_page(
 /// Signed in with a picture, the button is the account's picture; it opens
 /// the settings either way.
 #[component]
-pub fn phone_settings_button(app: erika::Client, #[session] draft: ErikaDraft) -> impl View {
+pub fn phone_settings_button(
+    app: erika::Client,
+    #[cfg(feature = "bern-module-anime")] anime: anime::Client,
+    #[session] draft: ErikaDraft,
+) -> impl View {
     ui! {
+        Row(gap: 4, align: center) {
+        if app.chat.enabled {
+            if build.modules.anime && anime.opened != "" {
+                IconButton(id: phone_ask_show, icon: "sparkles", label: tr! { "zh-Hans" => "询问这部作品", "en" => "Ask about this title" }) => draft.assistant_context.set(anime.show.title)
+            } else if build.modules.library && draft.page == MainPage::Library {
+                IconButton(id: phone_ask_library, icon: "sparkles", label: tr! { "zh-Hans" => "询问媒体库助手", "en" => "Ask about the library" }) => draft.assistant_context.set("媒体库")
+            } else {
+                IconButton(id: phone_ask, icon: "sparkles", label: tr! { "zh-Hans" => "询问 Erika", "en" => "Ask Erika" }) => draft.assistant_context.set("找番")
+            }
+        }
         if let Some(picture) = app.user_avatar {
             Button(id: phone_settings_avatar, label: tr! { "zh-Hans" => "设置", "en" => "Settings" }, variant: phone_avatar) {
                 Image(source: picture, width: 30, height: 30, corner: 15, fit: cover, label: app.user_name)
             } => draft.phone_settings.set(PhoneSettings::List)
         } else {
             IconButton(id: phone_settings, icon: "gearshape", label: tr! { "zh-Hans" => "设置", "en" => "Settings" }, prominence: plain) => draft.phone_settings.set(PhoneSettings::List)
+        }
         }
     }
 }
@@ -277,7 +298,7 @@ pub fn phone_header(
                 IconButton(id: phone_back, icon: "chevron.left", font_size: 18, height: 44, label: anime.back) => anime.close()
                 Spacer
                 ControlGroup(label: tr! { "zh-Hans" => "页面操作", "en" => "Page actions" }, height: 44) {
-                    phone_settings_button(app: app)
+                    phone_settings_button(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
                 }
             }
         } else if !build.modules.library || draft.page != MainPage::Library {
@@ -310,7 +331,7 @@ pub fn phone_header(
                     if build.modules.anime && draft.page == MainPage::Home {
                         IconButton(id: phone_open, icon: "plus", label: tr! { "zh-Hans" => "打开文件", "en" => "Open File" }, prominence: plain, pick: draft.file, files: "video") => app.open_file(draft.file)
                     }
-                    phone_settings_button(app: app)
+                    phone_settings_button(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
                 }
             }
             // The season under the title (`.x-mut`, 13 / 18), 4 points up

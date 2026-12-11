@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [features]
+bern-agent = ["bern/agent", "dep:uuid", "web-sys/Storage"]
 default = ["bern-module-account", "bern-module-danmaku", "bern-module-enhance", "bern-module-library", "bern-module-anime", "bern-module-sync", "bern-module-sources", "bern-module-remote", "bern-module-downloads"]
 bern-module-account = ["erika-protocol/bern-module-account", "dep:scraper", "dep:regex"]
 bern-module-danmaku = ["erika-protocol/bern-module-danmaku"]
@@ -21,6 +22,7 @@ bern-module-downloads = ["erika-protocol/bern-module-downloads", "dep:erika-down
 
 [dependencies]
 web-time = "1"
+uuid = { version = "1", features = ["v4", "js"], optional = true }
 url = "2"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
@@ -85,4 +87,4 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Plugins run in Boa where the tests have no system JavaScript host.
 [dev-dependencies]
-bern-script = { git = "https://github.com/AimesSoft/Bern", rev = "2fd6058b5a32e7dec500b7c354528f3d8722d03a", features = ["boa"] }
+bern-script = { git = "https://github.com/AimesSoft/Bern", rev = "b2ed7b8c73922a8fd31284e6766e48fe111950e9", features = ["boa"] }

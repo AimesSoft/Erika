@@ -6,6 +6,7 @@
 //! corner (`.x-mini`), and the remote's Back closes a show's details. The
 //! remote moves the focus; the system draws it. The scene fills the whole
 //! screen: the design's 64-point margins are the overscan's safe area.
+use crate::assistant::{assistant_chat, assistant_chat_props};
 use crate::pure::{link_resolving, link_resolving_props, pure_link, pure_link_props};
 use crate::search::{search_results, search_results_props};
 use crate::{AppWindows, ErikaDraft, MainPage, avatar, avatar_props};
@@ -37,7 +38,12 @@ pub fn tv_shell(
                         // The search's symbol alone, named 「搜索」 for
                         // VoiceOver, and the pages' names alone, as the
                         // television's tabs show them (`.c-navi .ic`).
-                        Tab(value: MainPage::Search, label: tr! { "zh-Hans" => "搜索", "en" => "Search" }, icon: "magnifyingglass", display: icon) {
+                        if app.chat.enabled {
+                Tab(value: MainPage::Assistant, label: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "sparkles") {
+                    if draft.assistant_context == "" { assistant_chat(app: app, context: draft.assistant_context, library: false, page: true) }
+                }
+            }
+            Tab(value: MainPage::Search, label: tr! { "zh-Hans" => "搜索", "en" => "Search" }, icon: "magnifyingglass", display: icon) {
                             tv_scene(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows, page: MainPage::Search)
                         }
                         if (build.modules.anime && app.features.anime) {

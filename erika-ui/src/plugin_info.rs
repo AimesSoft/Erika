@@ -42,7 +42,7 @@ pub fn plugin_info(app: erika::Client) -> impl View {
                     if app.plugin_info.loading {
                         Progress(label: tr! { "zh-Hans" => "正在读取说明", "en" => "Reading the description" })
                     } else {
-                        document(blocks: app.plugin_info.blocks)
+                        document(blocks: app.plugin_info.blocks, reading: false)
                     }
                 }
                 Row(gap: 10, align: center) {
@@ -88,7 +88,7 @@ pub fn plugin_actions(app: erika::Client, plugin: Plugin) -> impl View {
 /// quotes, code, pictures, rules and the rows of a table, their words with
 /// the emphasis, code and links Markdown gives them.
 #[component]
-pub fn document(blocks: Vec<DocBlock>) -> impl View {
+pub fn document(blocks: Vec<DocBlock>, reading: bool) -> impl View {
     ui! {
         Column(gap: 10, padding_y: 4) {
             ForEach(items: blocks, key: id) |block| {
@@ -109,14 +109,14 @@ pub fn document(blocks: Vec<DocBlock>) -> impl View {
                             }
                             Text(content: block.marker, emphasis: secondary)
                             Text(content: block.text, markdown: true)
-                            Spacer
+                            if !reading { Spacer }
                         }
                     }
                     DocKind::Quote => {
                         Stack(variant: document_block, align: leading) {
                             Row(gap: 0, padding: 12) {
                                 Text(content: block.text, emphasis: secondary, markdown: true)
-                                Spacer
+                                if !reading { Spacer }
                             }
                         }
                     }
@@ -124,7 +124,7 @@ pub fn document(blocks: Vec<DocBlock>) -> impl View {
                         Stack(variant: document_block, align: leading) {
                             Row(gap: 0, padding: 12) {
                                 Text(content: block.text, style: code)
-                                Spacer
+                                if !reading { Spacer }
                             }
                         }
                     }

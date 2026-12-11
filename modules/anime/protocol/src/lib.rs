@@ -414,6 +414,7 @@ pub mod anime {
     #[value]
     pub struct MappingCandidate {
         /// Provider subject ID (positive integer as string), used as list key.
+        #[content]
         pub id: String,
         #[content]
         pub title: String,

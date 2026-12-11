@@ -1,6 +1,7 @@
 //! Full-window playback with the existing desktop, television and phone controls.
 //! Controls and settings overlay the picture without changing its geometry.
 use crate::AppWindows;
+use crate::assistant::{assistant_popover, assistant_popover_props};
 use crate::Players;
 use bern::prelude::*;
 use erika_protocol::erika::{self, *};
@@ -603,11 +604,25 @@ pub fn player_top_back_button(app: erika::Client, desktop: bool) -> impl View {
 }
 
 #[component]
-pub fn player_top_tools(app: erika::Client, desktop: bool, #[session] draft: PlayerDraft) -> impl View {
+pub fn player_top_tools(
+    app: erika::Client,
+    desktop: bool,
+    #[session] draft: PlayerDraft,
+    #[session] shell: crate::ErikaDraft,
+) -> impl View {
     ui! {
         Stack(variant: player_buttons_ambient) {
             Stack(variant: player_buttons) {
                 ControlGroup(label: tr! { "zh-Hans" => "播放器工具", "en" => "Player tools" }, height: 40) {
+                    if app.chat.enabled {
+                        if window.compact || window.unfolded || (window.touch && !window.keyboard) {
+                            IconButton(id: ask_playing, icon: "sparkles", label: tr! { "zh-Hans" => "询问当前播放内容", "en" => "Ask about this episode" }) => shell.assistant_context.set(app.title)
+                        } else {
+                            PopoverButton(id: playback_assistant, icon: "sparkles", label: tr! { "zh-Hans" => "询问当前播放内容", "en" => "Ask about this episode" }, placement: below, panel_appearance: window) {
+                                assistant_popover(app: app, context: app.title, library: false)
+                            }
+                        }
+                    }
                     PopoverButton(id: volume, icon: "speaker.wave.2", font_size: 16, label: tr! { "zh-Hans" => "音量", "en" => "Volume" }, presented: draft.volume_open) {
                         Stack(appearance: dark, tint: text.primary) {
                             Column(gap: 12, width: 240, padding: 8) {

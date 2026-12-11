@@ -1886,6 +1886,21 @@ impl library::Commands for LibraryEngine {
 }
 
 impl library::Queries for LibraryEngine {
+    fn catalog_files(&self, offset: i64, answer: Answer<Vec<library::LibraryFile>>) {
+        let Ok(offset) = usize::try_from(offset) else {
+            return answer.fail(CommandError::new(
+                "invalid_offset",
+                "Expected a non-negative offset",
+            ));
+        };
+        let files = if self.state.browsing {
+            &self.state.folder.files
+        } else {
+            &self.state.unmatched
+        };
+        answer.ok(files.iter().skip(offset).take(24).cloned().collect());
+    }
+
     fn catalog_inspect(&self, file: i64, answer: Answer<library::CatalogInspection>) {
         answer.send(self.api_inspect(file));
     }

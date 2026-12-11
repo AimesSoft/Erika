@@ -4,6 +4,8 @@
 //! the window while playing, keeps its size under the controls, and shrinks
 //! into the mini player on the way back.
 
+mod assistant;
+use assistant::{assistant_popover, assistant_popover_props, assistant_chat, assistant_chat_props, assistant_overlay, assistant_overlay_props};
 mod player;
 use player::{danmaku_preload_dialog, danmaku_preload_dialog_props, player, player_props};
 mod search;
@@ -46,6 +48,8 @@ use tv::{tv_shell, tv_shell_props};
 
 style! {
     // NipaPlay's page backgrounds, shared by both appearances and every layout.
+    Stack.chat_dock { background: color(light: "#FAFAFA", dark: "#303030"), corner: 18, border: border(control.border, width: 1), shadow: shadow(6, y: 2, opacity: 0.14) }
+    Stack.chat_user { background: fill.subtle, foreground: text.primary, corner: 16 }
     Stack.app_background { background: color(light: "#F2F2F2", dark: "#1E1E1E") }
     // Apple platforms keep their system presentation material and Windows
     // its acrylic, in the appearance of where they open. The browser
@@ -687,6 +691,8 @@ style! {
 /// is the empty frame.
 #[bern::value(pages = "main")]
 pub enum MainPage {
+    #[label(tr! { "zh-Hans" => "助手", "en" => "Assistant" })]
+    Assistant,
     #[label(tr! { "zh-Hans" => "播放器", "en" => "Player" })]
     Idle,
     /// The phone's search tab; the desktop searches from the toolbar.
@@ -720,6 +726,8 @@ pub struct ErikaDraft {
         initial(MainPage::Idle)
     )]
     pub page: MainPage,
+    /// Empty while dismissed. Each window owns its presentation and draft.
+    pub assistant_context: String,
     pub query: String,
     /// The video picked or dropped last.
     pub file: MediaSource,
@@ -817,6 +825,7 @@ pub fn main_window(
 ) -> impl View {
     ui! {
         Stack(variant: app_window, reduce_motion: app.preferences.reduce_motion) {
+            Watch(value: draft.page) => draft.assistant_context.set("")
             Timer(interval: 0.25, enabled: app.playing || app.player.loading.active) => app.player_tick()
             // Expire transient toasts once their display duration ends so
             // newly mounted windows/overlays never replay stale notices.
@@ -846,6 +855,9 @@ pub fn main_window(
             }
             if build.modules.anime && anime.watch_history_open {
                 watch_history_modal(anime: anime)
+            }
+            if app.chat.enabled && !app.onboarding.visible && draft.assistant_context != "" {
+                assistant_overlay(app: app)
             }
             info_dialogs(app: app)
             danmaku_preload_dialog(app: app)
@@ -897,6 +909,11 @@ pub fn main_shell(
                     // The logo and name; Windows and Linux show them in the
                     // title bar instead.
                     SidebarHeader(role: title) {
+                        // The unified Mac sidebar extends underneath the system toolbar.
+                        // Give the window buttons their own row above the brand and tabs.
+                        if window.menu_bar && !window.fullscreen {
+                            Row(height: 36, align: center) { WindowButtons(edge: leading) }
+                        }
                         // Material's rail has 「打开」 at its top (design 6.2).
                         if window.rail {
                             IconButton(id: open_rail, label: tr! { "zh-Hans" => "打开", "en" => "Open" }, icon: "plus", font_size: 22, height: 56, prominence: prominent, pick: draft.file, files: "video") => app.open_file(draft.file)
@@ -922,6 +939,9 @@ pub fn main_shell(
                     }
                     if build.modules.downloads && app.features.downloads {
                         SidebarItem(value: MainPage::Downloads, label: tr! { "zh-Hans" => "下载", "en" => "Downloads" }, icon: "arrow.down.circle", badge: download_module.active_count)
+                    }
+                    if app.chat.enabled {
+                        SidebarItem(value: MainPage::Assistant, label: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "sparkles")
                     }
                     SidebarFooter {
                         // The mini player keeps its place while its picture
@@ -963,7 +983,11 @@ pub fn main_shell(
                 }
                 Detail(titled: false) {
                     desktop_toolbar(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
-                    PageContent(slot: main, selected: draft.page)
+                    if draft.page == MainPage::Assistant && app.chat.enabled {
+                        if draft.assistant_context == "" { assistant_chat(app: app, context: draft.assistant_context, library: false, page: true) }
+                    } else {
+                        PageContent(slot: main, selected: draft.page)
+                    }
                 }
             }
             }
@@ -1024,6 +1048,17 @@ pub fn desktop_toolbar(
     ui! {
         Toolbar {
             Spacer
+            if app.chat.enabled && draft.page != MainPage::Assistant {
+                if build.modules.library && draft.page == MainPage::Library {
+                    PopoverButton(id: library_assistant, icon: "sparkles", label: tr! { "zh-Hans" => "询问媒体库助手", "en" => "Ask about the library" }, placement: below, panel_appearance: window) {
+                        assistant_popover(app: app, context: draft.assistant_context, library: true)
+                    }
+                } else {
+                    PopoverButton(id: open_assistant, icon: "sparkles", label: tr! { "zh-Hans" => "询问 Erika", "en" => "Ask Erika" }, placement: below, panel_appearance: window) {
+                        assistant_popover(app: app, context: draft.query, library: false)
+                    }
+                }
+            }
             Search(id: search, value: draft.query, style: palette, display: icon, width: 640, height: 480, panel_prompt: tr! { "zh-Hans" => "搜索番剧、剧集、设置和操作", "en" => "Search shows, episodes, settings and actions" }, prompt: tr! { "zh-Hans" => "搜索", "en" => "Search" }, shortcut: app.keys.search) {
                 search_results(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows, phone: false)
             }
@@ -1052,6 +1087,11 @@ pub fn detail_toolbar(
                 }
             }
             Spacer
+            if app.chat.enabled && build.modules.anime {
+                PopoverButton(id: details_assistant, label: tr! { "zh-Hans" => "询问这部作品", "en" => "Ask about this title" }, icon: "sparkles", placement: below, panel_appearance: window) {
+                    assistant_popover(app: app, context: anime.show.title, library: false)
+                }
+            }
         }
     }
 }

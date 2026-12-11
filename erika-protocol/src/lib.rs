@@ -1146,8 +1146,61 @@ pub mod erika {
         pub next_episode: String,
     }
 
+    #[value]
+    pub enum ChatRole {
+        User,
+        Assistant,
+        Tool,
+        Status,
+        Error,
+        Reasoning,
+        Source,
+    }
+    #[value]
+    pub struct ChatLine {
+        pub id: i64,
+        pub kind: ChatRole,
+        pub expanded: bool,
+        pub blocks: Vec<DocBlock>,
+        #[content]
+        pub title: String,
+        #[content]
+        pub text: String,
+    }
+    #[value]
+    pub struct ChatThread {
+        pub id: String,
+        #[content]
+        pub title: String,
+        pub updated: i64,
+    }
+    #[value]
+    pub struct ChatState {
+        pub threads: Vec<ChatThread>,
+        pub thread_id: String,
+        pub enabled: bool,
+        #[content]
+        pub endpoint: String,
+        #[content]
+        pub model: String,
+        pub has_key: bool,
+        #[content]
+        pub notice: String,
+        pub busy: bool,
+        pub chatting: bool,
+        pub empty: bool,
+        pub lines: Vec<ChatLine>,
+        pub last_id: i64,
+        pub scroll_tick: i64,
+        pub sent: i64,
+        pub saved: i64,
+        pub approval: bool,
+        #[content]
+        pub approval_text: String,
+    }
     #[state]
     pub struct State {
+        pub chat: ChatState,
         pub onboarding: Onboarding,
         pub preferences: Preferences,
         pub features: FeatureSelection,
@@ -1313,6 +1366,26 @@ pub mod erika {
 
     #[commands]
     pub trait Commands {
+        fn chat_save(
+            &mut self,
+            endpoint: String,
+            model: String,
+            key: String,
+        ) -> Result<(), CommandError>;
+        fn chat_test(
+            &mut self,
+            endpoint: String,
+            model: String,
+            key: String,
+        ) -> Result<(), CommandError>;
+        fn chat_clear_key(&mut self) -> Result<(), CommandError>;
+        fn chat_ask(&mut self, prompt: String, context: String) -> Result<(), CommandError>;
+        fn chat_cancel(&mut self) -> Result<(), CommandError>;
+        fn chat_approve(&mut self, allow: bool) -> Result<(), CommandError>;
+        fn chat_new_chat(&mut self) -> Result<(), CommandError>;
+        fn chat_open_thread(&mut self, id: String) -> Result<(), CommandError>;
+        fn chat_set_reasoning_open(&mut self, id: i64, expanded: bool) -> Result<(), CommandError>;
+
         /// Browser executor metadata and observations; business state stays in the host.
         fn browser_file(
             &mut self,
