@@ -1045,11 +1045,11 @@ pub fn desktop_toolbar(
             Spacer
             if app.chat.enabled && draft.page != MainPage::Assistant {
                 if build.modules.library && draft.page == MainPage::Library {
-                    PopoverButton(id: library_assistant, icon: "sparkles", label: tr! { "zh-Hans" => "询问媒体库助手", "en" => "Ask about the library" }, placement: below, panel_appearance: window) {
+                    PopoverButton(id: library_assistant, icon: "erika-ui/assets/assistant.svg", font_size: 20, label: tr! { "zh-Hans" => "询问媒体库助手", "en" => "Ask about the library" }, placement: below, panel_appearance: window) {
                         assistant_popover(app: app, context: draft.assistant_context, library: true)
                     }
                 } else {
-                    PopoverButton(id: open_assistant, icon: "sparkles", label: tr! { "zh-Hans" => "询问 Erika", "en" => "Ask Erika" }, placement: below, panel_appearance: window) {
+                    PopoverButton(id: open_assistant, icon: "erika-ui/assets/assistant.svg", font_size: 20, label: tr! { "zh-Hans" => "询问 Erika", "en" => "Ask Erika" }, placement: below, panel_appearance: window) {
                         assistant_popover(app: app, context: draft.query, library: false)
                     }
                 }
@@ -1083,7 +1083,7 @@ pub fn detail_toolbar(
             }
             Spacer
             if app.chat.enabled && build.modules.anime {
-                PopoverButton(id: details_assistant, label: tr! { "zh-Hans" => "询问这部作品", "en" => "Ask about this title" }, icon: "sparkles", placement: below, panel_appearance: window) {
+                PopoverButton(id: details_assistant, label: tr! { "zh-Hans" => "询问这部作品", "en" => "Ask about this title" }, icon: "erika-ui/assets/assistant.svg", font_size: 20, placement: below, panel_appearance: window) {
                     assistant_popover(app: app, context: anime.show.title, library: false)
                 }
             }

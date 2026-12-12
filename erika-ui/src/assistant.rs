@@ -61,16 +61,16 @@ pub fn assistant_chat(
     page: bool,
 ) -> impl View {
     ui! {
-        Row(gap: 0, align: top) {
-            if page && !window.compact && !window.medium {
-                Column(width: 208, gap: 10, padding: 12, align: leading) {
-                    Text(content: tr! { "zh-Hans" => "对话记录", "en" => "Conversations" }, style: headline)
-                    ScrollView { chat_thread_list(app: app) }
+        Stack(align: top) {
+            if page {
+                Column(gap: 0, max_width: 792, align: center) {
+                    chat_body(app: app, context: context, library: library, page: true)
                 }
-                Divider
+            } else {
+                chat_body(app: app, context: context, library: library, page: false)
             }
-            Stack(align: top) {
-                chat_body(app: app, context: context, library: library)
+            // Keep the controls above the full scroll viewport, outside the reading width.
+            Column(gap: 0, padding_y: if page { 6 } else { 0 }) {
                 chat_controls(app: app, page: page)
             }
         }
@@ -101,15 +101,13 @@ pub fn chat_controls(app: erika::Client, page: bool, #[session] draft: ChatDraft
     ui! {
         Stack(align: center) {
             Row(gap: 8, padding_x: 8, align: center) {
-                if page && (window.compact || window.medium) {
-                    PopoverButton(id: history, icon: "clock.arrow.circlepath", label: tr! { "zh-Hans" => "对话记录", "en" => "Conversations" }, height: 36, font_size: 17, shape: capsule, presented: draft.history_open) {
+                IconButton(id: chat_new, label: tr! { "zh-Hans" => "新对话", "en" => "New chat" }, icon: "plus", height: 36, font_size: 17, enabled: !app.chat.busy) => app.chat_new_chat()
+                if page {
+                    PopoverButton(id: history, icon: "clock.arrow.circlepath", label: tr! { "zh-Hans" => "对话记录", "en" => "Conversations" }, height: 36, font_size: 17, shape: capsule, placement: below, presented: draft.history_open) {
                         Column(width: 230, gap: 8, align: leading) {
-                            Button(id: new_thread, icon: "plus", label: tr! { "zh-Hans" => "新对话", "en" => "New chat" }, enabled: !app.chat.busy) => app.chat_new_chat()
                             Stack(height: 230) { ScrollView { chat_thread_list(app: app) } }
                         }
                     }
-                } else {
-                    IconButton(id: chat_new, label: tr! { "zh-Hans" => "新对话", "en" => "New chat" }, icon: "plus", height: 36, font_size: 17, enabled: !app.chat.busy) => app.chat_new_chat()
                 }
                 Spacer
                 if draft.editing_api {
@@ -124,7 +122,7 @@ pub fn chat_controls(app: erika::Client, page: bool, #[session] draft: ChatDraft
 }
 
 #[component]
-pub fn chat_body(app: erika::Client, #[content] context: String, library: bool, #[session] draft: ChatDraft) -> impl View {
+pub fn chat_body(app: erika::Client, #[content] context: String, library: bool, page: bool, #[session] draft: ChatDraft) -> impl View {
     ui! {
         Stack(align: bottom) {
             Watch(value: app.chat.thread_id) => draft.history_open.set(false)
@@ -140,7 +138,7 @@ pub fn chat_body(app: erika::Client, #[content] context: String, library: bool, 
                 ScrollView(scroll_to: app.chat.last_id, scroll_key: app.chat.scroll_tick, anchor: 1) {
                     Column(gap: 12, padding: 16, align: leading) {
                         // This inset scrolls away with the first message beneath the floating controls.
-                        Canvas(height: 26)
+                        Canvas(height: if page { 32 } else { 26 })
                         if app.chat.empty {
                             Text(content: tr! { "zh-Hans" => "想找什么番？", "en" => "What would you like to watch?" }, style: title3)
                             Button(id: suggest_match, label: tr! { "zh-Hans" => "看看哪些文件还没匹配", "en" => "Find unmatched files" }, prominence: plain) => draft.prompt.set("帮我看看媒体库里哪些文件还没匹配，先给我看候选。")

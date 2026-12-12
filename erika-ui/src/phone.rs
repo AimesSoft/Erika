@@ -195,11 +195,11 @@ pub fn phone_settings_button(
         Row(gap: 4, align: center) {
         if app.chat.enabled {
             if build.modules.anime && anime.opened != "" {
-                IconButton(id: phone_ask_show, icon: "sparkles", label: tr! { "zh-Hans" => "询问这部作品", "en" => "Ask about this title" }) => draft.assistant_context.set(anime.show.title)
+                IconButton(id: phone_ask_show, icon: "erika-ui/assets/assistant.svg", font_size: 20, label: tr! { "zh-Hans" => "询问这部作品", "en" => "Ask about this title" }) => draft.assistant_context.set(anime.show.title)
             } else if build.modules.library && draft.page == MainPage::Library {
-                IconButton(id: phone_ask_library, icon: "sparkles", label: tr! { "zh-Hans" => "询问媒体库助手", "en" => "Ask about the library" }) => draft.assistant_context.set("媒体库")
+                IconButton(id: phone_ask_library, icon: "erika-ui/assets/assistant.svg", font_size: 20, label: tr! { "zh-Hans" => "询问媒体库助手", "en" => "Ask about the library" }) => draft.assistant_context.set("媒体库")
             } else {
-                IconButton(id: phone_ask, icon: "sparkles", label: tr! { "zh-Hans" => "询问 Erika", "en" => "Ask Erika" }) => draft.assistant_context.set("找番")
+                IconButton(id: phone_ask, icon: "erika-ui/assets/assistant.svg", font_size: 20, label: tr! { "zh-Hans" => "询问 Erika", "en" => "Ask Erika" }) => draft.assistant_context.set("找番")
             }
         }
         if let Some(picture) = app.user_avatar {
