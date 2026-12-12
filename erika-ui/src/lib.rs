@@ -909,11 +909,6 @@ pub fn main_shell(
                     // The logo and name; Windows and Linux show them in the
                     // title bar instead.
                     SidebarHeader(role: title) {
-                        // The unified Mac sidebar extends underneath the system toolbar.
-                        // Give the window buttons their own row above the brand and tabs.
-                        if window.menu_bar && !window.fullscreen {
-                            Row(height: 36, align: center) { WindowButtons(edge: leading) }
-                        }
                         // Material's rail has 「打开」 at its top (design 6.2).
                         if window.rail {
                             IconButton(id: open_rail, label: tr! { "zh-Hans" => "打开", "en" => "Open" }, icon: "plus", font_size: 22, height: 56, prominence: prominent, pick: draft.file, files: "video") => app.open_file(draft.file)
