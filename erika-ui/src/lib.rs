@@ -50,6 +50,7 @@ style! {
     // NipaPlay's page backgrounds, shared by both appearances and every layout.
     Stack.chat_dock { background: color(light: "#FAFAFA", dark: "#303030"), corner: 18, border: border(control.border, width: 1), shadow: shadow(6, y: 2, opacity: 0.14) }
     Stack.chat_user { background: fill.subtle, foreground: text.primary, corner: 16 }
+    Button.chat_action { foreground: text.primary }
     Stack.app_background { background: color(light: "#F2F2F2", dark: "#1E1E1E") }
     // Apple platforms keep their system presentation material and Windows
     // its acrylic, in the appearance of where they open. The browser
@@ -936,7 +937,7 @@ pub fn main_shell(
                         SidebarItem(value: MainPage::Downloads, label: tr! { "zh-Hans" => "下载", "en" => "Downloads" }, icon: "arrow.down.circle", badge: download_module.active_count)
                     }
                     if app.chat.enabled {
-                        SidebarItem(value: MainPage::Assistant, label: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "sparkles")
+                        SidebarItem(value: MainPage::Assistant, label: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "erika-ui/assets/assistant.svg")
                     }
                     SidebarFooter {
                         // The mini player keeps its place while its picture

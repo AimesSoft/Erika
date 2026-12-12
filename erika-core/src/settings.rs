@@ -250,6 +250,16 @@ impl ErikaEngine {
     }
 }
 impl erika::Queries for ErikaEngine {
+    fn chat_history(
+        &self,
+        text: String,
+        recent: bool,
+        _revision: i64,
+        answer: Answer<erika::ChatHistory>,
+    ) {
+        answer.ok(crate::assistant::history_rows(&self.state.chat, &text, recent));
+    }
+
     fn search_actions(&self, text: String, answer: bern::prelude::Answer<erika::SearchActions>) {
         answer.ok(crate::search::actions(&text, &self.state.features));
     }

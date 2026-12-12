@@ -1,6 +1,6 @@
 export function mount({ props, actions, effect }) {
   const root = document.createElement("div");
-  root.style.cssText = "display:grid;gap:8px;width:100%;box-sizing:border-box";
+  root.style.cssText = "display:grid;gap:8px;width:100%;box-sizing:border-box;color:var(--bern-text-primary, CanvasText);accent-color:currentColor;caret-color:currentColor";
   const card = () => {
     const box = document.createElement("section");
     box.style.cssText = "padding:10px 15px;border-radius:18px;background:color-mix(in srgb,var(--bern-surface-raised) 78%,transparent);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid var(--bern-glass-border);box-shadow:0 2px 9px #0002";
@@ -10,6 +10,7 @@ export function mount({ props, actions, effect }) {
   const button = (action) => {
     const el = document.createElement("button");
     el.type = "button";
+    el.style.cssText = "color:inherit;background-color:ButtonFace";
     el.onclick = action;
     return el;
   };
@@ -29,6 +30,7 @@ export function mount({ props, actions, effect }) {
   };
   const send = button(() => props.busy() ? actions.stop() : actions.send());
   const status = document.createElement("small");
+  status.style.color = "var(--bern-text-secondary, GrayText)";
   row.append(input, send);
   compose.append(row, status);
   let sent = props.sent();

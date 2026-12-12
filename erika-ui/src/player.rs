@@ -616,9 +616,9 @@ pub fn player_top_tools(
                 ControlGroup(label: tr! { "zh-Hans" => "播放器工具", "en" => "Player tools" }, height: 40) {
                     if app.chat.enabled {
                         if window.compact || window.unfolded || (window.touch && !window.keyboard) {
-                            IconButton(id: ask_playing, icon: "sparkles", label: tr! { "zh-Hans" => "询问当前播放内容", "en" => "Ask about this episode" }) => shell.assistant_context.set(app.title)
+                            IconButton(id: ask_playing, icon: "erika-ui/assets/assistant.svg", label: tr! { "zh-Hans" => "询问当前播放内容", "en" => "Ask about this episode" }) => shell.assistant_context.set(app.title)
                         } else {
-                            PopoverButton(id: playback_assistant, icon: "sparkles", label: tr! { "zh-Hans" => "询问当前播放内容", "en" => "Ask about this episode" }, placement: below, panel_appearance: window) {
+                            PopoverButton(id: playback_assistant, icon: "erika-ui/assets/assistant.svg", label: tr! { "zh-Hans" => "询问当前播放内容", "en" => "Ask about this episode" }, placement: below, panel_appearance: window) {
                                 assistant_popover(app: app, context: app.title, library: false)
                             }
                         }

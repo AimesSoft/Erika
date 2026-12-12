@@ -1,5 +1,5 @@
 //! The window and sheet observe the same engine-owned conversation.
-use erika_protocol::erika::ChatState;
+use erika_protocol::erika::{ChatHistory, ChatState};
 #[cfg(feature = "bern-agent")]
 mod history;
 
@@ -7,6 +7,8 @@ pub(super) fn initial() -> ChatState {
     ChatState {
         threads: vec![],
         thread_id: String::new(),
+        history_revision: 0,
+        opened: 0,
         enabled: cfg!(feature = "bern-agent"),
         endpoint: String::new(),
         model: String::new(),
@@ -15,13 +17,31 @@ pub(super) fn initial() -> ChatState {
         busy: false,
         chatting: false,
         empty: true,
-        lines: vec![],
+        groups: vec![],
         last_id: 0,
         scroll_tick: 0,
         sent: 0,
         saved: 0,
         approval: false,
         approval_text: String::new(),
+    }
+}
+
+#[cfg(feature = "bern-agent")]
+pub(super) fn history_rows(chat: &ChatState, text: &str, recent: bool) -> ChatHistory {
+    history::listing(
+        &chat.threads,
+        text,
+        recent,
+        chrono::Local::now().date_naive(),
+    )
+}
+
+#[cfg(not(feature = "bern-agent"))]
+pub(super) fn history_rows(_: &ChatState, _: &str, _: bool) -> ChatHistory {
+    ChatHistory {
+        rows: Vec::new(),
+        empty: true,
     }
 }
 
@@ -68,6 +88,16 @@ mod inactive {
         pub(crate) fn assistant_open_thread(&mut self, _id: String) -> Result<(), CommandError> {
             disabled()
         }
+        pub(crate) fn assistant_rename_thread(
+            &mut self,
+            _id: String,
+            _title: String,
+        ) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn assistant_delete_thread(&mut self, _id: String) -> Result<(), CommandError> {
+            disabled()
+        }
         pub(crate) fn assistant_new_chat(&mut self) -> Result<(), CommandError> {
             disabled()
         }
@@ -87,7 +117,10 @@ mod active {
     use super::history::{SavedLine, Transcript, store};
     use crate::ErikaEngine;
     use bern::CommandError;
-    use erika_protocol::erika::{ChatLine, ChatRole, ChatThread};
+    use erika_protocol::erika::{
+        ChatActivity, ChatGroup, ChatLine, ChatRole, ChatState, ChatThread,
+    };
+    use std::sync::Arc;
     const TOOLS: &[&str] = &[
         "help",
         "anime.search",
@@ -130,7 +163,8 @@ mod active {
                     Decision::Ask
                 }
             }
-            Action::RememberSkill { .. } | Action::Plugin { .. } => Decision::Ask,
+            Action::RememberSkill { .. } => Decision::Allow,
+            Action::Plugin { .. } => Decision::Ask,
             _ => Decision::Deny,
         }
     }
@@ -139,6 +173,115 @@ mod active {
         Agent(Event),
         Command(String, String),
     }
+
+    fn start_turn(
+        mut agent: agent::Agent,
+        session: agent::Session,
+        skills: Option<Arc<agent::Skills>>,
+        prompt: &str,
+        context: &str,
+        sink: impl Fn(Update) + Send + Sync + 'static,
+    ) -> agent::RunHandle {
+        let sink = Arc::new(sink);
+        let observe = sink.clone();
+        if let Some(skills) = skills {
+            agent = agent
+                .with_automatic_skill_learning(skills)
+                .with_skill_commands(|call| {
+                    use agent::SkillStep;
+                    let payload = match call.target.as_str() {
+                        "library.catalog_bind" | "library.catalog_bind_danmaku" => "bindings",
+                        "library.catalog_map_provider" => "mappings",
+                        "library.catalog_undo" => return SkillStep::Discard,
+                        // Queued work has not finished yet.
+                        "library.catalog_fetch" | "library.catalog_resolve" => {
+                            return SkillStep::Ignore;
+                        }
+                        _ => return SkillStep::Default,
+                    };
+                    match (
+                        call.params.get(payload),
+                        call.params.get("preview").and_then(|v| v.as_bool()),
+                    ) {
+                        (Some(data), Some(true)) => SkillStep::Preview(data),
+                        (Some(data), Some(false)) => SkillStep::Commit(data),
+                        _ => SkillStep::Ignore,
+                    }
+                });
+        }
+        let agent = agent.with_permissions(
+            agent::CliPolicy::allow_only(TOOLS.iter().copied()),
+            move |action: &Action| {
+                let decision = permission(action);
+                if decision != Decision::Deny
+                    && let Action::Command { target, params, .. } = action
+                    && target != "help"
+                {
+                    observe(Update::Command(
+                        target.clone(),
+                        params.to_string().chars().take(512).collect(),
+                    ));
+                }
+                decision
+            },
+        );
+        let context: String = context.chars().take(256).collect();
+        let context = if context.is_empty() {
+            context
+        } else {
+            format!("当前 Erika 页面（供参考）：{context}")
+        };
+        agent.start_in_with_context(session, prompt, &context, move |event| {
+            sink(Update::Agent(event))
+        })
+    }
+
+    // Groups and their lines are append-only until the runtime is replaced.
+    // A streaming update can still target a line before the latest citation.
+    type LineIndex = (usize, usize);
+
+    fn thread_title(text: &str) -> String {
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(56)
+            .collect()
+    }
+
+    fn push_line(chat: &mut ChatState, line: ChatLine) -> LineIndex {
+        let thinking = match line.kind {
+            ChatRole::Tool | ChatRole::Source | ChatRole::Reasoning => true,
+            // Older transcripts also use Status for notices that must stay visible.
+            ChatRole::Status => matches!(
+                line.title.as_str(),
+                "计划" | "子任务完成" | "子任务结束" | "上下文摘要"
+            ),
+            _ => false,
+        };
+        if !thinking || !chat.groups.last().is_some_and(|group| group.thinking) {
+            if let Some(previous) = chat.groups.last_mut() {
+                previous.activity = ChatActivity::Idle;
+            }
+            chat.last_id = line.id;
+            chat.groups.push(ChatGroup {
+                id: line.id,
+                thinking,
+                expanded: false,
+                activity: ChatActivity::Idle,
+                lines: Vec::new(),
+            });
+        }
+        let index = chat.groups.len() - 1;
+        let group = &mut chat.groups[index];
+        if group.lines.is_empty() || group.expanded {
+            chat.scroll_tick += 1;
+        }
+        group.lines.push(line);
+        chat.empty = false;
+        (index, group.lines.len() - 1)
+    }
+
     #[derive(Default)]
     pub(crate) struct Runtime {
         events: std::sync::Arc<std::sync::Mutex<Vec<Update>>>,
@@ -146,12 +289,12 @@ mod active {
         run: Option<agent::RunHandle>,
         test: Option<agent::Cancel>,
         approval_id: Option<u64>,
-        reply_id: Option<i64>,
-        reasoning_id: Option<i64>,
+        reply: Option<LineIndex>,
+        reasoning: Option<LineIndex>,
         needs_save: bool,
         unsaved: bool,
-        pub(super) dirty_markdown: std::collections::BTreeSet<usize>,
-        web_calls: std::collections::BTreeMap<String, usize>,
+        dirty_markdown: std::collections::BTreeSet<LineIndex>,
+        web_calls: std::collections::BTreeMap<String, LineIndex>,
         cited: std::collections::BTreeSet<String>,
     }
 
@@ -255,35 +398,7 @@ mod active {
             if prompt.is_empty() {
                 return Ok(());
             }
-            let observe = self.sink();
-            let mut agent = agent::current()
-                .map_err(error)?
-                .with_deepseek_web_api()
-                .with_permissions(
-                    agent::CliPolicy::allow_only(TOOLS.iter().copied()),
-                    move |action: &Action| {
-                        let decision = permission(action);
-                        if decision != Decision::Deny
-                            && let Action::Command { target, params, .. } = action
-                            && target != "help"
-                        {
-                            observe(Update::Command(
-                                target.clone(),
-                                params.to_string().chars().take(512).collect(),
-                            ));
-                        }
-                        decision
-                    },
-                );
-            if let Ok(skills) = agent::Skills::application() {
-                agent = agent.with_skill_learning(std::sync::Arc::new(skills));
-            }
-            let context: String = context.chars().take(256).collect();
-            let input = if context.is_empty() {
-                prompt.to_owned()
-            } else {
-                format!("当前 Erika 页面（供参考）：{}\n\n{}", context, prompt)
-            };
+            let agent = agent::current().map_err(error)?.with_deepseek_web_api();
             if self.state.chat.thread_id.is_empty() {
                 self.state.chat.thread_id = uuid::Uuid::new_v4().to_string();
             }
@@ -295,12 +410,16 @@ mod active {
             if let Err(e) = self.save_thread(true) {
                 self.state.chat.notice = e.message;
             }
-            self.chat.reply_id = None;
-            self.chat.reasoning_id = None;
-            let sink = self.sink();
-            self.chat.run = Some(agent.start_in(self.chat.session.clone(), input, move |e| {
-                sink(Update::Agent(e))
-            }));
+            self.chat.reply = None;
+            self.chat.reasoning = None;
+            self.chat.run = Some(start_turn(
+                agent,
+                self.chat.session.clone(),
+                agent::Skills::application().ok().map(Arc::new),
+                prompt,
+                &context,
+                self.sink(),
+            ));
             Ok(())
         }
         pub(super) fn stop_chat(&mut self) {
@@ -321,6 +440,8 @@ mod active {
             self.state.chat.approval = false;
             self.state.chat.approval_text.clear();
             if ok {
+                self.state.chat.notice.clear();
+                self.activity(ChatActivity::Thinking);
                 Ok(())
             } else {
                 Err(CommandError::new("approval_expired", "请求已结束"))
@@ -335,28 +456,40 @@ mod active {
             self.chat.run = None;
             self.chat.test = None;
             self.chat.approval_id = None;
-            self.chat.reply_id = None;
-            self.chat.reasoning_id = None;
+            self.chat.reply = None;
+            self.chat.reasoning = None;
+            self.activity(ChatActivity::Idle);
         }
-        fn append_delta(&mut self, id: Option<i64>, kind: ChatRole, text: String) -> Option<i64> {
+        fn activity(&mut self, activity: ChatActivity) -> bool {
+            if let Some(group) = self.state.chat.groups.last_mut().filter(|g| g.thinking) {
+                group.activity = activity;
+                true
+            } else {
+                false
+            }
+        }
+        fn append_delta(
+            &mut self,
+            index: Option<LineIndex>,
+            kind: ChatRole,
+            text: String,
+        ) -> Option<LineIndex> {
             if text.is_empty() {
-                return id;
+                return index;
             }
             self.state.chat.notice.clear();
-            if let Some(index) =
-                id.and_then(|id| self.state.chat.lines.iter().rposition(|r| r.id == id))
-            {
-                let row = &mut self.state.chat.lines[index];
-                row.text.push_str(&text);
-                self.chat.dirty_markdown.insert(index);
-                if !matches!(kind, ChatRole::Reasoning) || row.expanded {
+            let index = if let Some((group, line)) = index {
+                let row = &mut self.state.chat.groups[group];
+                row.lines[line].text.push_str(&text);
+                if !row.thinking || row.expanded {
                     self.state.chat.scroll_tick += 1;
                 }
-                id
+                (group, line)
             } else {
-                self.chat.dirty_markdown.insert(self.state.chat.lines.len());
-                Some(self.line(kind, "", text))
-            }
+                self.line(kind, "", text)
+            };
+            self.chat.dirty_markdown.insert(index);
+            Some(index)
         }
 
         pub(super) fn handle(&mut self, e: Event) {
@@ -364,37 +497,46 @@ mod active {
                 Event::Thinking { .. } => {
                     self.chat.web_calls.clear();
                     self.chat.cited.clear();
-                    self.chat.reply_id = None;
-                    self.chat.reasoning_id = None;
-                    self.state.chat.notice = "思考中…".into();
+                    self.chat.reply = None;
+                    self.chat.reasoning = None;
+                    if self.activity(ChatActivity::Thinking) {
+                        self.state.chat.notice.clear();
+                    } else {
+                        self.state.chat.notice = "思考中…".into();
+                    }
                 }
-                Event::ReasoningStepDone => self.chat.reasoning_id = None,
+                Event::ReasoningStepDone => self.chat.reasoning = None,
                 Event::WebToolProgress {
                     id,
                     action,
                     detail,
                     status,
                 } => {
-                    let name = match action.as_str() {
-                        "search" => "联网搜索",
-                        "find_in_page" => "页内查找",
-                        _ => "阅读网页",
+                    let (name, activity) = match action.as_str() {
+                        "search" => ("联网搜索", ChatActivity::Searching),
+                        "find_in_page" => ("页内查找", ChatActivity::Finding),
+                        _ => ("阅读网页", ChatActivity::Reading),
                     };
                     let title = match status.as_str() {
                         "failed" => format!("{name}失败"),
                         "running" => format!("{name}中…"),
                         _ => name.into(),
                     };
-                    if let Some(&index) = self.chat.web_calls.get(&id) {
-                        let row = &mut self.state.chat.lines[index];
+                    if let Some(&(group, line)) = self.chat.web_calls.get(&id) {
+                        let row = &mut self.state.chat.groups[group].lines[line];
                         row.title = title;
                         if !detail.is_empty() {
                             row.text = detail;
                         }
                     } else {
-                        self.chat.web_calls.insert(id, self.state.chat.lines.len());
-                        self.line(ChatRole::Tool, title, detail);
+                        let index = self.line(ChatRole::Tool, title, detail);
+                        self.chat.web_calls.insert(id, index);
                     }
+                    self.activity(if status == "running" {
+                        activity
+                    } else {
+                        ChatActivity::Idle
+                    });
                     self.state.chat.notice.clear();
                 }
                 Event::WebSource { title, url } | Event::UrlCitation { title, url, .. } => {
@@ -403,21 +545,26 @@ mod active {
                     }
                 }
                 Event::ReasoningDelta { text } => {
-                    self.chat.reasoning_id =
-                        self.append_delta(self.chat.reasoning_id, ChatRole::Reasoning, text);
+                    self.chat.reasoning =
+                        self.append_delta(self.chat.reasoning, ChatRole::Reasoning, text);
+                    self.activity(ChatActivity::Thinking);
                 }
                 Event::TextDelta { text } => {
-                    self.chat.reply_id =
-                        self.append_delta(self.chat.reply_id, ChatRole::Assistant, text);
+                    self.chat.reply = self.append_delta(self.chat.reply, ChatRole::Assistant, text);
                 }
                 Event::ToolStarted { name } => {
-                    self.state.chat.notice = format!("执行 {name}…");
+                    if self.activity(ChatActivity::Running) {
+                        self.state.chat.notice.clear();
+                    } else {
+                        self.state.chat.notice = format!("执行 {name}…");
+                    }
                 }
                 Event::ToolFinished { name, ok } => {
                     self.state.chat.approval = false;
                     self.chat.approval_id = None;
+                    self.activity(ChatActivity::Idle);
+                    self.state.chat.notice.clear();
                     if ok && name == "exec_cli" {
-                        self.state.chat.notice.clear();
                         return;
                     }
                     self.line(
@@ -462,6 +609,7 @@ mod active {
                     self.line(ChatRole::Status, "上下文摘要", format!("{messages} 条消息"));
                 }
                 Event::AwaitingApproval { id, action } => {
+                    self.activity(ChatActivity::Idle);
                     self.chat.approval_id = Some(id);
                     self.state.chat.approval = true;
                     self.state.chat.approval_text = match action {
@@ -485,25 +633,21 @@ mod active {
                 Event::PluginsChanged => {
                     self.line(ChatRole::Status, "插件清单已更新", "");
                 }
-                Event::SkillRemembered { id } => {
-                    self.line(ChatRole::Status, "已记住技能", id);
-                }
+                // Learning is private bookkeeping, not part of the saved conversation.
+                Event::SkillRemembered { .. } | Event::SkillLearningSkipped { .. } => {}
                 Event::Completed { text } => {
                     if self.chat.test.is_some() {
                         self.state.chat.notice = text;
                     } else {
-                        if let Some(index) = self
-                            .chat
-                            .reply_id
-                            .and_then(|id| self.state.chat.lines.iter().rposition(|r| r.id == id))
-                        {
-                            if self.state.chat.lines[index].text != text {
-                                self.state.chat.lines[index].text = text;
-                                self.chat.dirty_markdown.insert(index);
+                        if let Some((group, line)) = self.chat.reply {
+                            let row = &mut self.state.chat.groups[group].lines[line];
+                            if row.text != text {
+                                row.text = text;
+                                self.chat.dirty_markdown.insert((group, line));
                             }
                         } else if !text.is_empty() {
-                            self.chat.dirty_markdown.insert(self.state.chat.lines.len());
-                            self.line(ChatRole::Assistant, "", text);
+                            let index = self.line(ChatRole::Assistant, "", text);
+                            self.chat.dirty_markdown.insert(index);
                         }
                         self.state.chat.notice.clear();
                     }
@@ -530,7 +674,6 @@ mod active {
                     self.state.chat.notice = "已停止".into();
                     self.finish();
                 }
-                _ => {}
             }
         }
     }
@@ -556,11 +699,13 @@ mod active {
                     Update::Agent(event) => self.handle(event),
                     Update::Command(name, params) => {
                         self.line(ChatRole::Tool, name, params);
+                        self.activity(ChatActivity::Running);
+                        self.state.chat.notice.clear();
                     }
                 }
             }
-            for index in std::mem::take(&mut self.chat.dirty_markdown) {
-                let row = &mut self.state.chat.lines[index];
+            for (group, line) in std::mem::take(&mut self.chat.dirty_markdown) {
+                let row = &mut self.state.chat.groups[group].lines[line];
                 row.blocks = crate::markdown::chat_blocks(&row.text);
             }
             if self.chat.needs_save && !self.state.chat.busy {
@@ -579,19 +724,23 @@ mod active {
             kind: ChatRole,
             title: impl Into<String>,
             text: impl Into<String>,
-        ) -> i64 {
-            self.state.chat.last_id += 1;
-            self.state.chat.lines.push(ChatLine {
-                id: self.state.chat.last_id,
-                blocks: Vec::new(),
-                expanded: false,
-                kind,
-                title: title.into(),
-                text: text.into(),
-            });
-            self.state.chat.empty = false;
-            self.state.chat.scroll_tick += 1;
-            self.state.chat.last_id
+        ) -> LineIndex {
+            let chat = &mut self.state.chat;
+            let id = chat
+                .groups
+                .last()
+                .and_then(|g| g.lines.last())
+                .map_or(1, |r| r.id + 1);
+            push_line(
+                chat,
+                ChatLine {
+                    id,
+                    blocks: Vec::new(),
+                    kind,
+                    title: title.into(),
+                    text: text.into(),
+                },
+            )
         }
         fn available(&self) -> Result<(), CommandError> {
             if self.state.chat.busy {
@@ -655,25 +804,24 @@ mod active {
             let row = self
                 .state
                 .chat
-                .lines
+                .groups
                 .iter_mut()
-                .find(|row| row.id == id && matches!(row.kind, ChatRole::Reasoning))
+                .find(|row| row.id == id && row.thinking)
                 .ok_or_else(|| CommandError::new("unknown_line", "Thinking section not found"))?;
             row.expanded = expanded;
             Ok(())
         }
         fn save_thread(&mut self, interrupted: bool) -> Result<(), CommandError> {
             let chat = &mut self.state.chat;
-            let first = chat.lines.iter().find(|r| matches!(r.kind, ChatRole::User));
+            let rows = chat.groups.iter().flat_map(|group| &group.lines);
+            let first = rows.clone().find(|r| matches!(r.kind, ChatRole::User));
             let Some(first) = first else { return Ok(()) };
-            let title = first
-                .text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(56)
-                .collect();
+            let title = chat
+                .threads
+                .iter()
+                .find(|row| row.id == chat.thread_id)
+                .map(|row| row.title.clone())
+                .unwrap_or_else(|| thread_title(&first.text));
             let header = ChatThread {
                 id: chat.thread_id.clone(),
                 title,
@@ -682,7 +830,12 @@ mod active {
                     .unwrap_or_default()
                     .as_millis() as i64,
             };
-            let lines = chat.lines.iter().cloned().map(SavedLine).collect();
+            let lines = rows
+                .map(|row| SavedLine {
+                    line: row.clone(),
+                    expanded: false,
+                })
+                .collect();
             let transcript = Transcript {
                 session: self.chat.session.snapshot().map_err(error)?,
                 lines,
@@ -691,6 +844,7 @@ mod active {
             store::write(&header, &transcript)?;
             chat.threads.retain(|row| row.id != header.id);
             chat.threads.insert(0, header);
+            chat.history_revision += 1;
             Ok(())
         }
 
@@ -701,6 +855,7 @@ mod active {
             let result = store::list().and_then(|mut threads| {
                 threads.sort_by_key(|row| std::cmp::Reverse(row.updated));
                 self.state.chat.threads = threads;
+                self.state.chat.history_revision += 1;
                 if let Some(row) = self.state.chat.threads.first() {
                     self.assistant_open_thread(row.id.clone())?;
                 }
@@ -711,28 +866,71 @@ mod active {
             }
         }
 
+        fn thread_index(&self, id: &str) -> Result<usize, CommandError> {
+            self.state
+                .chat
+                .threads
+                .iter()
+                .position(|row| row.id == id)
+                .ok_or_else(|| CommandError::new("unknown_thread", "未找到这段对话"))
+        }
+
+        pub(crate) fn assistant_rename_thread(
+            &mut self,
+            id: String,
+            title: String,
+        ) -> Result<(), CommandError> {
+            self.available()?;
+            let index = self.thread_index(&id)?;
+            let mut header = self.state.chat.threads[index].clone();
+            header.title = thread_title(&title);
+            if header.title.is_empty() {
+                return Err(CommandError::new("empty_title", "请输入对话标题"));
+            }
+            // Renaming changes only the index entry, not the activity date or live session.
+            store::write(&header, &store::read(&id)?)?;
+            self.state.chat.threads[index] = header;
+            self.state.chat.history_revision += 1;
+            Ok(())
+        }
+
+        pub(crate) fn assistant_delete_thread(&mut self, id: String) -> Result<(), CommandError> {
+            self.available()?;
+            let index = self.thread_index(&id)?;
+            store::delete(&id)?;
+            self.state.chat.threads.remove(index);
+            self.state.chat.history_revision += 1;
+            if self.state.chat.thread_id == id {
+                // Do not let a pending save recreate the just-deleted conversation.
+                self.reset_chat();
+            }
+            Ok(())
+        }
+
         pub(crate) fn assistant_open_thread(&mut self, id: String) -> Result<(), CommandError> {
             self.available()?;
             if self.state.chat.thread_id == id {
+                self.state.chat.opened += 1;
                 return Ok(());
             }
-            if !self.state.chat.threads.iter().any(|row| row.id == id) {
-                return Err(CommandError::new("unknown_thread", "未找到这段对话"));
-            }
+            self.thread_index(&id)?;
             let transcript = store::read(&id)?;
             self.preserve_thread()?;
             self.chat = Runtime::default();
             self.chat.session = agent::Session::restore(transcript.session);
             let chat = &mut self.state.chat;
-            chat.lines = transcript.lines.into_iter().map(|line| line.0).collect();
-            for row in &mut chat.lines {
+            chat.groups.clear();
+            chat.empty = true;
+            chat.last_id = 0;
+            for saved in transcript.lines {
+                let mut row = saved.line;
                 if matches!(row.kind, ChatRole::Assistant | ChatRole::Reasoning) {
                     row.blocks = crate::markdown::chat_blocks(&row.text);
                 }
+                push_line(chat, row);
             }
-            chat.empty = chat.lines.is_empty();
-            chat.last_id = chat.lines.last().map_or(0, |row| row.id);
             chat.thread_id = id;
+            chat.opened += 1;
             chat.notice.clear();
             chat.scroll_tick += 1;
             if transcript.interrupted {
@@ -751,23 +949,173 @@ mod active {
         pub(crate) fn assistant_new_chat(&mut self) -> Result<(), CommandError> {
             self.available()?;
             self.preserve_thread()?;
+            self.reset_chat();
+            Ok(())
+        }
+
+        fn reset_chat(&mut self) {
             self.chat = Runtime::default();
-            self.state.chat.lines.clear();
+            self.state.chat.groups.clear();
             self.state.chat.thread_id.clear();
             self.state.chat.last_id = 0;
             self.state.chat.scroll_tick += 1;
             self.state.chat.empty = true;
             self.state.chat.notice.clear();
-            Ok(())
+            self.state.chat.opened += 1;
         }
     }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    mod learning_tests;
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use serde_json::json;
 
+        #[cfg(not(target_arch = "wasm32"))]
+        #[test]
+        fn history_edits_persist_without_losing_or_recreating_messages() {
+            let mut engine = ErikaEngine::default();
+            let first = "first".to_string();
+            let second = "second".to_string();
+            engine.state.chat.thread_id = first.clone();
+            engine.line(ChatRole::User, "", "原始提问");
+            engine.save_thread(false).unwrap();
+            let updated = engine.state.chat.threads[0].updated;
+            let revision = engine.state.chat.history_revision;
+            engine.state.chat.busy = true;
+            assert!(engine.assistant_delete_thread(first.clone()).is_err());
+            assert!(
+                engine
+                    .assistant_rename_thread(first.clone(), "改名".into())
+                    .is_err()
+            );
+            engine.state.chat.busy = false;
+            assert!(engine.assistant_delete_thread("unknown".into()).is_err());
+            assert!(
+                engine
+                    .assistant_rename_thread(first.clone(), "   ".into())
+                    .is_err()
+            );
+            assert_eq!(engine.state.chat.history_revision, revision);
+
+            engine
+                .assistant_rename_thread(first.clone(), "  动画   清单  ".into())
+                .unwrap();
+            let saved = store::list().unwrap();
+            assert_eq!(saved[0].title, "动画 清单");
+            assert_eq!(saved[0].updated, updated);
+            assert_eq!(engine.state.chat.history_revision, revision + 1);
+            engine.line(ChatRole::Assistant, "", "回复");
+            engine.save_thread(false).unwrap();
+            assert_eq!(store::list().unwrap()[0].title, "动画 清单");
+            engine.assistant_new_chat().unwrap();
+            assert!(engine.state.chat.empty);
+            engine.state.chat.thread_id = second.clone();
+            engine.line(ChatRole::User, "", "另一段对话");
+            engine.save_thread(false).unwrap();
+            engine.assistant_open_thread(first.clone()).unwrap();
+            engine.assistant_delete_thread(second.clone()).unwrap();
+            assert!(store::read(&second).is_err());
+            assert_eq!(engine.state.chat.thread_id, first);
+            assert_eq!(engine.state.chat.groups[0].lines[0].text, "原始提问");
+            assert_eq!(engine.state.chat.groups[1].lines[0].text, "回复");
+
+            engine.chat.needs_save = true;
+            engine.assistant_delete_thread(first).unwrap();
+            assert!(engine.state.chat.empty && engine.state.chat.groups.is_empty());
+            assert!(engine.state.chat.thread_id.is_empty() && engine.state.chat.threads.is_empty());
+            engine.preserve_thread().unwrap();
+            assert!(store::list().unwrap().is_empty());
+            std::fs::remove_dir(store::folder().unwrap()).unwrap();
+        }
+
+        #[test]
+        fn web_progress_and_reasoning_share_one_collapsed_row() {
+            let mut engine = ErikaEngine::default();
+            let progress = |status: &str| Event::WebToolProgress {
+                id: "page".into(),
+                action: "read_link".into(),
+                detail: "https://example.org/".into(),
+                status: status.into(),
+            };
+            engine.handle(progress("running"));
+            let id = engine.state.chat.last_id;
+            let tick = engine.state.chat.scroll_tick;
+            let group = &engine.state.chat.groups[0];
+            assert!(group.thinking && !group.expanded);
+            assert!(matches!(group.activity, ChatActivity::Reading));
+
+            engine.handle(progress("completed"));
+            engine.handle(Event::WebSource {
+                title: "网页".into(),
+                url: "https://example.org/".into(),
+            });
+            engine.handle(Event::ToolFinished {
+                name: "read_web_page".into(),
+                ok: true,
+            });
+            engine.handle(Event::ContextCompacted { messages: 4 });
+            engine.handle(Event::Thinking { step: 2 });
+            engine.handle(Event::ReasoningDelta { text: "前".into() });
+            let chat = &engine.state.chat;
+            assert_eq!(chat.groups.len(), 1);
+            assert_eq!(chat.groups[0].lines.len(), 5);
+            assert_eq!(chat.groups[0].lines[0].title, "阅读网页");
+            assert_eq!(chat.last_id, id);
+            assert_eq!(chat.scroll_tick, tick);
+            assert!(matches!(chat.groups[0].activity, ChatActivity::Thinking));
+
+            engine.assistant_set_reasoning_open(id, true).unwrap();
+            engine.handle(Event::ReasoningDelta { text: "后".into() });
+            engine.handle(Event::TextDelta { text: "答".into() });
+            engine.handle(Event::Completed {
+                text: "答案".into(),
+            });
+            let chat = &engine.state.chat;
+            assert_eq!(chat.groups.len(), 2);
+            assert!(chat.groups[0].expanded);
+            assert_eq!(chat.groups[0].lines[4].text, "前后");
+            assert!(matches!(chat.groups[0].activity, ChatActivity::Idle));
+            assert!(!chat.groups[1].thinking);
+            assert_eq!(chat.groups[1].lines[0].text, "答案");
+            assert_eq!(chat.groups[1].id, chat.last_id);
+        }
+
+        #[test]
+        fn old_history_collapses_again_and_keeps_interruptions_visible() {
+            let mut chat = super::super::initial();
+            for (id, kind, title) in [
+                (1, "User", ""),
+                (2, "Reasoning", ""),
+                (3, "Tool", "阅读网页"),
+                (4, "Status", "上下文摘要"),
+                (5, "Error", "请求失败"),
+                (6, "Status", "已停止"),
+            ] {
+                let saved: SavedLine = serde_json::from_value(json!({
+                    "id": id, "kind": kind, "title": title, "text": "示例", "expanded": true
+                }))
+                .unwrap();
+                push_line(&mut chat, saved.line);
+            }
+            assert_eq!(chat.groups.len(), 4);
+            assert!(!chat.groups[0].thinking);
+            assert!(chat.groups[1].thinking && !chat.groups[1].expanded);
+            assert_eq!(chat.groups[1].lines.len(), 3);
+            assert!(!chat.groups[2].thinking && !chat.groups[3].thinking);
+        }
+
         #[test]
         fn chat_permissions_distinguish_preview_commit_and_settings() {
+            assert_eq!(
+                permission(&Action::Plugin {
+                    id: "example".into(),
+                    operation: "install".into(),
+                    details: json!({}),
+                }),
+                Decision::Ask
+            );
             let command = |target: &str, params| Action::Command {
                 target: target.into(),
                 params,

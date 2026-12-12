@@ -463,6 +463,12 @@ impl erika::Commands for ErikaEngine {
     fn chat_open_thread(&mut self, id: String) -> Result<(), CommandError> {
         self.assistant_open_thread(id)
     }
+    fn chat_rename_thread(&mut self, id: String, title: String) -> Result<(), CommandError> {
+        self.assistant_rename_thread(id, title)
+    }
+    fn chat_delete_thread(&mut self, id: String) -> Result<(), CommandError> {
+        self.assistant_delete_thread(id)
+    }
     fn chat_new_chat(&mut self) -> Result<(), CommandError> {
         self.assistant_new_chat()
     }

@@ -40,8 +40,12 @@ struct DockNativeView: View {
                     }.frame(maxHeight: 72)
                     HStack {
                         Spacer()
-                        Button(props.declineLabel) { actions.decline() }
-                        Button(props.allowLabel) { actions.allow() }
+                        Button(action: { actions.decline() }) {
+                            Text(verbatim: props.declineLabel).foregroundStyle(Color.primary)
+                        }
+                        Button(action: { actions.allow() }) {
+                            Text(verbatim: props.allowLabel).foregroundStyle(Color.primary)
+                        }
                     }
                 }.modifier(ChatCard())
             }
@@ -64,7 +68,7 @@ struct DockNativeView: View {
                         if !source.isEmpty { Text(verbatim: source).lineLimit(1) }
                         Spacer()
                         Text(verbatim: props.notice).lineLimit(2)
-                    }.font(.caption).foregroundStyle(.secondary)
+                    }.font(.caption).foregroundStyle(Color.secondary)
                 }
             }.modifier(ChatCard())
         }

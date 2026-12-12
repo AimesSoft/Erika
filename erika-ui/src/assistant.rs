@@ -2,7 +2,7 @@
 use crate::ErikaDraft;
 use crate::plugin_info::{document, document_props};
 use bern::prelude::*;
-use erika_protocol::erika::{self, ChatRole};
+use erika_protocol::erika::{self, ChatActivity, ChatHistoryRow, ChatLine, ChatRole};
 
 #[bern::session]
 pub struct ChatDraft {
@@ -12,6 +12,11 @@ pub struct ChatDraft {
     pub key: String,
     pub editing_api: bool,
     pub history_open: bool,
+    pub history_query: String,
+    pub renaming: String,
+    pub new_title: String,
+    pub deleting: String,
+    pub dot_phase: i64,
 }
 
 #[component]
@@ -42,7 +47,7 @@ pub fn assistant_settings(app: erika::Client, #[session] draft: ChatDraft) -> im
             TextInput(id: model, label: tr! { "zh-Hans" => "模型", "en" => "Model" }, value: draft.model, prompt: app.chat.model)
             TextInput(id: key, label: tr! { "zh-Hans" => "API 密钥", "en" => "API key" }, value: draft.key, kind: secure, clear_key: app.chat.saved)
             if app.chat.has_key {
-                Button(id: forget_key, label: tr! { "zh-Hans" => "清除已保存的密钥", "en" => "Clear saved key" }, prominence: plain, enabled: !app.chat.busy) => app.chat_clear_key()
+                Button(id: forget_key, variant: chat_action, label: tr! { "zh-Hans" => "清除已保存的密钥", "en" => "Clear saved key" }, prominence: plain, enabled: !app.chat.busy) => app.chat_clear_key()
             }
             Row(gap: 8) {
                 Button(id: test, label: tr! { "zh-Hans" => "测试连接", "en" => "Test connection" }, enabled: !app.chat.busy) => app.chat_test(draft.endpoint, draft.model, draft.key)
@@ -59,10 +64,30 @@ pub fn assistant_chat(
     #[content] context: String,
     library: bool,
     page: bool,
+    #[session] draft: ChatDraft,
 ) -> impl View {
     ui! {
-        Stack(align: top) {
-            if page {
+        Stack(align: top, tint: text.primary) {
+            Watch(value: app.chat.opened) => draft.history_open.set(false)
+            Watch(value: app.chat.opened) => draft.editing_api.set(false)
+            Watch(value: draft.history_open) => draft.history_query.set("")
+            Watch(value: app.chat.thread_id) => draft.prompt.set("")
+            if page && app.chat.empty && !draft.editing_api {
+                if window.short {
+                    ScrollView {
+                        Column(gap: 0, align: center) {
+                            Canvas(height: 46)
+                            chat_welcome(app: app, context: context)
+                        }
+                    }
+                } else {
+                    Column(gap: 0, align: center) {
+                        Spacer
+                        chat_welcome(app: app, context: context)
+                        Spacer
+                    }
+                }
+            } else if page {
                 Column(gap: 0, max_width: 792, align: center) {
                     chat_body(app: app, context: context, library: library, page: true)
                 }
@@ -78,12 +103,106 @@ pub fn assistant_chat(
 }
 
 #[component]
-pub fn chat_thread_list(app: erika::Client) -> impl View {
+pub fn chat_welcome(app: erika::Client, #[content] context: String, #[session] draft: ChatDraft) -> impl View {
     ui! {
-        Column(gap: 4, align: leading) {
-            ForEach(items: app.chat.threads, key: id) |thread| {
+        Column(max_width: 792, gap: 22, padding_x: 16, padding_y: 24, align: center) {
+            Text(content: tr! { "zh-Hans" => "有什么可以帮你的？", "en" => "How can I help?" }, style: title2)
+            chat_dock(app: app, context: context, library: false)
+            Query(id: recent_chats, query: app.chat_history("", true, app.chat.history_revision), skeleton_count: 3) |recent| {
+                if recent.empty {
+                    if build.modules.library && app.features.library {
+                        Button(id: suggest_match, variant: chat_action, label: tr! { "zh-Hans" => "看看哪些文件还没匹配", "en" => "Find unmatched files" }, prominence: plain) => draft.prompt.set("帮我看看媒体库里哪些文件还没匹配，先给我看候选。")
+                    }
+                } else {
+                    Column(gap: 2, padding_x: 6, align: leading) {
+                        Row(gap: 8, padding_x: 8, padding_y: 4, align: center) {
+                            Text(content: tr! { "zh-Hans" => "最近对话", "en" => "Recent conversations" }, style: headline)
+                            Spacer
+                            Button(id: all_chats, label: tr! { "zh-Hans" => "查看全部", "en" => "View all" }, variant: more_link, prominence: plain) => draft.history_open.set(true)
+                        }
+                        ForEach(items: recent.rows, key: id) |thread| {
+                            Button(id: recent_thread, label: thread.title, variant: row, width: fill, enabled: !app.chat.busy) {
+                                Row(gap: 10, padding_x: 4, padding_y: 5, align: center) {
+                                    Label(title: tr! { "zh-Hans" => "对话", "en" => "Conversation" }, icon: "text.bubble", display: icon)
+                                    Text(content: thread.title, lines: 1)
+                                    Spacer
+                                    Text(content: thread.day, style: caption, emphasis: secondary, lines: 1)
+                                }
+                            } => app.chat_open_thread(thread.id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn chat_history_panel(app: erika::Client, #[session] draft: ChatDraft) -> impl View {
+    ui! {
+        Column(width: if window.compact { 262 } else { 322 }, gap: 10, align: leading, tint: text.primary) {
+            Text(content: tr! { "zh-Hans" => "对话记录", "en" => "Conversations" }, style: headline)
+            TextInput(id: history_search, label_hidden: true, label: tr! { "zh-Hans" => "搜索对话", "en" => "Search conversations" }, prompt: tr! { "zh-Hans" => "搜索对话标题", "en" => "Search by title" }, value: draft.history_query)
+            Stack(height: if window.short { 168 } else { 304 }, align: top_leading) {
+                Watch(value: draft.history_query) => draft.renaming.set("")
+                Watch(value: draft.history_query) => draft.deleting.set("")
+                Watch(value: app.chat.history_revision) => draft.renaming.set("")
+                Watch(value: app.chat.history_revision) => draft.deleting.set("")
+                Query(id: history_results, query: app.chat_history(draft.history_query, false, app.chat.history_revision)) |history| {
+                    if history.empty {
+                        if draft.history_query == "" {
+                            Text(content: tr! { "zh-Hans" => "暂无对话记录", "en" => "No conversations yet" }, emphasis: secondary)
+                        } else {
+                            Text(content: tr! { "zh-Hans" => "没有匹配的对话", "en" => "No matching conversations" }, emphasis: secondary)
+                        }
+                    } else {
+                        ScrollView {
+                            Column(gap: 2, align: leading) {
+                                ForEach(items: history.rows, key: id) |thread| {
+                                    Column(gap: 2, align: leading) {
+                                        if thread.starts_day {
+                                            Row(padding_x: 6, padding_y: 6) {
+                                                Text(content: thread.day, style: caption, emphasis: secondary)
+                                            }
+                                        }
+                                        chat_history_item(app: app, thread: thread)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn chat_history_item(app: erika::Client, thread: ChatHistoryRow, #[session] draft: ChatDraft) -> impl View {
+    ui! {
+        if draft.renaming == thread.id {
+            Column(gap: 6, padding: 6, align: leading) {
+                Watch(value: thread.id) => draft.new_title.set(thread.title)
+                TextInput(id: rename_title, label_hidden: true, label: tr! { "zh-Hans" => "对话标题", "en" => "Conversation title" }, value: draft.new_title) => app.chat_rename_thread(thread.id, draft.new_title)
+                Row(gap: 8) {
+                    Spacer
+                    Button(id: cancel_rename, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }) => draft.renaming.set("")
+                    Button(id: save_title, label: tr! { "zh-Hans" => "保存", "en" => "Save" }, enabled: !app.chat.busy && draft.new_title != "") => app.chat_rename_thread(thread.id, draft.new_title)
+                }
+            }
+        } else if draft.deleting == thread.id {
+            Column(gap: 6, padding: 6, align: leading) {
+                Text(content: tr! { "zh-Hans" => "确定删除“{title}”吗？此操作无法撤销。", "en" => "Delete “{title}”? This cannot be undone."; title: thread.title })
+                Row(gap: 8) {
+                    Spacer
+                    Button(id: cancel_delete, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }) => draft.deleting.set("")
+                    Button(id: confirm_delete, label: tr! { "zh-Hans" => "删除", "en" => "Delete" }, role: destructive, enabled: !app.chat.busy) => app.chat_delete_thread(thread.id)
+                }
+            }
+        } else {
+            Row(gap: 4, align: center) {
                 Button(id: thread, label: thread.title, variant: row, width: fill, enabled: !app.chat.busy) {
-                    Row(gap: 8, padding_x: 4, padding_y: 6, align: center) {
+                    Row(gap: 8, padding_y: 4, align: center) {
                         if thread.id == app.chat.thread_id {
                             Label(title: tr! { "zh-Hans" => "当前对话", "en" => "Current chat" }, icon: "checkmark", display: icon)
                         }
@@ -91,6 +210,10 @@ pub fn chat_thread_list(app: erika::Client) -> impl View {
                         Spacer
                     }
                 } => app.chat_open_thread(thread.id)
+                Menu(id: thread_actions, style: icon, icon: "ellipsis", label: tr! { "zh-Hans" => "对话操作", "en" => "Conversation actions" }) {
+                    MenuItem(id: rename_thread, icon: "square.and.pencil", label: tr! { "zh-Hans" => "重命名", "en" => "Rename" }, enabled: !app.chat.busy && draft.deleting == "") => draft.renaming.set(thread.id)
+                    MenuItem(id: delete_thread, icon: "trash", label: tr! { "zh-Hans" => "删除", "en" => "Delete" }, role: destructive, enabled: !app.chat.busy && draft.renaming == "") => draft.deleting.set(thread.id)
+                }
             }
         }
     }
@@ -104,9 +227,7 @@ pub fn chat_controls(app: erika::Client, page: bool, #[session] draft: ChatDraft
                 IconButton(id: chat_new, label: tr! { "zh-Hans" => "新对话", "en" => "New chat" }, icon: "plus", height: 36, font_size: 17, enabled: !app.chat.busy) => app.chat_new_chat()
                 if page {
                     PopoverButton(id: history, icon: "clock.arrow.circlepath", label: tr! { "zh-Hans" => "对话记录", "en" => "Conversations" }, height: 36, font_size: 17, shape: capsule, placement: below, presented: draft.history_open) {
-                        Column(width: 230, gap: 8, align: leading) {
-                            Stack(height: 230) { ScrollView { chat_thread_list(app: app) } }
-                        }
+                        chat_history_panel(app: app)
                     }
                 }
                 Spacer
@@ -125,8 +246,6 @@ pub fn chat_controls(app: erika::Client, page: bool, #[session] draft: ChatDraft
 pub fn chat_body(app: erika::Client, #[content] context: String, library: bool, page: bool, #[session] draft: ChatDraft) -> impl View {
     ui! {
         Stack(align: bottom) {
-            Watch(value: app.chat.thread_id) => draft.history_open.set(false)
-            Watch(value: app.chat.thread_id) => draft.prompt.set("")
             if draft.editing_api {
                 ScrollView {
                     Column(gap: 0) {
@@ -135,42 +254,63 @@ pub fn chat_body(app: erika::Client, #[content] context: String, library: bool, 
                     }
                 }
             } else {
-                ScrollView(scroll_to: app.chat.last_id, scroll_key: app.chat.scroll_tick, anchor: 1) {
+                // The welcome page has no transcript scroll view yet. Open a restored
+                // conversation at its latest reply even on the very first mount.
+                ScrollView(open_center: if page { 1.0 } else { 0.0 }, scroll_to: app.chat.last_id, scroll_key: app.chat.scroll_tick, anchor: 1) {
                     Column(gap: 12, padding: 16, align: leading) {
                         // This inset scrolls away with the first message beneath the floating controls.
                         Canvas(height: if page { 32 } else { 26 })
                         if app.chat.empty {
                             Text(content: tr! { "zh-Hans" => "想找什么番？", "en" => "What would you like to watch?" }, style: title3)
-                            Button(id: suggest_match, label: tr! { "zh-Hans" => "看看哪些文件还没匹配", "en" => "Find unmatched files" }, prominence: plain) => draft.prompt.set("帮我看看媒体库里哪些文件还没匹配，先给我看候选。")
+                            Button(id: suggest_match, variant: chat_action, label: tr! { "zh-Hans" => "看看哪些文件还没匹配", "en" => "Find unmatched files" }, prominence: plain) => draft.prompt.set("帮我看看媒体库里哪些文件还没匹配，先给我看候选。")
                         }
-                        ForEach(items: app.chat.lines, key: id) |line| {
+                        ForEach(items: app.chat.groups, key: id) |group| {
                             Column(gap: 0, align: leading) {
-                                match line.kind {
-                                    ChatRole::User => { user_message(words: line.text) }
-                                    ChatRole::Assistant => {
-                                        document(blocks: line.blocks, reading: true)
+                                if group.thinking {
+                                    if group.activity != ChatActivity::Idle && !app.preferences.reduce_motion {
+                                        Watch(value: group.activity) => draft.dot_phase.set(0)
+                                        Timer(interval: 0.4) => draft.dot_phase.set(if draft.dot_phase == 0 { 1 } else if draft.dot_phase == 1 { 2 } else { 0 })
                                     }
-                                    ChatRole::Reasoning => {
-                                        Disclosure(id: chat_reasoning, label: tr! { "zh-Hans" => "思考过程", "en" => "Thinking" }, open: line.expanded) {
-                                            document(blocks: line.blocks, reading: true)
-                                        } => app.chat_set_reasoning_open(line.id, line.expanded)
-                                    }
-                                    _ => {
-                                        Column(gap: 3, align: leading) {
-                                            Text(content: line.title, style: caption2, emphasis: secondary)
-                                            if line.text != "" { Text(content: line.text, style: body, selectable: true) }
-                                        }
-                                    }
+                                    Disclosure(id: chat_reasoning, label: tr! {
+                                        "zh-Hans" => "{activity}{dots, plural, =0 {.} =1 {..} =2 {...} other {}}",
+                                        "en" => "{activity}{dots, plural, =0 {.} one {..} =2 {...} other {}}";
+                                        activity: group.activity, dots: if group.activity == ChatActivity::Idle { 3 } else if app.preferences.reduce_motion { 2 } else { draft.dot_phase }
+                                    }, open: group.expanded) {
+                                        chat_lines(lines: group.lines)
+                                    } => app.chat_set_reasoning_open(group.id, group.expanded)
+                                } else {
+                                    chat_lines(lines: group.lines)
                                 }
-                                if line.id == app.chat.last_id {
+                                if group.id == app.chat.last_id {
                                     Canvas(height: if app.chat.approval { 252.0 } else { 92.0 })
                                 }
                             }
                         }
                     }
                 }
-                Column(gap: 0, padding_x: 12, padding_y: 10) {
+                Column(gap: 0, padding_x: if page { 16 } else { 12 }, padding_y: 10) {
                     chat_dock(app: app, context: context, library: library)
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn chat_lines(lines: Vec<ChatLine>) -> impl View {
+    ui! {
+        Column(gap: 8, align: leading) {
+            ForEach(items: lines, key: id) |line| {
+                match line.kind {
+                    ChatRole::User => { user_message(words: line.text) }
+                    ChatRole::Assistant => { document(blocks: line.blocks, reading: true) }
+                    ChatRole::Reasoning => { document(blocks: line.blocks, reading: true) }
+                    _ => {
+                        Column(gap: 3, align: leading) {
+                            Text(content: line.title, style: caption2, emphasis: secondary)
+                            if line.text != "" { Text(content: line.text, style: body, selectable: true) }
+                        }
+                    }
                 }
             }
         }
@@ -202,8 +342,8 @@ pub fn chat_dock(app: erika::Client, #[content] context: String, library: bool, 
                             Column(gap: 4, padding_x: 14, align: leading) {
                                 Stack(height: 72) { ScrollView { Text(content: app.chat.approval_text, style: code, selectable: true) } }
                                 Row(gap: 8) {
-                                    Button(id: approve, label: tr! { "zh-Hans" => "允许这一次", "en" => "Allow once" }) => app.chat_approve(true)
-                                    Button(id: decline, label: tr! { "zh-Hans" => "拒绝", "en" => "Decline" }) => app.chat_approve(false)
+                                    Button(id: approve, variant: chat_action, label: tr! { "zh-Hans" => "允许这一次", "en" => "Allow once" }) => app.chat_approve(true)
+                                    Button(id: decline, variant: chat_action, label: tr! { "zh-Hans" => "拒绝", "en" => "Decline" }) => app.chat_approve(false)
                                 }
                             }
                         }
@@ -214,7 +354,7 @@ pub fn chat_dock(app: erika::Client, #[content] context: String, library: bool, 
                             Row(gap: 8, align: center) {
                                 TextInput(id: chat_prompt, label: tr! { "zh-Hans" => "消息", "en" => "Message" }, label_hidden: true, prompt: tr! { "zh-Hans" => "问问 Erika…", "en" => "Ask Erika…" }, value: draft.prompt, clear_key: app.chat.sent) => app.chat_ask(draft.prompt, if library { "媒体库" } else { context })
                                 if app.chat.busy {
-                                    Button(id: chat_stop, label: tr! { "zh-Hans" => "停止", "en" => "Stop" }) => app.chat_cancel()
+                                    Button(id: chat_stop, variant: chat_action, label: tr! { "zh-Hans" => "停止", "en" => "Stop" }) => app.chat_cancel()
                                 } else {
                                     Button(id: chat_send, label: tr! { "zh-Hans" => "发送", "en" => "Send" }, enabled: draft.prompt != "", prominence: prominent) => app.chat_ask(draft.prompt, if library { "媒体库" } else { context })
                                 }

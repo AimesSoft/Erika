@@ -1160,12 +1160,35 @@ pub mod erika {
     pub struct ChatLine {
         pub id: i64,
         pub kind: ChatRole,
-        pub expanded: bool,
         pub blocks: Vec<DocBlock>,
         #[content]
         pub title: String,
         #[content]
         pub text: String,
+    }
+    #[value]
+    pub enum ChatActivity {
+        #[label(tr! { "zh-Hans" => "思考过程", "en" => "Thinking" })]
+        Idle,
+        #[label(tr! { "zh-Hans" => "思考中", "en" => "Thinking" })]
+        Thinking,
+        #[label(tr! { "zh-Hans" => "联网搜索中", "en" => "Searching the web" })]
+        Searching,
+        #[label(tr! { "zh-Hans" => "阅读网页中", "en" => "Reading a web page" })]
+        Reading,
+        #[label(tr! { "zh-Hans" => "页内查找中", "en" => "Searching the page" })]
+        Finding,
+        #[label(tr! { "zh-Hans" => "执行工具中", "en" => "Running a tool" })]
+        Running,
+    }
+    /// One visible chat row. Consecutive reasoning and tool events share a disclosure.
+    #[value]
+    pub struct ChatGroup {
+        pub id: i64,
+        pub thinking: bool,
+        pub expanded: bool,
+        pub activity: ChatActivity,
+        pub lines: Vec<ChatLine>,
     }
     #[value]
     pub struct ChatThread {
@@ -1175,9 +1198,33 @@ pub mod erika {
         pub updated: i64,
     }
     #[value]
+    pub enum ChatDay {
+        #[label(tr! { "zh-Hans" => "今天", "en" => "Today" })]
+        Today,
+        #[label(tr! { "zh-Hans" => "昨天", "en" => "Yesterday" })]
+        Yesterday,
+        #[label(tr! { "zh-Hans" => "{day, date, y年M月d日}", "en" => "{day, date, MMM d, y}" })]
+        Date { day: CalendarDate },
+    }
+    #[value]
+    pub struct ChatHistoryRow {
+        pub id: String,
+        #[content]
+        pub title: String,
+        pub day: ChatDay,
+        pub starts_day: bool,
+    }
+    #[value]
+    pub struct ChatHistory {
+        pub rows: Vec<ChatHistoryRow>,
+        pub empty: bool,
+    }
+    #[value]
     pub struct ChatState {
         pub threads: Vec<ChatThread>,
         pub thread_id: String,
+        pub history_revision: i64,
+        pub opened: i64,
         pub enabled: bool,
         #[content]
         pub endpoint: String,
@@ -1189,7 +1236,7 @@ pub mod erika {
         pub busy: bool,
         pub chatting: bool,
         pub empty: bool,
-        pub lines: Vec<ChatLine>,
+        pub groups: Vec<ChatGroup>,
         pub last_id: i64,
         pub scroll_tick: i64,
         pub sent: i64,
@@ -1384,6 +1431,8 @@ pub mod erika {
         fn chat_approve(&mut self, allow: bool) -> Result<(), CommandError>;
         fn chat_new_chat(&mut self) -> Result<(), CommandError>;
         fn chat_open_thread(&mut self, id: String) -> Result<(), CommandError>;
+        fn chat_rename_thread(&mut self, id: String, title: String) -> Result<(), CommandError>;
+        fn chat_delete_thread(&mut self, id: String) -> Result<(), CommandError>;
         fn chat_set_reasoning_open(&mut self, id: i64, expanded: bool) -> Result<(), CommandError>;
 
         /// Browser executor metadata and observations; business state stays in the host.
@@ -1775,6 +1824,7 @@ pub mod erika {
 
     #[queries]
     pub trait Queries {
+        fn chat_history(&self, text: String, recent: bool, revision: i64, answer: Answer<ChatHistory>);
         #[reads(features)]
         fn search_actions(&self, text: String, answer: Answer<SearchActions>);
         #[reads(features)]

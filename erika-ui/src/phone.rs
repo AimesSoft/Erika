@@ -118,7 +118,7 @@ pub fn phone_shell(
                 }
             }
             if app.chat.enabled {
-                Tab(value: MainPage::Assistant, label: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "sparkles") {
+                Tab(value: MainPage::Assistant, label: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "erika-ui/assets/assistant.svg") {
                     if draft.assistant_context == "" { assistant_chat(app: app, context: draft.assistant_context, library: false, page: true) }
                 }
             }
