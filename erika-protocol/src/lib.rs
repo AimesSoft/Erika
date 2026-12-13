@@ -233,6 +233,8 @@ pub mod erika {
         pub downloads: bool,
         /// Plugins run; they are Erika's own, not a module.
         pub plugins: bool,
+        /// Built-in assistant; Erika runs it itself, not a module.
+        pub assistant: bool,
     }
     /// The individual setting shown in search, localized by the interface.
     #[value]
@@ -311,6 +313,8 @@ pub mod erika {
         EnableDownloads,
         #[label(tr! { "zh-Hans" => "启用插件", "en" => "Enable Plugins" })]
         EnablePlugins,
+        #[label(tr! { "zh-Hans" => "启用助手", "en" => "Enable Assistant" })]
+        EnableAssistant,
         #[label(tr! { "zh-Hans" => "插件市场与已安装插件", "en" => "Plugin Marketplace and Installed Plugins" })]
         Plugins,
         #[label(tr! { "zh-Hans" => "快捷键", "en" => "Keyboard Shortcuts" })]
@@ -598,6 +602,8 @@ pub mod erika {
         Downloads,
         #[label(tr! { "zh-Hans" => "插件", "en" => "Plugins" })]
         Plugins,
+        #[label(tr! { "zh-Hans" => "助手", "en" => "Assistant" })]
+        Assistant,
     }
     #[value]
     pub struct OnboardingModule {
@@ -1225,6 +1231,8 @@ pub mod erika {
         pub thread_id: String,
         pub history_revision: i64,
         pub opened: i64,
+        /// Whether this build includes the built-in assistant.
+        pub available: bool,
         pub enabled: bool,
         #[content]
         pub endpoint: String,

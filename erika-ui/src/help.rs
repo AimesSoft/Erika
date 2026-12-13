@@ -152,6 +152,18 @@ pub fn help_dialog(app: erika::Client) -> impl View {
                                 }
                             }
                         }
+                        if app.chat.enabled {
+                            Row(gap: 12, align: top) {
+                                help_icon(feature: HelpTopic::Assistant)
+                                Row(gap: 0) {
+                                    Column(gap: 3) {
+                                        Text(content: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, style: headline)
+                                        Text(content: tr! { "zh-Hans" => "在侧栏或播放、详情与媒体库界面随时向内置助手提问。", "en" => "Ask the built-in assistant from the sidebar or directly from the player, show details and library." }, emphasis: secondary, lines: 4)
+                                    }
+                                    Spacer
+                                }
+                            }
+                        }
                     }
                 }
                 Row(gap: 12, align: center) {
@@ -175,6 +187,7 @@ pub enum HelpTopic {
     Sync,
     Downloads,
     Plugins,
+    Assistant,
 }
 
 /// A topic's symbol on the neutral tile of 「设置 › 可选功能」.
@@ -195,6 +208,7 @@ pub fn help_icon(feature: HelpTopic) -> impl View {
                 HelpTopic::Sync => { Label(title: tr! { "zh-Hans" => "账号同步", "en" => "Account Sync" }, icon: "arrow.triangle.2.circlepath", style: body, display: icon) }
                 HelpTopic::Downloads => { Label(title: tr! { "zh-Hans" => "下载", "en" => "Downloads" }, icon: "arrow.down.circle", style: body, display: icon) }
                 HelpTopic::Plugins => { Label(title: tr! { "zh-Hans" => "插件", "en" => "Plugins" }, icon: "puzzlepiece.extension", style: body, display: icon) }
+                HelpTopic::Assistant => { Label(title: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "erika-ui/assets/assistant.svg", style: body, display: icon) }
             }
         }
     }

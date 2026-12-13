@@ -27,7 +27,7 @@ pub fn tv_shell(
     ui! {
         Stack(variant: app_background, align: top_leading) {
             // Pure playback (design 10.2): no pages, so no tabs.
-            if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) {
+            if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
                 Stack(enabled: !app.link_prompt) {
                     tv_pure(app: app, windows: windows)
                 }

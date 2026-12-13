@@ -23,6 +23,9 @@ pub const ALL_MODULES: &[&str] = &[
     "downloads",
     // Not a module: Erika runs the plugins itself.
     "plugins",
+    // Built-in assistant: available only when built with `bern-agent`.
+    #[cfg(feature = "bern-agent")]
+    "assistant",
 ];
 
 /// Whether a plugin turned the downloader on where Erika hides it.
@@ -63,6 +66,7 @@ pub fn feature_module(id: &str) -> FeatureModule {
         "sources" => FeatureModule::Sources,
         "remote" => FeatureModule::Remote,
         "plugins" => FeatureModule::Plugins,
+        "assistant" => FeatureModule::Assistant,
         _ => FeatureModule::Downloads,
     }
 }
@@ -131,6 +135,7 @@ pub fn feature_selection(enabled: &[String]) -> FeatureSelection {
             && !downloader_hidden()
             && enabled.iter().any(|id| id == "downloads"),
         plugins: enabled.iter().any(|id| id == "plugins"),
+        assistant: cfg!(feature = "bern-agent") && enabled.iter().any(|id| id == "assistant"),
     }
 }
 
@@ -138,8 +143,8 @@ pub fn feature_selection(enabled: &[String]) -> FeatureSelection {
 /// module also supplies library details, even when New Shows is off.
 pub(crate) fn runtime_modules(selected: &[String]) -> Vec<String> {
     let mut enabled = selected.to_vec();
-    // Erika runs the plugins; no module stands for them.
-    enabled.retain(|id| id != "plugins");
+    // Erika runs plugins and the assistant itself; no module stands for them.
+    enabled.retain(|id| id != "plugins" && id != "assistant");
     if downloader_hidden() {
         enabled.retain(|id| id != "downloads");
     }
@@ -226,9 +231,14 @@ impl ErikaEngine {
         #[cfg(feature = "bern-module-account")]
         let account_was_enabled = self.state.features.account;
         let plugins_were_running = self.state.features.plugins;
+        let assistant_was_enabled = self.state.features.assistant;
         self.state.features = feature_selection(selected);
+        self.state.chat.enabled = self.state.features.assistant;
         if plugins_were_running != self.state.features.plugins {
             self.set_plugins_running(self.state.features.plugins);
+        }
+        if assistant_was_enabled != self.state.features.assistant {
+            self.set_assistant_enabled(self.state.features.assistant);
         }
         #[cfg(feature = "bern-module-account")]
         if account_was_enabled != self.state.features.account {
@@ -257,6 +267,13 @@ impl erika::Queries for ErikaEngine {
         _revision: i64,
         answer: Answer<erika::ChatHistory>,
     ) {
+        if !self.state.chat.enabled {
+            answer.ok(erika::ChatHistory {
+                rows: Vec::new(),
+                empty: true,
+            });
+            return;
+        }
         answer.ok(crate::assistant::history_rows(&self.state.chat, &text, recent));
     }
 
@@ -450,17 +467,19 @@ mod tests {
     use super::*;
     use erika::{Commands, Engine};
 
-    /// An engine with plugins turned off: the modules' callbacks then
-    /// decide the whole choice.
+    /// An engine with Erika's own non-module features turned off: the modules'
+    /// callbacks then decide the whole choice.
     fn without_plugins() -> ErikaEngine {
         let mut engine = ErikaEngine::default();
         engine.set_module("plugins".into(), false).unwrap();
+        #[cfg(feature = "bern-agent")]
+        engine.set_module("assistant".into(), false).unwrap();
         engine
     }
 
     #[test]
     fn plugins_are_a_choice_no_module_reports() {
-        let mut engine = ErikaEngine::default();
+        let mut engine = without_plugins();
         engine.set_module("plugins".into(), true).unwrap();
         assert!(engine.state.features.plugins);
         // Erika runs them: no module starts for them, and the modules'
@@ -477,6 +496,33 @@ mod tests {
         assert_eq!(engine.state.preset, OnboardingPreset::Custom);
         engine.set_module("plugins".into(), false).unwrap();
         assert!(!engine.state.features.plugins);
+        assert_eq!(engine.state.preset, OnboardingPreset::Pure);
+    }
+
+    #[cfg(feature = "bern-agent")]
+    #[test]
+    fn assistant_is_a_choice_no_module_reports() {
+        let mut engine = without_plugins();
+        assert!(!engine.state.features.assistant);
+        assert!(!engine.state.chat.enabled);
+        assert!(engine.assistant_ask("hello".into(), String::new()).is_err());
+        engine.set_module("assistant".into(), true).unwrap();
+        assert!(engine.state.features.assistant);
+        assert!(engine.state.chat.enabled);
+        assert!(
+            !engine
+                .initial_modules()
+                .unwrap()
+                .iter()
+                .any(|id| id == "assistant")
+        );
+        engine.modules_changed(&[]);
+        assert!(engine.state.features.assistant);
+        assert!(engine.state.chat.enabled);
+        assert_eq!(engine.state.preset, OnboardingPreset::Custom);
+        engine.set_module("assistant".into(), false).unwrap();
+        assert!(!engine.state.features.assistant);
+        assert!(!engine.state.chat.enabled);
         assert_eq!(engine.state.preset, OnboardingPreset::Pure);
     }
 

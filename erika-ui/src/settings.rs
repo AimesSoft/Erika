@@ -1016,6 +1016,22 @@ pub fn settings_optional(app: erika::Client) -> impl View {
                     Spacer
                     Switch(id: feature_plugins, label: tr! { "zh-Hans" => "插件", "en" => "Plugins" }, checked: app.features.plugins, style: switch, label_hidden: true) => app.set_module("plugins", app.features.plugins)
                 }
+                if app.chat.available {
+                Row(gap: 12, align: center) {
+                    Stack(width: 28, height: 28) {
+                        Canvas {
+                            Shape(kind: rounded, corner: 7, fill: fill.strong)
+                        }
+                        Label(title: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "erika-ui/assets/assistant.svg", style: body, display: icon)
+                    }
+                    Column(gap: 1) {
+                        Text(content: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, style: body)
+                        Text(content: tr! { "zh-Hans" => "内置对话与快捷提问", "en" => "Built-in chat and quick questions" }, style: caption, emphasis: secondary)
+                    }
+                    Spacer
+                    Switch(id: feature_assistant, label: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, checked: app.features.assistant, style: switch, label_hidden: true) => app.set_module("assistant", app.features.assistant)
+                }
+                }
             }
         }
     }

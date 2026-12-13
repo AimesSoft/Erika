@@ -197,7 +197,14 @@ struct WelcomePreferences {
 fn parse_welcome_preferences(text: &str) -> Option<WelcomePreferences> {
     let mut lines = text.lines();
     let version = lines.next()?;
-    if !["erika-welcome-1", "erika-welcome-2", "erika-welcome-3"].contains(&version) {
+    if ![
+        "erika-welcome-1",
+        "erika-welcome-2",
+        "erika-welcome-3",
+        "erika-welcome-4",
+    ]
+    .contains(&version)
+    {
         return None;
     }
     let saved = lines.next()?;
@@ -216,8 +223,15 @@ fn parse_welcome_preferences(text: &str) -> Option<WelcomePreferences> {
         modules.insert(0, "account".into());
     }
     // Plugins became a choice in v3; before, they always ran.
-    if version != "erika-welcome-3" {
+    if matches!(version, "erika-welcome-1" | "erika-welcome-2") {
         modules.push("plugins".into());
+    }
+    // The assistant became a choice in v4; before, it was always enabled when built.
+    if version != "erika-welcome-4"
+        && cfg!(feature = "bern-agent")
+        && !modules.iter().any(|id| id == "assistant")
+    {
+        modules.push("assistant".into());
     }
     let accent = match lines.next() {
         Some("Ultramarine") => Accent::Ultramarine,
@@ -243,7 +257,7 @@ fn welcome_preferences_text(
     appearance: &Appearance,
 ) -> String {
     format!(
-        "erika-welcome-3\n{}\n{accent:?}\n{appearance:?}\n",
+        "erika-welcome-4\n{}\n{accent:?}\n{appearance:?}\n",
         modules.join(",")
     )
 }
@@ -269,11 +283,22 @@ mod persistence_tests {
 
     #[test]
     fn old_pure_mode_has_no_account_and_old_nonpure_retains_it() {
-        // Plugins always ran before they became a choice: they still do.
+        // Plugins always ran before v3, and the assistant before v4.
         let pure = parse_welcome_preferences("erika-welcome-1\n\nCrimson\nSystem\n").unwrap();
-        assert_eq!(pure.modules, ["plugins"]);
-        let pure = parse_welcome_preferences("erika-welcome-3\n\nCrimson\nSystem\n").unwrap();
-        assert!(pure.modules.is_empty());
+        let mut expected_v1 = vec!["plugins"];
+        if cfg!(feature = "bern-agent") {
+            expected_v1.push("assistant");
+        }
+        assert_eq!(pure.modules, expected_v1);
+        let pure_v3 = parse_welcome_preferences("erika-welcome-3\n\nCrimson\nSystem\n").unwrap();
+        let expected_v3: Vec<&str> = if cfg!(feature = "bern-agent") {
+            vec!["assistant"]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(pure_v3.modules, expected_v3);
+        let pure_v4 = parse_welcome_preferences("erika-welcome-4\n\nCrimson\nSystem\n").unwrap();
+        assert!(pure_v4.modules.is_empty());
         let old = parse_welcome_preferences(
             "erika-welcome-1\ndan m aku,danmaku,library,anime\nNeon\nDark\n",
         )

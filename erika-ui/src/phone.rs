@@ -95,7 +95,7 @@ pub fn phone_shell(
                 }
             }
         // Pure playback (design 10.2): no pages, so no tab bar.
-        } else if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) {
+        } else if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
             phone_pure(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
         } else {
         Tabs(id: tabs, selection: draft.page) {

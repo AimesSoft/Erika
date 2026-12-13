@@ -828,6 +828,7 @@ pub fn main_window(
     ui! {
         Stack(variant: app_window, reduce_motion: app.preferences.reduce_motion) {
             Watch(value: draft.page) => draft.assistant_context.set("")
+            Watch(value: app.chat.enabled) => draft.assistant_context.set("")
             Timer(interval: 0.25, enabled: app.playing || app.player.loading.active) => app.player_tick()
             // Expire transient toasts once their display duration ends so
             // newly mounted windows/overlays never replay stale notices.
@@ -897,7 +898,7 @@ pub fn main_shell(
             Layout(size: expanded) {
             // Pure playback (design 10.2): no module adds pages, so no
             // sidebar; the window is the empty frame.
-            if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) {
+            if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
                 pure_window(app: app, windows: windows)
             } else {
             // A show's details cover the whole window, sidebar included, as

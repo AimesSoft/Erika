@@ -9,6 +9,7 @@ pub(super) fn initial() -> ChatState {
         thread_id: String::new(),
         history_revision: 0,
         opened: 0,
+        available: cfg!(feature = "bern-agent"),
         enabled: cfg!(feature = "bern-agent"),
         endpoint: String::new(),
         model: String::new(),
@@ -53,6 +54,7 @@ mod inactive {
         Err(CommandError::new("disabled", "Assistant unavailable"))
     }
     impl ErikaEngine {
+        pub(crate) fn set_assistant_enabled(&mut self, _enabled: bool) {}
         pub(crate) fn assistant_save(
             &mut self,
             _endpoint: String,
@@ -1048,7 +1050,25 @@ mod active {
                 }
             }
         }
+        pub(crate) fn set_assistant_enabled(&mut self, enabled: bool) {
+            if enabled {
+                self.restore_chat_history();
+                self.refresh_profile();
+                return;
+            }
+            self.stop_chat();
+            self.chat.events.lock().unwrap().clear();
+            if self.state.chat.busy || self.state.chat.chatting || self.state.chat.approval {
+                self.finish();
+            }
+            self.chat.needs_save = false;
+            self.state.chat.notice.clear();
+        }
         pub(crate) fn chat_wake(&mut self) {
+            if !self.state.chat.enabled {
+                self.chat.events.lock().unwrap().clear();
+                return;
+            }
             if self.state.chat.endpoint.is_empty() {
                 self.refresh_profile();
             }
@@ -1115,7 +1135,15 @@ mod active {
                 },
             )
         }
+        fn require_enabled(&self) -> Result<(), CommandError> {
+            if self.state.chat.enabled {
+                Ok(())
+            } else {
+                Err(CommandError::new("disabled", "助手已关闭"))
+            }
+        }
         fn available(&self) -> Result<(), CommandError> {
+            self.require_enabled()?;
             if self.state.chat.busy {
                 Err(CommandError::new("busy", "请先停止当前任务"))
             } else {
@@ -1137,6 +1165,7 @@ mod active {
             result
         }
         pub(crate) fn assistant_cancel(&mut self) -> Result<(), CommandError> {
+            self.require_enabled()?;
             self.stop_chat();
             Ok(())
         }
@@ -1167,6 +1196,7 @@ mod active {
             self.delete_key()
         }
         pub(crate) fn assistant_approve(&mut self, allow: bool) -> Result<(), CommandError> {
+            self.require_enabled()?;
             self.respond(allow)
         }
         pub(crate) fn assistant_set_reasoning_open(
@@ -1174,6 +1204,7 @@ mod active {
             id: i64,
             expanded: bool,
         ) -> Result<(), CommandError> {
+            self.require_enabled()?;
             let row = self
                 .state
                 .chat

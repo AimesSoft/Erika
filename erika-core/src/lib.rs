@@ -310,8 +310,6 @@ impl Default for ErikaEngine {
                 keys_changed: false,
             },
         };
-        #[cfg(feature = "bern-agent")]
-        engine.restore_chat_history();
         engine.restore_welcome_preferences();
         engine.restore_playback_preferences();
         engine.restore_shortcuts();
@@ -329,6 +327,11 @@ impl Default for ErikaEngine {
             engine.state.features = settings::feature_selection(enabled);
             engine.state.module_count = settings::module_count(enabled);
             engine.state.preset = settings::preset_of(enabled);
+        }
+        engine.state.chat.enabled = engine.state.features.assistant;
+        #[cfg(feature = "bern-agent")]
+        if engine.state.chat.enabled {
+            engine.restore_chat_history();
         }
         engine.show_speeds();
         engine.init_enhancements();
@@ -1631,10 +1634,13 @@ impl erika::Engine for ErikaEngine {
             // must not turn the user's New Shows switch back on.
             return;
         }
-        // The modules say nothing of the plugins, which Erika runs itself.
+        // The modules say nothing of features Erika runs itself.
         let mut enabled = enabled.to_vec();
         if self.state.features.plugins {
             enabled.push("plugins".into());
+        }
+        if self.state.features.assistant {
+            enabled.push("assistant".into());
         }
         self.publish_feature_selection(&enabled);
         if let Err(error) = self.save_welcome_preferences() {

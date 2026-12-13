@@ -284,6 +284,13 @@ pub(crate) fn settings(text: &str, features: &FeatureSelection) -> Vec<SettingRe
             true,
         ),
         (
+            I::EnableAssistant,
+            P::Optional,
+            "启用助手 enable assistant",
+            "ai 对话 聊天 问答 扩展 chat extensions",
+            cfg!(feature = "bern-agent"),
+        ),
+        (
             I::Plugins,
             P::Plugins,
             "插件市场与已安装插件 plugin marketplace installed plugins",

@@ -12,7 +12,7 @@ pub fn feature_preview_window(features: FeatureSelection, revision: i64, width: 
             Canvas {
                 Shape(kind: rounded, corner: large, stroke: control.border, stroke_width: 0.5)
             }
-            if (build.modules.anime && features.anime) || (build.modules.library && features.library) || (build.modules.downloads && features.downloads) {
+            if (build.modules.anime && features.anime) || (build.modules.library && features.library) || (build.modules.downloads && features.downloads) || features.assistant {
                 Row(gap: 0, height: 188, align: top, appear: feature_preview_in, disappear: fade) {
                     Stack(width: 72, height: 188, align: top_leading) {
                         Canvas {
@@ -47,6 +47,18 @@ pub fn feature_preview_window(features: FeatureSelection, revision: i64, width: 
                             }
                             if (build.modules.downloads && features.downloads) {
                                 Label(title: tr! { "zh-Hans" => "下载", "en" => "Downloads" }, icon: "arrow.down.circle", style: subheadline, appear: feature_preview_item_in, disappear: fade)
+                            }
+                            if features.assistant && !(build.modules.anime && features.anime) && !(build.modules.library && features.library) && !(build.modules.downloads && features.downloads) {
+                                Stack(align: leading, appear: feature_preview_item_in, disappear: fade) {
+                                    // `--tonal`: the accent at 26 % over the card.
+                                    Canvas { Shape(kind: rounded, corner: 5, fill: accent, opacity: 0.26) }
+                                    Row(gap: 0, padding_x: 5, height: 16) {
+                                        Label(title: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "erika-ui/assets/assistant.svg", style: subheadline)
+                                        Spacer
+                                    }
+                                }
+                            } else if features.assistant {
+                                Label(title: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "erika-ui/assets/assistant.svg", style: subheadline, appear: feature_preview_item_in, disappear: fade)
                             }
                         }
                         Positioned(x: 7, y: 161, width: 58, height: 16) {
