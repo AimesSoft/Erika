@@ -190,7 +190,7 @@ impl AnimeEngine {
                 comments_source: String::new(),
                 comments_error: String::new(),
                 my_score: Score::Unrated,
-                can_rate: accounts.signed_in(),
+                can_rate: false,
                 fine_scores: accounts.bangumi,
                 can_review: false,
                 sync_targets: SyncTargets::Local,

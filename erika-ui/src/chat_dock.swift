@@ -28,6 +28,7 @@ struct DockNativeView: View {
     let props: DockNativeProps
     let actions: DockNativeActions
     let theme: BernNativeTheme
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -51,8 +52,14 @@ struct DockNativeView: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 10) {
-                    TextField(props.messageLabel, text: Binding(get: { props.message }, set: { actions.setMessage($0) }))
+                    TextField(
+                        "",
+                        text: Binding(get: { props.message }, set: { actions.setMessage($0) }),
+                        prompt: Text(verbatim: props.messageLabel)
+                            .foregroundStyle(scheme == .dark ? Color.white.opacity(0.66) : Color.secondary)
+                    )
                         .textFieldStyle(.plain)
+                        .foregroundStyle(scheme == .dark ? Color.white : Color.primary)
                         .onSubmit { if !props.busy && !props.message.isEmpty { actions.send() } }
                     Button(action: { if props.busy { actions.stop() } else { actions.send() } }) {
                         Image(systemName: props.busy ? "stop.fill" : "arrow.up")

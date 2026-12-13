@@ -441,9 +441,15 @@ impl AnimeEngine {
         }
         .map_err(|e| CommandError::new("mapping_required", e))?;
         if intent.only_bangumi() && targets.is_empty() {
+            if !self.accounts.bangumi || self.account_session(Provider::Bangumi).is_none() {
+                return Err(CommandError::new(
+                    "bangumi_required",
+                    "请先登录 Bangumi 账号",
+                ));
+            }
             return Err(CommandError::new(
-                "bangumi_required",
-                "请先登录 Bangumi 并确认此作品或季的对应条目",
+                "bangumi_mapping_required",
+                "当前作品或季尚未关联 Bangumi 条目；请先关联 Bangumi 条目，或使用 erika.bangumi_search 与 erika.bangumi_update_collection 直接操作 Bangumi",
             ));
         }
         let edit = match &intent {

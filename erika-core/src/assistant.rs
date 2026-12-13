@@ -121,46 +121,79 @@ mod active {
         ChatActivity, ChatGroup, ChatLine, ChatRole, ChatState, ChatThread,
     };
     use std::sync::Arc;
-    const TOOLS: &[&str] = &[
-        "help",
-        "anime.search",
-        "library.browse",
-        "library.catalog_files",
-        "library.catalog_inspect",
-        "library.catalog_media",
-        "library.catalog_children",
-        "library.catalog_search",
-        "library.catalog_job",
-        "library.catalog_receipt",
-        "library.catalog_resolve",
-        "library.catalog_fetch",
-        "library.catalog_bind",
-        "library.catalog_bind_danmaku",
-        "library.catalog_map_provider",
-        "library.catalog_undo",
+    /// Commands the built-in assistant must never see or execute:
+    /// - its own settings, history, recursion and approval controls;
+    /// - plaintext credential / passphrase submission;
+    /// - internal bridge dispatchers that would bypass per-command checks.
+    const DENIED_COMMANDS: &[&str] = &[
+        "erika.chat_save",
+        "erika.chat_test",
+        "erika.chat_clear_key",
+        "erika.chat_ask",
+        "erika.chat_cancel",
+        "erika.chat_approve",
+        "erika.chat_new_chat",
+        "erika.chat_open_thread",
+        "erika.chat_rename_thread",
+        "erika.chat_delete_thread",
+        "erika.chat_set_reasoning_open",
+        "erika.chat_history",
+        "erika.sign_in",
+        "erika.submit_account_login",
+        "erika.bangumi_sign_in",
+        "sync.set_webdav",
+        "sync.set_passphrase",
+        "erika.remote_control",
+        "erika.browser_file",
+        "erika.browser_exchange",
     ];
+    fn cli_policy() -> agent::CliPolicy {
+        agent::CliPolicy::allow_all()
+            .deny_many(DENIED_COMMANDS.iter().copied())
+            .deny_state("chat.*")
+    }
+    fn is_denied_command(target: &str) -> bool {
+        target.starts_with("erika.chat_") || DENIED_COMMANDS.contains(&target)
+    }
+    /// Operations that write/overwrite remote cloud data, change remote account
+    /// state, delete downloaded files, or install/uninstall external plugins.
+    /// Everything else inside the sandboxed app runs automatically.
+    fn is_cloud_overwrite_command(target: &str) -> bool {
+        matches!(
+            target,
+            "erika.bangumi_update_collection"
+                | "erika.bangumi_mark_episodes"
+                | "anime.set_status"
+                | "anime.rate"
+                | "anime.pick_score"
+                | "anime.submit_review"
+                | "anime.mark_episode"
+                | "erika.send_danmaku"
+                | "sync.sync_now"
+                | "sync.clear_webdav"
+                | "sync.import_from"
+                | "erika.sign_out"
+                | "erika.bangumi_sign_out"
+                | "downloads.delete"
+                | "erika.install_plugin"
+                | "erika.import_plugin"
+                | "erika.uninstall_plugin"
+        )
+    }
     fn permission(action: &Action) -> Decision {
         match action {
             Action::WebSearch { source, .. } if source == "DeepSeek" => Decision::Allow,
             Action::Command {
-                target,
-                read_only,
-                params,
-                ..
-            } if TOOLS.contains(&target.as_str()) => {
-                if *read_only
-                    || target == "library.catalog_fetch"
-                    || (target == "library.catalog_resolve" && params["dry_run"] == true)
-                    || (matches!(
-                        target.as_str(),
-                        "library.catalog_bind"
-                            | "library.catalog_bind_danmaku"
-                            | "library.catalog_map_provider"
-                    ) && params["preview"] == true)
-                {
+                target, read_only, ..
+            } => {
+                if is_denied_command(target) {
+                    Decision::Deny
+                } else if *read_only {
                     Decision::Allow
-                } else {
+                } else if is_cloud_overwrite_command(target) {
                     Decision::Ask
+                } else {
+                    Decision::Allow
                 }
             }
             Action::RememberSkill { .. } => Decision::Allow,
@@ -168,10 +201,315 @@ mod active {
             _ => Decision::Deny,
         }
     }
+
+    fn status_display_label(raw: &str) -> &'static str {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "wish" | "want" | "想看" => "想看",
+            "do" | "watching" | "在看" => "在看",
+            "collect" | "watched" | "completed" | "看过" => "看过",
+            "on_hold" | "onhold" | "paused" | "搁置" => "搁置",
+            "dropped" | "抛弃" => "抛弃",
+            _ => "指定状态",
+        }
+    }
+
+    fn truncate_preview(text: &str, max_chars: usize) -> String {
+        let trimmed = text.trim();
+        let mut chars = trimmed.chars();
+        let prefix: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            format!("{prefix}…")
+        } else {
+            prefix
+        }
+    }
+
+    fn describe_command_approval(target: &str, params: &serde_json::Value) -> String {
+        match target {
+            "erika.bangumi_update_collection" => {
+                let subject = params
+                    .get("subject_id")
+                    .and_then(|v| v.as_i64())
+                    .map(|id| format!("（条目 #{id}）"))
+                    .unwrap_or_default();
+                let mut changes = Vec::new();
+                if let Some(status) = params.get("status").and_then(|v| v.as_str()) {
+                    changes.push(format!("状态改为「{}」", status_display_label(status)));
+                }
+                if let Some(score) = params.get("score").and_then(|v| v.as_i64()) {
+                    if score == 0 {
+                        changes.push("清除评分".into());
+                    } else {
+                        changes.push(format!("评分改为 {score} 分"));
+                    }
+                }
+                if let Some(comment) = params.get("comment").and_then(|v| v.as_str()) {
+                    if comment.trim().is_empty() {
+                        changes.push("清空短评".into());
+                    } else {
+                        changes.push(format!("短评改为「{}」", truncate_preview(comment, 40)));
+                    }
+                }
+                if let Some(tags) = params.get("tags").and_then(|v| v.as_str()) {
+                    if tags.trim().is_empty() {
+                        changes.push("清空标签".into());
+                    } else {
+                        changes.push(format!("标签改为「{}」", truncate_preview(tags, 30)));
+                    }
+                }
+                if let Some(private) = params.get("private").and_then(|v| v.as_bool()) {
+                    changes.push(if private { "设为仅自己可见" } else { "设为公开可见" }.into());
+                }
+                if changes.is_empty() {
+                    format!("更新 Bangumi 云端收藏{subject}")
+                } else {
+                    format!("更新 Bangumi 云端收藏{subject}：{}", changes.join("、"))
+                }
+            }
+            "erika.bangumi_mark_episodes" => {
+                let subject = params
+                    .get("subject_id")
+                    .and_then(|v| v.as_i64())
+                    .map(|id| format!("（条目 #{id}）"))
+                    .unwrap_or_default();
+                let count = params
+                    .get("episode_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let watched = params
+                    .get("watched")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let action = if watched { "标记为「已看」" } else { "取消「已看」标记" };
+                if count > 0 {
+                    format!("更新 Bangumi 云端分集进度{subject}：将 {count} 集{action}")
+                } else {
+                    format!("更新 Bangumi 云端分集进度{subject}：{action}")
+                }
+            }
+            "anime.rate" => match params.get("score").and_then(|v| v.as_i64()) {
+                Some(0) => "清除当前作品在 Bangumi 的云端评分".into(),
+                Some(score) => format!("将当前作品在 Bangumi 的云端评分修改为 {score} 分"),
+                None => "修改当前作品在 Bangumi 的云端评分".into(),
+            },
+            "anime.pick_score" => "修改当前作品在 Bangumi 的云端评分".into(),
+            "anime.set_status" => {
+                if let Some(status) = params.get("status").and_then(|v| v.as_str()) {
+                    format!(
+                        "将当前作品的追番状态修改为「{}」并同步到云端账号",
+                        status_display_label(status)
+                    )
+                } else {
+                    "修改当前作品的追番状态并同步到云端账号".into()
+                }
+            }
+            "anime.submit_review" => {
+                if let Some(text) = params.get("text").and_then(|v| v.as_str()) {
+                    if text.trim().is_empty() {
+                        "清空当前作品在 Bangumi 的云端短评".into()
+                    } else {
+                        format!(
+                            "更新当前作品在 Bangumi 的云端短评：「{}」",
+                            truncate_preview(text, 48)
+                        )
+                    }
+                } else {
+                    "更新当前作品在 Bangumi 的云端短评".into()
+                }
+            }
+            "anime.mark_episode" => {
+                let watched = params
+                    .get("watched")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if watched {
+                    "将当前作品的指定剧集标记为「已看」并同步到云端账号".into()
+                } else {
+                    "取消当前作品指定剧集的「已看」标记并同步到云端账号".into()
+                }
+            }
+            "erika.send_danmaku" => {
+                if let Some(text) = params
+                    .get("text")
+                    .or_else(|| params.get("comment"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    format!("向云端发送一条公开弹幕：「{}」", truncate_preview(text, 40))
+                } else {
+                    "向云端发送一条公开弹幕".into()
+                }
+            }
+            "sync.sync_now" => "立即执行 WebDAV 云同步，可能会上传或覆写云端备份数据".into(),
+            "sync.clear_webdav" => "清除已保存的 WebDAV 云同步配置".into(),
+            "sync.import_from" => "从外部备份文件导入并覆写本地数据".into(),
+            "erika.sign_out" => "退出当前弹弹play 账号".into(),
+            "erika.bangumi_sign_out" => "退出当前 Bangumi 账号".into(),
+            "downloads.delete" => "删除下载任务及对应的本地文件".into(),
+            "erika.install_plugin" => "安装外部插件扩展".into(),
+            "erika.import_plugin" => "从本地包导入外部插件扩展".into(),
+            "erika.uninstall_plugin" => "卸载已安装的插件扩展".into(),
+            _ => "执行可能影响云端或外部数据的操作".into(),
+        }
+    }
+
+    fn describe_approval(action: &Action) -> String {
+        match action {
+            Action::Command { target, params, .. } => describe_command_approval(target, params),
+            Action::RememberSkill { skill } => {
+                format!("保存可复用技巧「{}」", skill.when_to_use)
+            }
+            Action::Plugin { id, operation, .. } => {
+                let verb = match operation.as_str() {
+                    "install" => "安装",
+                    "uninstall" | "remove" => "卸载",
+                    "update" => "更新",
+                    _ => "修改",
+                };
+                format!("{verb}插件「{id}」")
+            }
+            Action::WebSearch { query, .. } => format!("联网搜索「{}」", truncate_preview(query, 40)),
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ApprovalVerdict {
+        need_confirm: bool,
+        text: String,
+    }
+
+    fn parse_approval_review(raw: Option<&str>, fallback: &str) -> ApprovalVerdict {
+        let Some(raw) = raw else {
+            return ApprovalVerdict {
+                need_confirm: true,
+                text: fallback.to_string(),
+            };
+        };
+        let trimmed = raw.trim();
+        let json_slice = match (trimmed.find('{'), trimmed.rfind('}')) {
+            (Some(start), Some(end)) if end > start => &trimmed[start..=end],
+            _ => {
+                return ApprovalVerdict {
+                    need_confirm: true,
+                    text: fallback.to_string(),
+                };
+            }
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(json_slice) else {
+            return ApprovalVerdict {
+                need_confirm: true,
+                text: fallback.to_string(),
+            };
+        };
+        let Some(need_confirm) = value.get("need_confirm").and_then(|v| v.as_bool()) else {
+            return ApprovalVerdict {
+                need_confirm: true,
+                text: fallback.to_string(),
+            };
+        };
+        if !need_confirm {
+            return ApprovalVerdict {
+                need_confirm: false,
+                text: String::new(),
+            };
+        }
+        let looks_like_code = |s: &str| {
+            s.contains('{')
+                || s.contains('}')
+                || s.contains("erika.")
+                || s.contains("anime.")
+                || s.contains("sync.")
+                || s.contains("downloads.")
+        };
+        let summary = value
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !looks_like_code(s))
+            .unwrap_or(fallback);
+        let reason = value
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !looks_like_code(s));
+        let text = match reason {
+            Some(reason) if reason != summary => format!("{summary}\n{reason}"),
+            _ => summary.to_string(),
+        };
+        ApprovalVerdict {
+            need_confirm: true,
+            text,
+        }
+    }
+
+    fn start_approval_review(
+        id: u64,
+        user_prompt: &str,
+        action: &Action,
+        fallback: &str,
+        sink: impl Fn(Update) + Send + Sync + 'static,
+    ) -> Option<agent::RunHandle> {
+        let reviewer = agent::current().ok()?.with_permissions(
+            agent::CliPolicy::allow_only(std::iter::empty::<&str>()),
+            |_: &Action| Decision::Deny,
+        );
+        let action_detail = match action {
+            Action::Command { target, params, .. } => format!(
+                "操作说明：{fallback}\n内部动作参考：{target}（参数：{params}）"
+            ),
+            _ => format!("操作说明：{fallback}"),
+        };
+        let prompt = format!(
+            "你是 Erika 应用的操作确认审核助手。严禁调用任何工具，只输出一个 JSON 对象，不要输出任何额外解释。\n\
+             \n\
+             背景：Erika 是沙箱化应用，普通操作默认自动执行；只有当操作可能覆写或清空云端已有数据（如覆盖 Bangumi 评分/短评、批量改分集、WebDAV 云同步覆写、发公开弹幕）、退出账号、删除本地文件或装卸插件时，才需要判断是否弹窗请用户确认。\n\
+             \n\
+             判断规则：\n\
+             1. 若用户本轮原话已经明确、具体地要求执行该操作，且改动范围完全符合用户意图、没有意外清空/覆写其他云端数据或高风险删除 → need_confirm 设为 false。\n\
+             2. 若可能覆写或清空云端已有重要数据（例如清空短评、覆盖已有备份、批量更改、退出账号、删除文件、装卸插件），或用户本轮并未明确要求执行该云端改动 → need_confirm 设为 true。\n\
+             3. 当 need_confirm 为 true 时，用自然、简洁的简体中文填写 summary（告诉普通用户即将做什么）和 reason（一句话说明风险/覆写影响）。严禁在 summary 或 reason 中出现任何英文命令名（如 erika.xxx / anime.xxx / sync.xxx）或 JSON 花括号。\n\
+             \n\
+             输出格式：\n\
+             {{\"need_confirm\": true或false, \"summary\": \"给用户看的简明中文说明\", \"reason\": \"需要确认的原因，不需要确认时留空\"}}\n\
+             \n\
+             用户本轮原话：{user_prompt}\n\
+             {action_detail}"
+        );
+        let fallback_owned = fallback.to_string();
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent_cb = sent.clone();
+        Some(reviewer.start(prompt, move |event| match event {
+            Event::Completed { text } => {
+                if !sent_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    sink(Update::ApprovalReview {
+                        id,
+                        raw: Some(text),
+                        fallback: fallback_owned.clone(),
+                    });
+                }
+            }
+            Event::Failed { .. } | Event::Cancelled => {
+                if !sent_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    sink(Update::ApprovalReview {
+                        id,
+                        raw: None,
+                        fallback: fallback_owned.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }))
+    }
     use bern::agent::{self, Action, Decision, Draft, Event, KeyChange};
     enum Update {
         Agent(Event),
         Command(String, String),
+        ApprovalReview {
+            id: u64,
+            raw: Option<String>,
+            fallback: String,
+        },
     }
 
     fn start_turn(
@@ -209,9 +547,7 @@ mod active {
                     }
                 });
         }
-        let agent = agent.with_permissions(
-            agent::CliPolicy::allow_only(TOOLS.iter().copied()),
-            move |action: &Action| {
+        let agent = agent.with_permissions(cli_policy(), move |action: &Action| {
                 let decision = permission(action);
                 if decision != Decision::Deny
                     && let Action::Command { target, params, .. } = action
@@ -289,6 +625,8 @@ mod active {
         run: Option<agent::RunHandle>,
         test: Option<agent::Cancel>,
         approval_id: Option<u64>,
+        approval_review: Option<agent::RunHandle>,
+        last_prompt: String,
         reply: Option<LineIndex>,
         reasoning: Option<LineIndex>,
         needs_save: bool,
@@ -412,6 +750,10 @@ mod active {
             }
             self.chat.reply = None;
             self.chat.reasoning = None;
+            self.chat.last_prompt = prompt.to_string();
+            if let Some(review) = self.chat.approval_review.take() {
+                review.cancel();
+            }
             self.chat.run = Some(start_turn(
                 agent,
                 self.chat.session.clone(),
@@ -426,11 +768,17 @@ mod active {
             if let Some(h) = &self.chat.run {
                 h.cancel();
             }
+            if let Some(h) = self.chat.approval_review.take() {
+                h.cancel();
+            }
             if let Some(h) = &self.chat.test {
                 h.cancel();
             }
         }
         pub(super) fn respond(&mut self, allow: bool) -> Result<(), CommandError> {
+            if let Some(h) = self.chat.approval_review.take() {
+                h.cancel();
+            }
             let ok = self
                 .chat
                 .approval_id
@@ -454,6 +802,9 @@ mod active {
             self.state.chat.approval = false;
             self.state.chat.approval_text.clear();
             self.chat.run = None;
+            if let Some(h) = self.chat.approval_review.take() {
+                h.cancel();
+            }
             self.chat.test = None;
             self.chat.approval_id = None;
             self.chat.reply = None;
@@ -562,6 +913,9 @@ mod active {
                 Event::ToolFinished { name, ok } => {
                     self.state.chat.approval = false;
                     self.chat.approval_id = None;
+                    if let Some(h) = self.chat.approval_review.take() {
+                        h.cancel();
+                    }
                     self.activity(ChatActivity::Idle);
                     self.state.chat.notice.clear();
                     if ok && name == "exec_cli" {
@@ -611,21 +965,26 @@ mod active {
                 Event::AwaitingApproval { id, action } => {
                     self.activity(ChatActivity::Idle);
                     self.chat.approval_id = Some(id);
-                    self.state.chat.approval = true;
-                    self.state.chat.approval_text = match action {
-                        Action::Command { target, params, .. } => format!("{target}\n{params}"),
-                        Action::RememberSkill { skill } => format!(
-                            "记住技能 · {}\n{}\n{}",
-                            skill.id, skill.when_to_use, skill.procedure
-                        ),
-                        Action::Plugin {
-                            id,
-                            operation,
-                            details,
-                        } => format!("{operation} · {id}\n{details}"),
-                        Action::WebSearch { source, query } => format!("{source} · {query}"),
-                    };
-                    self.state.chat.notice = "等待确认".into();
+                    if let Some(previous) = self.chat.approval_review.take() {
+                        previous.cancel();
+                    }
+                    let fallback = describe_approval(&action);
+                    if let Some(handle) = start_approval_review(
+                        id,
+                        &self.chat.last_prompt,
+                        &action,
+                        &fallback,
+                        self.sink(),
+                    ) {
+                        self.state.chat.approval = false;
+                        self.state.chat.approval_text.clear();
+                        self.state.chat.notice = "正在评估云端操作风险…".into();
+                        self.chat.approval_review = Some(handle);
+                    } else {
+                        self.state.chat.approval = true;
+                        self.state.chat.approval_text = fallback;
+                        self.state.chat.notice = "等待确认".into();
+                    }
                 }
                 Event::PluginInstallRequested { id } => {
                     self.state.chat.notice = format!("正在检查插件 {id}")
@@ -701,6 +1060,20 @@ mod active {
                         self.line(ChatRole::Tool, name, params);
                         self.activity(ChatActivity::Running);
                         self.state.chat.notice.clear();
+                    }
+                    Update::ApprovalReview { id, raw, fallback } => {
+                        self.chat.approval_review = None;
+                        if self.chat.approval_id != Some(id) {
+                            continue;
+                        }
+                        let verdict = parse_approval_review(raw.as_deref(), &fallback);
+                        if verdict.need_confirm {
+                            self.state.chat.approval = true;
+                            self.state.chat.approval_text = verdict.text;
+                            self.state.chat.notice = "等待确认".into();
+                        } else {
+                            let _ = self.respond(true);
+                        }
                     }
                 }
             }
@@ -856,9 +1229,6 @@ mod active {
                 threads.sort_by_key(|row| std::cmp::Reverse(row.updated));
                 self.state.chat.threads = threads;
                 self.state.chat.history_revision += 1;
-                if let Some(row) = self.state.chat.threads.first() {
-                    self.assistant_open_thread(row.id.clone())?;
-                }
                 Ok(())
             });
             if let Err(e) = result {
@@ -911,6 +1281,7 @@ mod active {
             self.available()?;
             if self.state.chat.thread_id == id {
                 self.state.chat.opened += 1;
+                self.state.chat.scroll_tick += 1;
                 return Ok(());
             }
             self.thread_index(&id)?;
@@ -1014,6 +1385,14 @@ mod active {
             engine.state.chat.thread_id = second.clone();
             engine.line(ChatRole::User, "", "另一段对话");
             engine.save_thread(false).unwrap();
+            let mut restarted = ErikaEngine::default();
+            restarted.restore_chat_history();
+            assert!(restarted.state.chat.empty);
+            assert!(restarted.state.chat.thread_id.is_empty());
+            assert!(restarted.state.chat.groups.is_empty());
+            if bern::storage::application_id().is_some() {
+                assert_eq!(restarted.state.chat.threads.len(), 2);
+            }
             engine.assistant_open_thread(first.clone()).unwrap();
             engine.assistant_delete_thread(second.clone()).unwrap();
             assert!(store::read(&second).is_err());
@@ -1108,6 +1487,40 @@ mod active {
 
         #[test]
         fn chat_permissions_distinguish_preview_commit_and_settings() {
+            use agent::CliTargetKind;
+
+            let policy = cli_policy();
+            assert!(policy.allows_target("help", CliTargetKind::Help));
+            assert!(policy.allows_target("state", CliTargetKind::State));
+            assert!(policy.allows_target("anime.rate", CliTargetKind::EngineCommand));
+            assert!(policy.allows_target("anime.set_status", CliTargetKind::EngineCommand));
+            assert!(policy.allows_target("anime.submit_review", CliTargetKind::EngineCommand));
+            assert!(policy.allows_target("anime.mark_episode", CliTargetKind::EngineCommand));
+            assert!(policy.allows_target("erika.bangumi_search", CliTargetKind::EngineQuery));
+            assert!(policy.allows_target("erika.bangumi_subject", CliTargetKind::EngineQuery));
+            assert!(policy.allows_target(
+                "erika.bangumi_update_collection",
+                CliTargetKind::EngineCommand
+            ));
+            assert!(policy.allows_target(
+                "erika.bangumi_mark_episodes",
+                CliTargetKind::EngineCommand
+            ));
+            assert!(policy.allows_target("media.state", CliTargetKind::MediaCommand));
+            assert!(policy.allows_target("ui.inspect", CliTargetKind::SessionCommand));
+            assert!(policy.allows_target("window.list", CliTargetKind::SessionCommand));
+            assert!(!policy.allows_target("erika.chat_approve", CliTargetKind::EngineCommand));
+            assert!(!policy.allows_target("erika.chat_save", CliTargetKind::EngineCommand));
+            assert!(!policy.allows_target("erika.chat_ask", CliTargetKind::EngineCommand));
+            assert!(!policy.allows_target("erika.chat_history", CliTargetKind::EngineQuery));
+            assert!(!policy.allows_target("erika.sign_in", CliTargetKind::EngineCommand));
+            assert!(!policy.allows_target("erika.bangumi_sign_in", CliTargetKind::EngineCommand));
+            assert!(!policy.allows_target("sync.set_passphrase", CliTargetKind::EngineCommand));
+            assert!(!policy.allows_target("erika.remote_control", CliTargetKind::EngineCommand));
+            assert!(!policy.allows_state_field("chat"));
+            assert!(!policy.allows_state_field("chat.groups"));
+            assert!(policy.allows_state_field("library.sources"));
+
             assert_eq!(
                 permission(&Action::Plugin {
                     id: "example".into(),
@@ -1122,20 +1535,72 @@ mod active {
                 session: None,
                 read_only: false,
             };
+            let query = |target: &str| Action::Command {
+                target: target.into(),
+                params: json!({}),
+                session: None,
+                read_only: true,
+            };
+            assert_eq!(permission(&query("anime.search")), Decision::Allow);
+            assert_eq!(permission(&query("erika.bangumi_search")), Decision::Allow);
+            assert_eq!(permission(&query("erika.bangumi_subject")), Decision::Allow);
+            assert_eq!(permission(&query("state")), Decision::Allow);
+            assert_eq!(permission(&query("erika.chat_history")), Decision::Deny);
+            assert_eq!(permission(&command("media.state", json!({}))), Decision::Allow);
+            assert_eq!(permission(&command("ui.inspect", json!({}))), Decision::Allow);
+            assert_eq!(permission(&command("window.list", json!({}))), Decision::Allow);
             assert_eq!(
-                permission(&command("library.catalog_bind", json!({"preview": true}))),
+                permission(&command("erika.check_bangumi_session", json!({}))),
+                Decision::Allow
+            );
+            assert_eq!(
+                permission(&command("anime.open", json!({"id": "abc"}))),
                 Decision::Allow
             );
             assert_eq!(
                 permission(&command("library.catalog_bind", json!({"preview": false}))),
+                Decision::Allow
+            );
+            assert_eq!(
+                permission(&command("window.screenshot", json!({"output": "/tmp/a.png"}))),
+                Decision::Allow
+            );
+            assert_eq!(
+                permission(&command("anime.rate", json!({"score": 8}))),
                 Decision::Ask
             );
             assert_eq!(
-                permission(&command("library.catalog_resolve", json!({}))),
+                permission(&command("anime.set_status", json!({"status": "Completed"}))),
                 Decision::Ask
             );
             assert_eq!(
-                permission(&command("library.catalog_undo", json!({}))),
+                permission(&command("anime.submit_review", json!({"text": "不错"}))),
+                Decision::Ask
+            );
+            assert_eq!(
+                permission(&command(
+                    "erika.bangumi_update_collection",
+                    json!({"subject_id": 551918, "score": 8})
+                )),
+                Decision::Ask
+            );
+            assert_eq!(
+                permission(&command(
+                    "erika.bangumi_mark_episodes",
+                    json!({"subject_id": 551918, "episode_ids": [1], "watched": true})
+                )),
+                Decision::Ask
+            );
+            assert_eq!(
+                permission(&command("sync.sync_now", json!({}))),
+                Decision::Ask
+            );
+            assert_eq!(
+                permission(&command("downloads.delete", json!({"id": "1"}))),
+                Decision::Ask
+            );
+            assert_eq!(
+                permission(&command("erika.bangumi_sign_out", json!({}))),
                 Decision::Ask
             );
             assert_eq!(
@@ -1146,6 +1611,50 @@ mod active {
                 permission(&command("erika.chat_save", json!({}))),
                 Decision::Deny
             );
+            assert_eq!(
+                permission(&command("erika.chat_future_cmd", json!({}))),
+                Decision::Deny
+            );
+            assert_eq!(
+                permission(&command("erika.sign_in", json!({}))),
+                Decision::Deny
+            );
+            assert_eq!(
+                permission(&command("erika.remote_control", json!({}))),
+                Decision::Deny
+            );
+
+            // Human-readable approval descriptions never expose raw command IDs or JSON.
+            let text = describe_approval(&command(
+                "erika.bangumi_update_collection",
+                json!({"subject_id": 551918, "status": "collect", "score": 8, "comment": "很好看"}),
+            ));
+            assert!(text.contains("条目 #551918"));
+            assert!(text.contains("看过"));
+            assert!(text.contains("8 分"));
+            assert!(!text.contains("erika."));
+            assert!(!text.contains('{'));
+
+            // Reviewer verdict parsing: auto-allow, confirm with reason, and fail-safe fallback.
+            assert_eq!(
+                parse_approval_review(
+                    Some("```json\n{\"need_confirm\": false, \"summary\": \"\", \"reason\": \"\"}\n```"),
+                    &text
+                ),
+                ApprovalVerdict {
+                    need_confirm: false,
+                    text: String::new(),
+                }
+            );
+            let confirm = parse_approval_review(
+                Some("{\"need_confirm\": true, \"summary\": \"将覆盖 Bangumi 短评\", \"reason\": \"该操作会替换云端已有评价\"}"),
+                &text,
+            );
+            assert!(confirm.need_confirm);
+            assert_eq!(confirm.text, "将覆盖 Bangumi 短评\n该操作会替换云端已有评价");
+            let fallback_verdict = parse_approval_review(Some("not json"), &text);
+            assert!(fallback_verdict.need_confirm);
+            assert_eq!(fallback_verdict.text, text);
         }
 
         #[test]

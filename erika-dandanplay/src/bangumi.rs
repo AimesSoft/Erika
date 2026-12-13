@@ -252,6 +252,14 @@ pub struct Subject {
     pub summary: String,
 }
 
+pub fn subject_blocking(subject: i64) -> Result<Subject> {
+    if local_id(subject).is_none() {
+        return Err(Error::new("无效的 Bangumi 条目"));
+    }
+    let body = request(&format!("/v0/subjects/{subject}"), None)?;
+    parse_subject(subject, &body)
+}
+
 pub async fn subject(subject: i64) -> Result<Subject> {
     if local_id(subject).is_none() {
         return Err(Error::new("无效的 Bangumi 条目"));
@@ -333,6 +341,22 @@ fn days_from_ymd(text: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
+pub fn search_subjects_blocking(keyword: &str) -> Result<Vec<Subject>> {
+    let keyword = keyword.trim();
+    if keyword.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = request(
+        "/v0/search/subjects?limit=10",
+        Some(serde_json::json!({
+            "keyword": keyword,
+            "sort": "match",
+            "filter": {"type": [2], "nsfw": false}
+        })),
+    )?;
+    parse_search_subjects(&body)
+}
+
 pub async fn search_subjects(keyword: &str) -> Result<Vec<Subject>> {
     let keyword = keyword.trim();
     if keyword.is_empty() {
@@ -388,6 +412,130 @@ fn build_search_queries(titles: &[String], season_number: Option<u32>) -> Vec<St
     queries
 }
 
+fn strip_arc_suffix(normed: &str) -> Option<&str> {
+    normed
+        .strip_suffix('篇')
+        .or_else(|| normed.strip_suffix('編'))
+        .filter(|base| !base.is_empty())
+}
+
+fn is_generic_season_label(normed: &str) -> bool {
+    if normed.is_empty() {
+        return true;
+    }
+    if matches!(
+        normed,
+        "特别篇" | "特别" | "番外篇" | "番外" | "special" | "specials" | "ova" | "oad" | "sp"
+    ) {
+        return true;
+    }
+    if let Some(rest) = normed.strip_prefix("season")
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(rest) = normed.strip_prefix("part")
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(rest) = normed.strip_prefix('第')
+        && let Some(mid) = rest
+            .strip_suffix('季')
+            .or_else(|| rest.strip_suffix('期'))
+            .or_else(|| rest.strip_suffix('部'))
+            .or_else(|| rest.strip_suffix('章'))
+        && !mid.is_empty()
+        && mid
+            .chars()
+            .all(|c| c.is_ascii_digit() || "一二三四五六七八九十百零两".contains(c))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_distinctive_fragment(normed: &str) -> bool {
+    if is_generic_season_label(normed) {
+        return false;
+    }
+    let non_ascii = normed.chars().filter(|c| !c.is_ascii()).count();
+    let total = normed.chars().count();
+    non_ascii >= 2 || total >= 4
+}
+
+pub(crate) fn norm_title(value: &str) -> String {
+    norm(value)
+}
+
+pub(crate) fn distinctive_arc_fragments(titles: &[String]) -> Vec<String> {
+    let mut raw_norms = Vec::new();
+    let mut base_norms = Vec::new();
+    for t in titles {
+        let rn = norm(t);
+        if !rn.is_empty() && !raw_norms.contains(&rn) {
+            raw_norms.push(rn);
+        }
+        if let Some((base, _)) = erika_catalog::names::sequel_base(t) {
+            let bn = norm(&base);
+            if !bn.is_empty() && !base_norms.contains(&bn) {
+                base_norms.push(bn);
+            }
+        }
+    }
+    collect_arc_norms(&raw_norms, &base_norms)
+}
+
+pub(crate) fn title_matches_query(
+    subject_titles: &[String],
+    query_titles: &[String],
+    season_number: Option<u32>,
+) -> bool {
+    let mut raw_norms = Vec::new();
+    let mut base_norms = Vec::new();
+    for t in query_titles {
+        let rn = norm(t);
+        if !rn.is_empty() && !raw_norms.contains(&rn) {
+            raw_norms.push(rn);
+        }
+        for candidate in [
+            Some(t.as_str()),
+            erika_catalog::names::sequel_base(t)
+                .as_ref()
+                .map(|(b, _)| b.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let n = norm(candidate);
+            if !n.is_empty() && !base_norms.contains(&n) {
+                base_norms.push(n);
+            }
+        }
+    }
+    if base_norms.is_empty() {
+        return false;
+    }
+    rank_subject_match(subject_titles, &raw_norms, &base_norms, season_number) > 0
+}
+
+fn collect_arc_norms(raw_norms: &[String], base_norms: &[String]) -> Vec<String> {
+    let mut fragments = Vec::new();
+    for src in raw_norms.iter().chain(base_norms.iter()) {
+        for candidate in [Some(src.as_str()), strip_arc_suffix(src)]
+            .into_iter()
+            .flatten()
+        {
+            if is_distinctive_fragment(candidate) && !fragments.iter().any(|f| f == candidate) {
+                fragments.push(candidate.to_string());
+            }
+        }
+    }
+    fragments
+}
+
 fn rank_subject_match(
     subject_titles: &[String],
     raw_norms: &[String],
@@ -402,23 +550,34 @@ fn rank_subject_match(
     {
         return 3;
     }
+    let no_season_conflict = |st: &str| {
+        !season_number.is_some_and(|n| n > 1)
+            || erika_catalog::names::sequel_base(st)
+                .is_none_or(|(_, s)| s.is_none() || s == season_number)
+    };
     if subject_titles.iter().any(|st| {
         let full = norm(st);
-        !full.is_empty()
-            && raw_norms.contains(&full)
-            && (!season_number.is_some_and(|n| n > 1)
-                || erika_catalog::names::sequel_base(st)
-                    .is_none_or(|(_, s)| s == season_number))
+        !full.is_empty() && raw_norms.contains(&full) && no_season_conflict(st)
     }) {
         return 2;
     }
+    let arc_norms = collect_arc_norms(raw_norms, base_norms);
     if subject_titles.iter().any(|st| {
         let full = norm(st);
+        if full.is_empty() || !no_season_conflict(st) {
+            return false;
+        }
         let stripped = erika_catalog::names::sequel_base(st)
             .map(|(b, _)| norm(&b))
             .unwrap_or_default();
-        (!full.is_empty() && base_norms.contains(&full))
-            || (!stripped.is_empty() && base_norms.contains(&stripped))
+        if base_norms.contains(&full) || (!stripped.is_empty() && base_norms.contains(&stripped)) {
+            return true;
+        }
+        // Arc / subtitle composite titles (e.g. TMDB season "飙马野郎篇" +
+        // series "JOJO的奇妙冒险" vs Bangumi "飙马野郎 JOJO的奇妙冒险 第一赛段").
+        arc_norms
+            .iter()
+            .any(|frag| full.contains(frag.as_str()))
     }) {
         return 1;
     }
@@ -537,6 +696,59 @@ pub struct EpisodeMeta {
     pub kind: site::EpisodeKind,
     pub number: Option<i64>,
     pub air_date: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubjectEpisode {
+    pub id: i64,
+    pub number: f64,
+    pub name: String,
+    pub air_date: String,
+    pub kind: site::EpisodeKind,
+}
+
+/// Public episode list (raw Bangumi episode IDs, titles, air dates, and types)
+/// for direct Bangumi operations that do not require a local library entry.
+pub fn subject_episodes_blocking(subject: i64) -> Result<Vec<SubjectEpisode>> {
+    if subject <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut episodes = Vec::new();
+    for offset in (0..2000).step_by(100) {
+        let page = request(
+            &format!("/v0/episodes?subject_id={subject}&limit=100&offset={offset}"),
+            None,
+        )?;
+        let Some(rows) = page["data"].as_array() else {
+            break;
+        };
+        for row in rows {
+            let Some(id) = row["id"].as_i64().filter(|id| *id > 0) else {
+                continue;
+            };
+            let ep_type = row["type"].as_i64().unwrap_or(-1);
+            let sort = row["sort"].as_f64().unwrap_or_default();
+            let is_integer = sort >= 1.0 && sort.fract() == 0.0;
+            let kind = match ep_type {
+                0 if is_integer => site::EpisodeKind::Main,
+                0 | 1 => site::EpisodeKind::Special,
+                _ => site::EpisodeKind::Other,
+            };
+            episodes.push(SubjectEpisode {
+                id,
+                number: sort,
+                name: title(row),
+                air_date: text(row, "airdate").into(),
+                kind,
+            });
+        }
+        if rows.len() < 100
+            || offset + rows.len() >= page["total"].as_u64().unwrap_or_default() as usize
+        {
+            break;
+        }
+    }
+    Ok(episodes)
 }
 
 /// Public episode list metadata (type, integer sort number, airdate) used as a
@@ -795,5 +1007,54 @@ mod tests {
         assert_eq!(parsed[0].id, 1671);
         assert_eq!(parsed[0].name_cn, "化物语");
         assert_eq!(parsed[0].date, "2009-07-03");
+    }
+
+    #[test]
+    fn subtitle_arc_season_titles_match_bangumi_composite_subjects() {
+        let titles = vec![
+            "飙马野郎篇".to_string(),
+            "ジョジョの奇妙な冒険".to_string(),
+            "JOJO的奇妙冒险".to_string(),
+        ];
+        let raw_norms: Vec<_> = titles.iter().map(|t| norm(t)).collect();
+        let base_norms = raw_norms.clone();
+
+        // Bangumi subject 551918 combines series name, arc name, and stage suffix.
+        assert_eq!(
+            rank_subject_match(
+                &[
+                    "飙马野郎 JOJO的奇妙冒险 第一赛段".into(),
+                    "スティール・ボール・ラン ジョジョの奇妙な冒険 1st STAGE".into(),
+                ],
+                &raw_norms,
+                &base_norms,
+                Some(6),
+            ),
+            1
+        );
+
+        // Unrelated anime on the same air date must not match.
+        assert_eq!(
+            rank_subject_match(
+                &["某异世界转生日常".into()],
+                &raw_norms,
+                &base_norms,
+                Some(6),
+            ),
+            0
+        );
+
+        // Generic season labels alone must not match unrelated titles.
+        let generic = vec!["第6季".to_string(), "Season 6".to_string(), "特别篇".to_string()];
+        let generic_norms: Vec<_> = generic.iter().map(|t| norm(t)).collect();
+        assert_eq!(
+            rank_subject_match(
+                &["某某动画 第6季 特别篇".into()],
+                &generic_norms,
+                &generic_norms,
+                Some(6),
+            ),
+            0
+        );
     }
 }

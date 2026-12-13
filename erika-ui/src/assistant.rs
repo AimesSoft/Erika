@@ -1,8 +1,7 @@
 //! Both presentations render the same engine state. Dismissing one only updates the window draft.
 use crate::ErikaDraft;
-use crate::plugin_info::{document, document_props};
 use bern::prelude::*;
-use erika_protocol::erika::{self, ChatActivity, ChatHistoryRow, ChatLine, ChatRole};
+use erika_protocol::erika::{self, ChatActivity, ChatHistoryRow, ChatLine, ChatRole, DocBlock, DocKind};
 
 #[bern::session]
 pub struct ChatDraft {
@@ -10,7 +9,7 @@ pub struct ChatDraft {
     pub endpoint: String,
     pub model: String,
     pub key: String,
-    pub editing_api: bool,
+    pub api_open: bool,
     pub history_open: bool,
     pub history_query: String,
     pub renaming: String,
@@ -41,7 +40,7 @@ pub fn assistant_popover(app: erika::Client, #[content] context: String, library
 #[component]
 pub fn assistant_settings(app: erika::Client, #[session] draft: ChatDraft) -> impl View {
     ui! {
-        Column(width: 292, gap: 10, padding: 16, align: leading) {
+        Column(width: 292, gap: 10, align: leading, tint: text.primary) {
             Text(content: tr! { "zh-Hans" => "API 设置", "en" => "API settings" }, style: headline)
             TextInput(id: endpoint, label: tr! { "zh-Hans" => "API 地址", "en" => "API URL" }, value: draft.endpoint, prompt: app.chat.endpoint)
             TextInput(id: model, label: tr! { "zh-Hans" => "模型", "en" => "Model" }, value: draft.model, prompt: app.chat.model)
@@ -64,39 +63,68 @@ pub fn assistant_chat(
     #[content] context: String,
     library: bool,
     page: bool,
+) -> impl View {
+    ui! {
+        if page && window.menu_bar {
+            Stack(align: top, under_bars: true) {
+                assistant_chat_layers(app: app, context: context, library: library, page: true, mac_bar: true)
+            }
+        } else {
+            assistant_chat_layers(app: app, context: context, library: library, page: page, mac_bar: false)
+        }
+    }
+}
+
+#[component]
+pub fn assistant_chat_layers(
+    app: erika::Client,
+    #[content] context: String,
+    library: bool,
+    page: bool,
+    mac_bar: bool,
     #[session] draft: ChatDraft,
 ) -> impl View {
     ui! {
-        Stack(align: top, tint: text.primary) {
-            Watch(value: app.chat.opened) => draft.history_open.set(false)
-            Watch(value: app.chat.opened) => draft.editing_api.set(false)
-            Watch(value: draft.history_open) => draft.history_query.set("")
-            Watch(value: app.chat.thread_id) => draft.prompt.set("")
-            if page && app.chat.empty && !draft.editing_api {
-                if window.short {
-                    ScrollView {
+        if page {
+            Stack(align: top, tint: text.primary) {
+                Watch(value: app.chat.opened) => draft.history_open.set(false)
+                Watch(value: app.chat.opened) => draft.api_open.set(false)
+                Watch(value: draft.history_open) => draft.history_query.set("")
+                Watch(value: app.chat.thread_id) => draft.prompt.set("")
+                if app.chat.empty {
+                    if window.short {
+                        ScrollView {
+                            Column(gap: 0, align: center) {
+                                Canvas(height: if mac_bar { 56 } else { 46 })
+                                chat_welcome(app: app, context: context)
+                            }
+                        }
+                    } else {
                         Column(gap: 0, align: center) {
-                            Canvas(height: 46)
+                            Spacer
                             chat_welcome(app: app, context: context)
+                            Spacer
                         }
                     }
                 } else {
-                    Column(gap: 0, align: center) {
-                        Spacer
-                        chat_welcome(app: app, context: context)
-                        Spacer
+                    Column(gap: 0, max_width: 792, align: center) {
+                        chat_body(app: app, context: context, library: library, page: true, mac_bar: mac_bar)
                     }
                 }
-            } else if page {
-                Column(gap: 0, max_width: 792, align: center) {
-                    chat_body(app: app, context: context, library: library, page: true)
+                chat_top_bar(mac_bar: mac_bar)
+                // Keep the controls above the full scroll viewport, outside the reading width.
+                Column(gap: 0, padding_y: if mac_bar { 4 } else { 2 }) {
+                    chat_controls(app: app, page: true, mac_bar: mac_bar)
                 }
-            } else {
-                chat_body(app: app, context: context, library: library, page: false)
             }
-            // Keep the controls above the full scroll viewport, outside the reading width.
-            Column(gap: 0, padding_y: if page { 6 } else { 0 }) {
-                chat_controls(app: app, page: page)
+        } else {
+            Column(gap: 0, tint: text.primary) {
+                Watch(value: app.chat.opened) => draft.history_open.set(false)
+                Watch(value: app.chat.opened) => draft.api_open.set(false)
+                Watch(value: draft.history_open) => draft.history_query.set("")
+                Watch(value: app.chat.thread_id) => draft.prompt.set("")
+                chat_controls(app: app, page: false, mac_bar: false)
+                chat_body(app: app, context: context, library: library, page: false, mac_bar: false)
             }
         }
     }
@@ -220,10 +248,34 @@ pub fn chat_history_item(app: erika::Client, thread: ChatHistoryRow, #[session] 
 }
 
 #[component]
-pub fn chat_controls(app: erika::Client, page: bool, #[session] draft: ChatDraft) -> impl View {
+pub fn chat_top_bar(mac_bar: bool, #[session] draft: ChatDraft) -> impl View {
+    ui! {
+        NativeView(id: top_bar, label: tr! { "zh-Hans" => "助手顶栏", "en" => "Assistant header" }, swiftui: "chat_top_bar.swift", web: "chat_top_bar.web.js") {
+            NativeValue(name: mac_bar, value: mac_bar)
+            NativeAction(id: toggle_api, label: tr! { "zh-Hans" => "API 设置", "en" => "API settings" }) => draft.api_open.set(!draft.api_open)
+            Fallback {
+                Canvas(height: if mac_bar { 88 } else { 72 }) {
+                    Shape(kind: rect, corner: 0, fill: surface.canvas, fade: down, opacity: 0.92)
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn chat_controls(
+    app: erika::Client,
+    page: bool,
+    mac_bar: bool,
+    #[session] draft: ChatDraft,
+    #[session] shell: ErikaDraft,
+) -> impl View {
     ui! {
         Stack(align: center) {
-            Row(gap: 8, padding_x: 8, align: center) {
+            Row(gap: 8, padding_x: if page { 12 } else { 4 }, align: center) {
+                if mac_bar && shell.sidebar_collapsed && !window.fullscreen {
+                    Canvas(width: 124, height: 1)
+                }
                 IconButton(id: chat_new, label: tr! { "zh-Hans" => "新对话", "en" => "New chat" }, icon: "plus", height: 36, font_size: 17, enabled: !app.chat.busy) => app.chat_new_chat()
                 if page {
                     PopoverButton(id: history, icon: "clock.arrow.circlepath", label: tr! { "zh-Hans" => "对话记录", "en" => "Conversations" }, height: 36, font_size: 17, shape: capsule, placement: below, presented: draft.history_open) {
@@ -231,10 +283,8 @@ pub fn chat_controls(app: erika::Client, page: bool, #[session] draft: ChatDraft
                     }
                 }
                 Spacer
-                if draft.editing_api {
-                    IconButton(id: chat_return, label: tr! { "zh-Hans" => "返回对话", "en" => "Back to chat" }, icon: "chevron.left", height: 36, font_size: 17) => draft.editing_api.set(false)
-                } else {
-                    IconButton(id: chat_api, label: tr! { "zh-Hans" => "API 设置", "en" => "API settings" }, icon: "slider.horizontal.3", height: 36, font_size: 17) => draft.editing_api.set(true)
+                PopoverButton(id: chat_api, icon: "slider.horizontal.3", label: tr! { "zh-Hans" => "API 设置", "en" => "API settings" }, height: 36, font_size: 17, shape: capsule, placement: below, presented: draft.api_open) {
+                    assistant_settings(app: app)
                 }
             }
             Svg(source: "design/brand/erika-icon-chat.svg", static_source: "design/brand/erika-icon-export/logo/erika-logo-icon.svg", width: 46, height: 46, label: tr! { "zh-Hans" => "Erika，双击互动", "en" => "Erika, double tap to interact" })
@@ -243,26 +293,27 @@ pub fn chat_controls(app: erika::Client, page: bool, #[session] draft: ChatDraft
 }
 
 #[component]
-pub fn chat_body(app: erika::Client, #[content] context: String, library: bool, page: bool, #[session] draft: ChatDraft) -> impl View {
+pub fn chat_body(app: erika::Client, #[content] context: String, library: bool, page: bool, mac_bar: bool, #[session] draft: ChatDraft) -> impl View {
     ui! {
         Stack(align: bottom) {
-            if draft.editing_api {
+            if app.chat.empty {
                 ScrollView {
-                    Column(gap: 0) {
-                        Canvas(height: 46)
-                        assistant_settings(app: app)
+                    Column(gap: 12, padding: 16, align: leading) {
+                        if page {
+                            Canvas(height: if mac_bar { 56 } else { 40 })
+                        }
+                        Text(content: tr! { "zh-Hans" => "想找什么番？", "en" => "What would you like to watch?" }, style: title3)
+                        Button(id: suggest_match, variant: chat_action, label: tr! { "zh-Hans" => "看看哪些文件还没匹配", "en" => "Find unmatched files" }, prominence: plain) => draft.prompt.set("帮我看看媒体库里哪些文件还没匹配，先给我看候选。")
                     }
                 }
             } else {
-                // The welcome page has no transcript scroll view yet. Open a restored
-                // conversation at its latest reply even on the very first mount.
-                ScrollView(open_center: if page { 1.0 } else { 0.0 }, scroll_to: app.chat.last_id, scroll_key: app.chat.scroll_tick, anchor: 1) {
+                // Anchor conversations to the bottom so opening any history thread
+                // lands on the latest reply on the very first frame.
+                ScrollView(open_at: 1, scroll_to: app.chat.last_id, scroll_key: app.chat.scroll_tick, anchor: 1) {
                     Column(gap: 12, padding: 16, align: leading) {
-                        // This inset scrolls away with the first message beneath the floating controls.
-                        Canvas(height: if page { 32 } else { 26 })
-                        if app.chat.empty {
-                            Text(content: tr! { "zh-Hans" => "想找什么番？", "en" => "What would you like to watch?" }, style: title3)
-                            Button(id: suggest_match, variant: chat_action, label: tr! { "zh-Hans" => "看看哪些文件还没匹配", "en" => "Find unmatched files" }, prominence: plain) => draft.prompt.set("帮我看看媒体库里哪些文件还没匹配，先给我看候选。")
+                        if page {
+                            // This inset scrolls away with the first message beneath the blurred top bar.
+                            Canvas(height: if mac_bar { 56 } else { 40 })
                         }
                         ForEach(items: app.chat.groups, key: id) |group| {
                             Column(gap: 0, align: leading) {
@@ -276,10 +327,10 @@ pub fn chat_body(app: erika::Client, #[content] context: String, library: bool, 
                                         "en" => "{activity}{dots, plural, =0 {.} one {..} =2 {...} other {}}";
                                         activity: group.activity, dots: if group.activity == ChatActivity::Idle { 3 } else if app.preferences.reduce_motion { 2 } else { draft.dot_phase }
                                     }, open: group.expanded) {
-                                        chat_lines(lines: group.lines)
+                                        chat_lines(lines: group.lines, streaming: app.chat.busy && group.id == app.chat.last_id)
                                     } => app.chat_set_reasoning_open(group.id, group.expanded)
                                 } else {
-                                    chat_lines(lines: group.lines)
+                                    chat_lines(lines: group.lines, streaming: app.chat.busy && group.id == app.chat.last_id)
                                 }
                                 if group.id == app.chat.last_id {
                                     Canvas(height: if app.chat.approval { 252.0 } else { 92.0 })
@@ -288,23 +339,23 @@ pub fn chat_body(app: erika::Client, #[content] context: String, library: bool, 
                         }
                     }
                 }
-                Column(gap: 0, padding_x: if page { 16 } else { 12 }, padding_y: 10) {
-                    chat_dock(app: app, context: context, library: library)
-                }
+            }
+            Column(gap: 0, padding_x: if page { 16 } else { 4 }, padding_y: if page { 10 } else { 4 }) {
+                chat_dock(app: app, context: context, library: library)
             }
         }
     }
 }
 
 #[component]
-pub fn chat_lines(lines: Vec<ChatLine>) -> impl View {
+pub fn chat_lines(lines: Vec<ChatLine>, streaming: bool) -> impl View {
     ui! {
         Column(gap: 8, align: leading) {
             ForEach(items: lines, key: id) |line| {
                 match line.kind {
                     ChatRole::User => { user_message(words: line.text) }
-                    ChatRole::Assistant => { document(blocks: line.blocks, reading: true) }
-                    ChatRole::Reasoning => { document(blocks: line.blocks, reading: true) }
+                    ChatRole::Assistant => { chat_document(blocks: line.blocks, streaming: streaming) }
+                    ChatRole::Reasoning => { chat_document(blocks: line.blocks, streaming: streaming) }
                     _ => {
                         Column(gap: 3, align: leading) {
                             Text(content: line.title, style: caption2, emphasis: secondary)
@@ -340,7 +391,7 @@ pub fn chat_dock(app: erika::Client, #[content] context: String, library: bool, 
                     if app.chat.approval {
                         Stack(variant: chat_dock, align: leading) {
                             Column(gap: 4, padding_x: 14, align: leading) {
-                                Stack(height: 72) { ScrollView { Text(content: app.chat.approval_text, style: code, selectable: true) } }
+                                Stack(height: 72) { ScrollView { Text(content: app.chat.approval_text, style: body, selectable: true) } }
                                 Row(gap: 8) {
                                     Button(id: approve, variant: chat_action, label: tr! { "zh-Hans" => "允许这一次", "en" => "Allow once" }) => app.chat_approve(true)
                                     Button(id: decline, variant: chat_action, label: tr! { "zh-Hans" => "拒绝", "en" => "Decline" }) => app.chat_approve(false)
@@ -379,6 +430,68 @@ pub fn user_message(#[content] words: String, #[session] draft: ChatDraft) -> im
                     Spacer
                     Stack(variant: chat_user, glass: true) {
                         Column(padding_x: 14, padding_y: 9) { Text(content: words, selectable: true) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn chat_document(blocks: Vec<DocBlock>, streaming: bool) -> impl View {
+    ui! {
+        Column(gap: 10, padding_y: 4) {
+            ForEach(items: blocks, key: id) |block| {
+                match block.kind {
+                    DocKind::Title => {
+                        Text(content: block.text, style: title2, markdown: true, streaming: streaming, selectable: true)
+                    }
+                    DocKind::Heading => {
+                        Column(gap: 0) {
+                            Canvas(height: 6)
+                            Text(content: block.text, style: title3, markdown: true, streaming: streaming, selectable: true)
+                        }
+                    }
+                    DocKind::Subheading => {
+                        Text(content: block.text, style: headline, markdown: true, streaming: streaming, selectable: true)
+                    }
+                    DocKind::Paragraph => {
+                        Text(content: block.text, markdown: true, streaming: streaming, selectable: true)
+                    }
+                    DocKind::Item => {
+                        Row(gap: 8, align: top) {
+                            if block.depth > 0 {
+                                Canvas(width: 16, height: 1)
+                            }
+                            Text(content: block.marker, emphasis: secondary)
+                            Text(content: block.text, markdown: true, streaming: streaming, selectable: true)
+                        }
+                    }
+                    DocKind::Quote => {
+                        Stack(variant: document_block, align: leading) {
+                            Row(gap: 0, padding: 12) {
+                                Text(content: block.text, emphasis: secondary, markdown: true, streaming: streaming, selectable: true)
+                            }
+                        }
+                    }
+                    DocKind::Code => {
+                        Stack(variant: document_block, align: leading) {
+                            Row(gap: 0, padding: 12) {
+                                Text(content: block.text, style: code, streaming: streaming, selectable: true)
+                            }
+                        }
+                    }
+                    DocKind::Rule => { Divider }
+                    DocKind::Image => {
+                        if let Some(picture) = block.image {
+                            Image(source: picture, width: 360, fit: contain)
+                        }
+                    }
+                    DocKind::Term => {
+                        Column(gap: 2) {
+                            Text(content: block.text, style: headline, markdown: true, streaming: streaming, selectable: true)
+                            Text(content: block.detail, emphasis: secondary, markdown: true, streaming: streaming, selectable: true)
+                        }
                     }
                 }
             }

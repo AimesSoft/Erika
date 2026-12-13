@@ -291,6 +291,201 @@ impl ErikaEngine {
             }
         }
     }
+    pub(super) fn bangumi_update_collection(
+        &mut self,
+        subject_id: i64,
+        status: Option<String>,
+        score: Option<i64>,
+        comment: Option<String>,
+        tags: Option<String>,
+        private: Option<bool>,
+    ) -> Result<erika::BangumiCollectionResult, CommandError> {
+        if subject_id <= 0 {
+            return Err(CommandError::new(
+                "invalid_arguments",
+                "Bangumi subject_id 必须为正整数",
+            ));
+        }
+        if status.is_none()
+            && score.is_none()
+            && comment.is_none()
+            && tags.is_none()
+            && private.is_none()
+        {
+            return Err(CommandError::new(
+                "invalid_arguments",
+                "至少提供一个要修改的字段（status / score / comment / tags / private）",
+            ));
+        }
+        let parsed_status = match status.as_deref() {
+            Some(raw) => Some(parse_bangumi_interest(raw)?),
+            None => None,
+        };
+        if let Some(points) = score
+            && !(0..=10).contains(&points)
+        {
+            return Err(CommandError::new(
+                "invalid_arguments",
+                "Bangumi 评分必须在 0 到 10 之间（0 表示清除评分）",
+            ));
+        }
+        let session = self.require_bangumi_session()?;
+        let mut collection =
+            erika_dandanplay::bangumi::site::collection_with(&session, subject_id)
+                .map_err(|error| self.map_bangumi_error(error))?;
+        if let Some(interest) = parsed_status {
+            collection.interest = Some(interest);
+        }
+        if let Some(points) = score {
+            collection.rating = points;
+        }
+        if let Some(text) = comment {
+            collection.comment = text;
+        }
+        if let Some(text) = tags {
+            collection.tags = text;
+        }
+        if let Some(is_private) = private {
+            collection.private = is_private;
+        }
+        collection
+            .interest
+            .get_or_insert(erika_dandanplay::bangumi::site::Interest::Wish);
+        erika_dandanplay::bangumi::site::save_with(&session, subject_id, &collection)
+            .map_err(|error| self.map_bangumi_error(error))?;
+        let final_collection =
+            erika_dandanplay::bangumi::site::collection_with(&session, subject_id)
+                .unwrap_or(collection);
+        #[cfg(feature = "bern-module-anime")]
+        erika_anime_protocol::anime::calls::history_changed();
+        Ok(bangumi_collection_result(subject_id, &final_collection))
+    }
+
+    pub(super) fn bangumi_mark_episodes(
+        &mut self,
+        subject_id: i64,
+        episode_ids: Vec<i64>,
+        watched: bool,
+    ) -> Result<erika::BangumiCollectionResult, CommandError> {
+        if subject_id <= 0 {
+            return Err(CommandError::new(
+                "invalid_arguments",
+                "Bangumi subject_id 必须为正整数",
+            ));
+        }
+        let mut ids = Vec::new();
+        for id in episode_ids {
+            if id <= 0 {
+                return Err(CommandError::new(
+                    "invalid_arguments",
+                    "episode_ids 中每一项都必须是正整数 Bangumi 分集 ID",
+                ));
+            }
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Err(CommandError::new(
+                "invalid_arguments",
+                "episode_ids 不能为空；请先通过 erika.bangumi_subject 获取 Bangumi 分集 ID",
+            ));
+        }
+        let session = self.require_bangumi_session()?;
+        let mut collection =
+            erika_dandanplay::bangumi::site::collection_with(&session, subject_id)
+                .map_err(|error| self.map_bangumi_error(error))?;
+        if ids
+            .iter()
+            .any(|id| !collection.episodes.iter().any(|ep| ep.id == *id))
+        {
+            return Err(CommandError::new(
+                "invalid_arguments",
+                "指定的 episode_ids 不属于该 Bangumi 条目；请使用 erika.bangumi_subject 返回的分集 id",
+            ));
+        }
+        erika_dandanplay::bangumi::site::mark_with(&session, subject_id, &collection, &ids, watched)
+            .map_err(|error| self.map_bangumi_error(error))?;
+        for ep in &mut collection.episodes {
+            if ids.contains(&ep.id) {
+                ep.watched = watched;
+            }
+        }
+        let final_collection =
+            erika_dandanplay::bangumi::site::collection_with(&session, subject_id)
+                .unwrap_or(collection);
+        #[cfg(feature = "bern-module-anime")]
+        erika_anime_protocol::anime::calls::history_changed();
+        Ok(bangumi_collection_result(subject_id, &final_collection))
+    }
+
+    fn require_bangumi_session(&self) -> Result<erika_dandanplay::auth::Session, CommandError> {
+        if !self.state.bangumi.signed_in {
+            return Err(CommandError::new(
+                "bangumi_required",
+                "请先登录 Bangumi 账号",
+            ));
+        }
+        erika_dandanplay::bangumi::site::account_session().ok_or_else(|| {
+            CommandError::new("bangumi_required", "请先登录 Bangumi 账号")
+        })
+    }
+
+    fn map_bangumi_error(&mut self, error: erika_dandanplay::Error) -> CommandError {
+        if error.sign_in {
+            self.state.bangumi.expired = true;
+            self.state.bangumi.error = error.message.clone();
+            return CommandError::new("bangumi_required", error.message);
+        }
+        CommandError::new("bangumi_failed", error.message)
+    }
+}
+
+pub(super) fn parse_bangumi_interest(
+    raw: &str,
+) -> Result<erika_dandanplay::bangumi::site::Interest, CommandError> {
+    use erika_dandanplay::bangumi::site::Interest;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "wish" | "want" | "想看" => Ok(Interest::Wish),
+        "do" | "watching" | "在看" => Ok(Interest::Do),
+        "collect" | "watched" | "completed" | "看过" => Ok(Interest::Collect),
+        "on_hold" | "onhold" | "paused" | "搁置" => Ok(Interest::OnHold),
+        "dropped" | "抛弃" => Ok(Interest::Dropped),
+        _ => Err(CommandError::new(
+            "invalid_arguments",
+            "status 仅支持 wish / do / collect / on_hold / dropped",
+        )),
+    }
+}
+
+pub(super) fn bangumi_interest_key(
+    interest: Option<erika_dandanplay::bangumi::site::Interest>,
+) -> String {
+    use erika_dandanplay::bangumi::site::Interest;
+    match interest {
+        Some(Interest::Wish) => "wish".into(),
+        Some(Interest::Collect) => "collect".into(),
+        Some(Interest::Do) => "do".into(),
+        Some(Interest::OnHold) => "on_hold".into(),
+        Some(Interest::Dropped) => "dropped".into(),
+        None => String::new(),
+    }
+}
+
+fn bangumi_collection_result(
+    subject_id: i64,
+    collection: &erika_dandanplay::bangumi::site::Collection,
+) -> erika::BangumiCollectionResult {
+    erika::BangumiCollectionResult {
+        subject_id,
+        status: bangumi_interest_key(collection.interest),
+        score: collection.rating,
+        comment: collection.comment.clone(),
+        tags: collection.tags.clone(),
+        private: collection.private,
+        watched_episodes: collection.episodes.iter().filter(|e| e.watched).count() as i64,
+        total_episodes: collection.episodes.len() as i64,
+    }
 }
 
 #[cfg(test)]
@@ -342,5 +537,58 @@ mod tests {
         assert!(e.state.bangumi.expired);
         assert_eq!(e.state.user_account, ProfileAccount::Local);
         assert!(e.state.user_avatar.is_none());
+    }
+
+    #[test]
+    fn direct_bangumi_commands_validate_inputs_and_auth() {
+        use erika_dandanplay::bangumi::site::Interest;
+        assert_eq!(parse_bangumi_interest("wish").unwrap(), Interest::Wish);
+        assert_eq!(parse_bangumi_interest("do").unwrap(), Interest::Do);
+        assert_eq!(parse_bangumi_interest("collect").unwrap(), Interest::Collect);
+        assert_eq!(parse_bangumi_interest("watched").unwrap(), Interest::Collect);
+        assert_eq!(parse_bangumi_interest("on_hold").unwrap(), Interest::OnHold);
+        assert_eq!(parse_bangumi_interest("dropped").unwrap(), Interest::Dropped);
+        assert_eq!(
+            parse_bangumi_interest("invalid").unwrap_err().code,
+            "invalid_arguments"
+        );
+
+        let mut e = ErikaEngine::default();
+        e.state.features.account = true;
+        // Missing fields rejected before network.
+        assert_eq!(
+            e.bangumi_update_collection(551918, None, None, None, None, None)
+                .unwrap_err()
+                .code,
+            "invalid_arguments"
+        );
+        // Out-of-range score rejected before network.
+        assert_eq!(
+            e.bangumi_update_collection(551918, None, Some(11), None, None, None)
+                .unwrap_err()
+                .code,
+            "invalid_arguments"
+        );
+        // Signed-out account returns bangumi_required.
+        assert_eq!(
+            e.bangumi_update_collection(551918, Some("collect".into()), Some(8), None, None, None)
+                .unwrap_err()
+                .code,
+            "bangumi_required"
+        );
+        // Empty episode_ids rejected.
+        assert_eq!(
+            e.bangumi_mark_episodes(551918, Vec::new(), true)
+                .unwrap_err()
+                .code,
+            "invalid_arguments"
+        );
+        // Signed-out mark_episodes returns bangumi_required.
+        assert_eq!(
+            e.bangumi_mark_episodes(551918, vec![12345], true)
+                .unwrap_err()
+                .code,
+            "bangumi_required"
+        );
     }
 }

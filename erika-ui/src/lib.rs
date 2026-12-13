@@ -727,6 +727,7 @@ pub struct ErikaDraft {
         initial(MainPage::Idle)
     )]
     pub page: MainPage,
+    pub sidebar_collapsed: bool,
     /// Empty while dismissed. Each window owns its presentation and draft.
     pub assistant_context: String,
     pub query: String,
@@ -906,7 +907,7 @@ pub fn main_shell(
             Stack {
             Stack(enabled: !(build.modules.anime && anime.opened != "" && (anime.back == BackTo::Search || (draft.page == MainPage::Home && !anime.opened_from_schedule && anime.back == BackTo::Home) || (draft.page == MainPage::New && anime.opened_from_schedule) || (build.modules.library && draft.page == MainPage::Library && anime.back == BackTo::Library)))) {
             SplitView {
-                Sidebar(id: pages, selection: draft.page) {
+                Sidebar(id: pages, selection: draft.page, collapsed: draft.sidebar_collapsed) {
                     // The logo and name; Windows and Linux show them in the
                     // title bar instead.
                     SidebarHeader(role: title) {
@@ -978,11 +979,13 @@ pub fn main_shell(
                     }
                 }
                 Detail(titled: false) {
-                    desktop_toolbar(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
                     if draft.page == MainPage::Assistant && app.chat.enabled {
                         if draft.assistant_context == "" { assistant_chat(app: app, context: draft.assistant_context, library: false, page: true) }
                     } else {
-                        PageContent(slot: main, selected: draft.page)
+                        Stack {
+                            desktop_toolbar(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
+                            PageContent(slot: main, selected: draft.page)
+                        }
                     }
                 }
             }
@@ -1084,7 +1087,7 @@ pub fn detail_toolbar(
             }
             Spacer
             if app.chat.enabled && build.modules.anime {
-                PopoverButton(id: details_assistant, label: tr! { "zh-Hans" => "询问这部作品", "en" => "Ask about this title" }, icon: "erika-ui/assets/assistant.svg", font_size: 20, placement: below, panel_appearance: window) {
+                PopoverButton(id: details_assistant, label: tr! { "zh-Hans" => "询问这部作品", "en" => "Ask about this title" }, icon: "erika-ui/assets/assistant.svg", font_size: 20, placement: below) {
                     assistant_popover(app: app, context: anime.show.title, library: false)
                 }
             }

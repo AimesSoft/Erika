@@ -319,6 +319,8 @@ pub mod anime {
 
     #[queries]
     pub trait Queries {
+        /// Search local catalog and TMDB shows by `text`. To search Bangumi subjects
+        /// directly (even without a local library entry), use `erika.bangumi_search`.
         fn search(&self, text: String, answer: Answer<SearchResults>);
     }
 
@@ -673,6 +675,10 @@ pub mod anime {
         fn set_status(&mut self, status: WatchStatus) -> Result<(), CommandError>;
 
         /// Rate the selected work or season from 1 to 10 on Bangumi; 0 clears it.
+        /// Requires both a signed-in Bangumi account and a confirmed Bangumi subject
+        /// mapping on the open work/season. To rate a Bangumi subject directly
+        /// without a local library mapping, use `erika.bangumi_update_collection`.
+        #[errors("bangumi_required", "bangumi_mapping_required")]
         fn rate(&mut self, score: i64) -> Result<(), CommandError>;
 
         /// Rate the open show with a step of the score dialog, and close
@@ -689,8 +695,10 @@ pub mod anime {
         fn show_review(&mut self, open: bool) -> Result<(), CommandError>;
 
         /// Send `text` as the user's review of the open show to Bangumi;
-        /// empty takes the review away.
-        #[errors("bangumi_required")]
+        /// empty takes the review away. Requires a confirmed Bangumi subject mapping;
+        /// to update a Bangumi subject directly without a local library mapping,
+        /// use `erika.bangumi_update_collection`.
+        #[errors("bangumi_required", "bangumi_mapping_required")]
         fn submit_review(&mut self, text: String) -> Result<(), CommandError>;
 
         /// Mark episode `number` of the open show watched or not, here and

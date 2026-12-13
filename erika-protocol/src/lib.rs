@@ -1782,6 +1782,34 @@ pub mod erika {
         fn check_bangumi_session(&mut self) -> Result<(), CommandError>;
         #[cfg(feature = "bern-module-account")]
         fn dismiss_bangumi_expired(&mut self) -> Result<(), CommandError>;
+        /// Directly update the signed-in user's Bangumi collection for `subject_id`
+        /// without requiring a local library entry or TMDB mapping.
+        /// `status`: `wish`, `do`, `collect`, `on_hold`, or `dropped` (omitted keeps current;
+        /// defaults to `wish` when creating a new collection).
+        /// `score`: 1 to 10 to rate, 0 to clear (omitted keeps current).
+        /// `comment`, `tags`, `private`: omitted keeps the current Bangumi value.
+        #[cfg(feature = "bern-module-account")]
+        #[errors("bangumi_required", "invalid_arguments", "bangumi_failed")]
+        fn bangumi_update_collection(
+            &mut self,
+            subject_id: i64,
+            status: Option<String>,
+            score: Option<i64>,
+            comment: Option<String>,
+            tags: Option<String>,
+            private: Option<bool>,
+        ) -> Result<BangumiCollectionResult, CommandError>;
+        /// Directly mark one or more Bangumi episodes watched (`true`) or unwatched
+        /// (`false`) for `subject_id` without requiring a local library entry.
+        /// Pass Bangumi episode IDs from `erika.bangumi_subject` in `episode_ids`.
+        #[cfg(feature = "bern-module-account")]
+        #[errors("bangumi_required", "invalid_arguments", "bangumi_failed")]
+        fn bangumi_mark_episodes(
+            &mut self,
+            subject_id: i64,
+            episode_ids: Vec<i64>,
+            watched: bool,
+        ) -> Result<BangumiCollectionResult, CommandError>;
 
         fn set_appearance(&mut self, appearance: Appearance) -> Result<(), CommandError>;
         fn set_app_icon(&mut self, icon: AppIcon) -> Result<(), CommandError>;
@@ -1807,6 +1835,51 @@ pub mod erika {
         fn reset_shortcuts(&mut self) -> Result<(), CommandError>;
     }
     #[value]
+    pub struct BangumiSubject {
+        pub id: i64,
+        pub name: String,
+        pub name_cn: String,
+        pub date: String,
+        pub rating: f64,
+        pub summary: String,
+    }
+    #[value]
+    pub struct BangumiEpisode {
+        pub id: i64,
+        pub number: f64,
+        pub name: String,
+        pub air_date: String,
+        pub kind: String,
+        pub watched: bool,
+    }
+    #[value]
+    pub struct BangumiSubjectDetail {
+        pub id: i64,
+        pub name: String,
+        pub name_cn: String,
+        pub date: String,
+        pub rating: f64,
+        pub summary: String,
+        pub signed_in: bool,
+        pub status: String,
+        pub score: i64,
+        pub comment: String,
+        pub tags: String,
+        pub private: bool,
+        pub episodes: Vec<BangumiEpisode>,
+    }
+    #[value]
+    pub struct BangumiCollectionResult {
+        pub subject_id: i64,
+        pub status: String,
+        pub score: i64,
+        pub comment: String,
+        pub tags: String,
+        pub private: bool,
+        pub watched_episodes: i64,
+        pub total_episodes: i64,
+    }
+    #[value]
     pub struct SearchActions {
         pub theme: bool,
         pub danmaku: bool,
@@ -1829,6 +1902,16 @@ pub mod erika {
         fn search_actions(&self, text: String, answer: Answer<SearchActions>);
         #[reads(features)]
         fn find_settings(&self, text: String, answer: Answer<Vec<SettingResult>>);
+        /// Search Bangumi anime subjects directly by title or keyword without
+        /// requiring a local library entry or TMDB mapping. Use this (instead of
+        /// `anime.search`) to look up a Bangumi `subject_id` before direct reads
+        /// or updates via `erika.bangumi_subject` / `erika.bangumi_update_collection`.
+        fn bangumi_search(&self, keyword: String, answer: Answer<Vec<BangumiSubject>>);
+        /// Read a Bangumi subject's metadata, episode list (with Bangumi episode IDs),
+        /// and — when signed in to Bangumi — the user's collection status, score,
+        /// comment, tags, privacy, and per-episode watched state directly by
+        /// `subject_id` without requiring a local library entry.
+        fn bangumi_subject(&self, subject_id: i64, answer: Answer<BangumiSubjectDetail>);
     }
 }
 

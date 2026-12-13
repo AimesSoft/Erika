@@ -22,6 +22,10 @@ export function mount({ props, actions, effect }) {
   bar.append(no, yes);
   approval.append(heading, details, bar);
   const compose = card(), row = document.createElement("div"), input = document.createElement("input");
+  const placeholderStyle = document.createElement("style");
+  placeholderStyle.textContent = ".erika-chat-dock-input::placeholder{color:var(--bern-text-secondary,GrayText);opacity:.85}"; // bern-ignore-l10n
+  root.append(placeholderStyle);
+  input.className = "erika-chat-dock-input";
   row.style.cssText = "display:flex;gap:10px;align-items:center";
   input.style.cssText = "flex:1;min-width:0;background:transparent;color:inherit;border:0;font:inherit";
   input.oninput = () => actions.setMessage(input.value);

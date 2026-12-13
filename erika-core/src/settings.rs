@@ -267,6 +267,182 @@ impl erika::Queries for ErikaEngine {
     fn find_settings(&self, text: String, answer: Answer<Vec<SettingResult>>) {
         answer.ok(crate::search::settings(&text, &self.state.features));
     }
+
+    fn bangumi_search(&self, keyword: String, answer: Answer<Vec<erika::BangumiSubject>>) {
+        let keyword = keyword.trim().to_string();
+        if keyword.is_empty() {
+            answer.ok(Vec::new());
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            answer.fail(CommandError::new(
+                "platform_unavailable",
+                "纯网页版无法直接搜索 Bangumi，请使用桌面版、手机版或 WebUI",
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::thread::spawn(move || {
+                if answer.is_cancelled() {
+                    return;
+                }
+                let result = erika_dandanplay::bangumi::search_subjects_blocking(&keyword)
+                    .map(|subjects| {
+                        subjects
+                            .into_iter()
+                            .map(|s| erika::BangumiSubject {
+                                id: s.id,
+                                name: s.name,
+                                name_cn: s.name_cn,
+                                date: s.date,
+                                rating: s.rating,
+                                summary: s.summary,
+                            })
+                            .collect()
+                    })
+                    .map_err(|error| CommandError::new("bangumi_failed", error.message));
+                answer.send(result);
+            });
+        }
+    }
+
+    fn bangumi_subject(&self, subject_id: i64, answer: Answer<erika::BangumiSubjectDetail>) {
+        if subject_id <= 0 {
+            answer.fail(CommandError::new(
+                "invalid_arguments",
+                "Bangumi subject_id 必须为正整数",
+            ));
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            answer.fail(CommandError::new(
+                "platform_unavailable",
+                "纯网页版无法直接读取 Bangumi 条目，请使用桌面版、手机版或 WebUI",
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(feature = "bern-module-account")]
+            let signed_in = self.state.bangumi.signed_in;
+            #[cfg(not(feature = "bern-module-account"))]
+            let signed_in = false;
+            let session = if signed_in {
+                erika_dandanplay::bangumi::site::account_session()
+            } else {
+                None
+            };
+            std::thread::spawn(move || {
+                if answer.is_cancelled() {
+                    return;
+                }
+                let subject = match erika_dandanplay::bangumi::subject_blocking(subject_id) {
+                    Ok(subject) => subject,
+                    Err(error) => {
+                        answer.fail(CommandError::new("bangumi_failed", error.message));
+                        return;
+                    }
+                };
+                let public_episodes =
+                    erika_dandanplay::bangumi::subject_episodes_blocking(subject_id)
+                        .unwrap_or_default();
+                let collection = match session {
+                    Some(ref session) => {
+                        match erika_dandanplay::bangumi::site::collection_with(session, subject_id)
+                        {
+                            Ok(collection) => Some(collection),
+                            Err(error) if error.sign_in => {
+                                answer.fail(CommandError::new("bangumi_required", error.message));
+                                return;
+                            }
+                            Err(error) => {
+                                answer.fail(CommandError::new("bangumi_failed", error.message));
+                                return;
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let episode_kind = |kind: erika_dandanplay::bangumi::site::EpisodeKind| match kind {
+                    erika_dandanplay::bangumi::site::EpisodeKind::Main => "main",
+                    erika_dandanplay::bangumi::site::EpisodeKind::Special => "special",
+                    erika_dandanplay::bangumi::site::EpisodeKind::Other => "other",
+                };
+                let watched_ids: std::collections::HashSet<i64> = collection
+                    .as_ref()
+                    .map(|c| {
+                        c.episodes
+                            .iter()
+                            .filter(|ep| ep.watched)
+                            .map(|ep| ep.id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut episodes: Vec<erika::BangumiEpisode> = public_episodes
+                    .into_iter()
+                    .map(|ep| erika::BangumiEpisode {
+                        id: ep.id,
+                        number: ep.number,
+                        name: ep.name,
+                        air_date: ep.air_date,
+                        kind: episode_kind(ep.kind).into(),
+                        watched: watched_ids.contains(&ep.id),
+                    })
+                    .collect();
+                if let Some(ref c) = collection {
+                    for ep in &c.episodes {
+                        if !episodes.iter().any(|item| item.id == ep.id) {
+                            episodes.push(erika::BangumiEpisode {
+                                id: ep.id,
+                                number: ep.number as f64,
+                                name: String::new(),
+                                air_date: ep.air_date.clone().unwrap_or_default(),
+                                kind: episode_kind(ep.kind).into(),
+                                watched: ep.watched,
+                            });
+                        }
+                    }
+                }
+                let interest_key = |interest: Option<erika_dandanplay::bangumi::site::Interest>| {
+                    use erika_dandanplay::bangumi::site::Interest;
+                    match interest {
+                        Some(Interest::Wish) => "wish".into(),
+                        Some(Interest::Collect) => "collect".into(),
+                        Some(Interest::Do) => "do".into(),
+                        Some(Interest::OnHold) => "on_hold".into(),
+                        Some(Interest::Dropped) => "dropped".into(),
+                        None => String::new(),
+                    }
+                };
+                let (status, score, comment, tags, private) = match collection {
+                    Some(c) => (
+                        interest_key(c.interest),
+                        c.rating,
+                        c.comment,
+                        c.tags,
+                        c.private,
+                    ),
+                    None => (String::new(), 0, String::new(), String::new(), false),
+                };
+                answer.ok(erika::BangumiSubjectDetail {
+                    id: subject.id,
+                    name: subject.name,
+                    name_cn: subject.name_cn,
+                    date: subject.date,
+                    rating: subject.rating,
+                    summary: subject.summary,
+                    signed_in: session.is_some(),
+                    status,
+                    score,
+                    comment,
+                    tags,
+                    private,
+                    episodes,
+                });
+            });
+        }
+    }
 }
 
 #[cfg(test)]

@@ -151,7 +151,7 @@ fn ordinary_lookups_do_not_teach_answer_templates() {
 }
 
 #[test]
-fn only_the_actual_change_asks_and_only_a_verified_workflow_is_saved() {
+fn sandboxed_library_commit_runs_automatically_and_saves_only_verified_reusable_workflows() {
     let skills = Arc::new(Skills::open(Arc::new(Memory::default())));
     let note = json!({"id":"specials","when_to_use":"合集中混有特别篇",
         "procedure":"先按季核对特别篇，再单独预览并绑定。"});
@@ -160,17 +160,16 @@ fn only_the_actual_change_asks_and_only_a_verified_workflow_is_saved() {
         "params":{"preview":preview, "bindings":[{"file":1}]}})
     };
     let commands = json!([bind(true), bind(false)]);
-    for (prompt, approve) in [("整理特别篇", false), ("仅限本次，整理特别篇", true)]
-    {
-        assert_eq!(
-            run(&skills, prompt, commands.clone(), note.clone(), approve),
-            (1, false)
-        );
-        assert!(skills.list().unwrap().is_empty());
-    }
+    // Local sandboxed commits execute automatically (0 approvals), while
+    // one-off prompts still skip saving reusable skills.
+    assert_eq!(
+        run(&skills, "仅限本次，整理特别篇", commands.clone(), note.clone(), true),
+        (0, false)
+    );
+    assert!(skills.list().unwrap().is_empty());
     assert_eq!(
         run(&skills, "整理特别篇", commands, note.clone(), true),
-        (1, true)
+        (0, true)
     );
     assert_eq!(
         serde_json::to_value(&skills.list().unwrap()["specials"]).unwrap(),

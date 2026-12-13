@@ -497,25 +497,144 @@ pub struct Bridge {
     pub summary: String,
 }
 
-fn premiere_matches(premiere_date: &str, details: &Details) -> bool {
-    let Some((t_y, t_m, t_d)) = erika_catalog::resolve::parse_ymd(premiere_date) else {
-        return true;
-    };
-    let Some((_, entry_date)) = erika_catalog::resolve::earliest_premiere(
+fn premiere_diff_days(premiere_date: &str, details: &Details) -> Option<i64> {
+    let (t_y, t_m, t_d) = erika_catalog::resolve::parse_ymd(premiere_date)?;
+    let (_, entry_date) = erika_catalog::resolve::earliest_premiere(
         details
             .seasons
             .iter()
             .filter_map(|s| s.air_date.as_deref())
             .chain(details.episodes.iter().filter_map(|e| e.air_date.as_deref())),
-    ) else {
-        return true;
-    };
-    let Some((e_y, e_m, e_d)) = erika_catalog::resolve::parse_ymd(&entry_date) else {
-        return true;
-    };
+    )?;
+    let (e_y, e_m, e_d) = erika_catalog::resolve::parse_ymd(&entry_date)?;
     let approx = |y: u16, m: u8, day: u8| i64::from(y) * 365 + i64::from(m) * 30 + i64::from(day);
-    (approx(t_y, t_m, t_d) - approx(e_y, e_m, e_d)).abs() <= 75
+    Some((approx(t_y, t_m, t_d) - approx(e_y, e_m, e_d)).abs())
 }
+
+fn premiere_matches(premiere_date: &str, details: &Details) -> bool {
+    premiere_diff_days(premiere_date, details).is_none_or(|diff| diff <= 75)
+}
+
+fn strict_premiere_matches(premiere_date: &str, details: &Details) -> bool {
+    premiere_diff_days(premiere_date, details).is_some_and(|diff| diff <= 75)
+}
+
+fn dandanplay_search_queries(titles: &[String]) -> Vec<String> {
+    let mut queries = Vec::new();
+    let mut push = |value: &str| {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && !queries.iter().any(|q| q == trimmed) {
+            queries.push(trimmed.to_string());
+        }
+    };
+    for title in titles.iter().take(3) {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        push(trimmed);
+        if let Some(stripped) = trimmed
+            .strip_suffix('篇')
+            .or_else(|| trimmed.strip_suffix('編'))
+            .map(str::trim)
+            && stripped.chars().count() >= 2
+        {
+            push(stripped);
+        }
+    }
+    queries.truncate(5);
+    queries
+}
+
+fn prioritize_dandanplay_items(
+    items: Vec<super::Found>,
+    titles: &[String],
+    limit: usize,
+) -> Vec<super::Found> {
+    let first_fragments = titles
+        .first()
+        .map(|t| super::bangumi::distinctive_arc_fragments(std::slice::from_ref(t)))
+        .unwrap_or_default();
+    let all_fragments = super::bangumi::distinctive_arc_fragments(titles);
+    let mut seen = std::collections::HashSet::new();
+    let mut ranked: Vec<(u8, usize, super::Found)> = items
+        .into_iter()
+        .filter(|item| item.anime_id > 0 && seen.insert(item.anime_id))
+        .enumerate()
+        .map(|(idx, item)| {
+            let title_norm = super::bangumi::norm_title(&item.anime_title);
+            let bucket = if !first_fragments.is_empty()
+                && first_fragments
+                    .iter()
+                    .any(|frag| title_norm.contains(frag.as_str()))
+            {
+                0
+            } else if all_fragments
+                .iter()
+                .any(|frag| title_norm.contains(frag.as_str()))
+            {
+                1
+            } else {
+                2
+            };
+            (bucket, idx, item)
+        })
+        .collect();
+    ranked.sort_by_key(|(bucket, idx, _)| (*bucket, *idx));
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, item)| item)
+        .collect()
+}
+
+fn detail_titles(details: &Details) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |value: &str| {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && !out.iter().any(|t| t == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+    push(&details.anime_title);
+    for alias in &details.titles {
+        push(&alias.title);
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BridgeMatch {
+    Verified,
+    UnlinkedTmdbFallback,
+}
+
+fn classify_dandanplay_bridge(
+    work_ref: &ProviderRef,
+    titles: &[String],
+    season_number: Option<u32>,
+    premiere_date: &str,
+    details: &Details,
+) -> Option<(BridgeMatch, ProviderRef)> {
+    let bangumi = details.bangumi_ref()?;
+    let tmdb_refs = details.tmdb_refs();
+    if tmdb_refs.contains(work_ref) {
+        return premiere_matches(premiere_date, details).then_some((BridgeMatch::Verified, bangumi));
+    }
+    // Dandanplay's onlineDatabases sometimes omits the TMDB link on newly aired
+    // or split-stage seasons even when it already carries the Bangumi link.
+    // Accept it only when there is no conflicting TMDB link, the air date
+    // strictly matches, and the title matches the season/series query.
+    if tmdb_refs.is_empty()
+        && strict_premiere_matches(premiere_date, details)
+        && super::bangumi::title_matches_query(&detail_titles(details), titles, season_number)
+    {
+        return Some((BridgeMatch::UnlinkedTmdbFallback, bangumi));
+    }
+    None
+}
+
+const DANDANPLAY_BRIDGE_SCAN_LIMIT: usize = 30;
 
 /// Bridge a TMDB work/season (optionally already linked to a Bangumi subject)
 /// to its unique dandanplay subject using authenticated dandanplay search.
@@ -529,12 +648,9 @@ pub async fn bridge_dandanplay(
     let expected_bgm = bangumi_subject
         .filter(|id| *id > 0)
         .map(|id| id.to_string());
-    for title in titles.iter().take(2) {
-        let trimmed = title.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let query = format!("?keyword={}", super::encode(trimmed));
+    let mut seen_ids = std::collections::HashSet::new();
+    for query_text in dandanplay_search_queries(titles) {
+        let query = format!("?keyword={}", super::encode(&query_text));
         let Ok(reply) = read_from::<super::SearchReply>(
             GATEWAYS,
             "/api/v2/search/anime",
@@ -549,8 +665,9 @@ pub async fn bridge_dandanplay(
             continue;
         }
         let mut candidates = Vec::new();
-        for item in reply.animes.into_iter().take(10) {
-            if item.anime_id <= 0 {
+        for item in prioritize_dandanplay_items(reply.animes, titles, DANDANPLAY_BRIDGE_SCAN_LIMIT)
+        {
+            if !seen_ids.insert(item.anime_id) {
                 continue;
             }
             let id_str = item.anime_id.to_string();
@@ -584,8 +701,8 @@ pub async fn bridge_dandanplay(
 
 /// Bridge a TMDB work/season to its Bangumi subject using dandanplay first
 /// (existing dandanplay link or authenticated dandanplay search whose
-/// `onlineDatabases` verifies the TMDB work), then Bangumi's public date+title
-/// search when unauthenticated or not linked on dandanplay.
+/// `onlineDatabases` verifies the TMDB work or strictly matches air date and
+/// title when TMDB is not yet linked), then Bangumi's public date+title search.
 pub async fn bridge_bangumi(
     work_ref: &ProviderRef,
     titles: &[String],
@@ -605,12 +722,10 @@ pub async fn bridge_bangumi(
         });
     }
     if let Some(token) = super::token() {
-        for title in titles.iter().take(2) {
-            let trimmed = title.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let query = format!("?keyword={}", super::encode(trimmed));
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut fallback_candidates = Vec::new();
+        for query_text in dandanplay_search_queries(titles) {
+            let query = format!("?keyword={}", super::encode(&query_text));
             let Ok(reply) = read_from::<super::SearchReply>(
                 GATEWAYS,
                 "/api/v2/search/anime",
@@ -624,27 +739,23 @@ pub async fn bridge_bangumi(
             if !reply.success {
                 continue;
             }
-            let mut candidates = Vec::new();
-            for item in reply.animes.into_iter().take(10) {
-                if item.anime_id <= 0 {
+            let mut verified = Vec::new();
+            for item in
+                prioritize_dandanplay_items(reply.animes, titles, DANDANPLAY_BRIDGE_SCAN_LIMIT)
+            {
+                if !seen_ids.insert(item.anime_id) {
                     continue;
                 }
                 let id_str = item.anime_id.to_string();
                 let Ok(d) = details(&id_str, true).await else {
                     continue;
                 };
-                if !d.tmdb_refs().contains(work_ref) {
-                    continue;
-                }
-                let Some(bangumi) = d.bangumi_ref() else {
+                let Some((kind, bangumi)) =
+                    classify_dandanplay_bridge(work_ref, titles, season_number, premiere_date, &d)
+                else {
                     continue;
                 };
-                // For multi-season TV, require the dandanplay entry's premiere
-                // to fall near the selected TMDB season's premiere when both exist.
-                if !premiere_matches(premiere_date, &d) {
-                    continue;
-                }
-                candidates.push(Bridge {
+                let bridge = Bridge {
                     bangumi,
                     dandanplay: Some(ProviderRef {
                         provider: Provider::Dandanplay,
@@ -653,15 +764,24 @@ pub async fn bridge_bangumi(
                         id: id_str,
                     }),
                     summary: d.summary,
-                });
+                };
+                match kind {
+                    BridgeMatch::Verified => verified.push(bridge),
+                    BridgeMatch::UnlinkedTmdbFallback => fallback_candidates.push(bridge),
+                }
             }
-            candidates.dedup_by(|a, b| a.bangumi == b.bangumi);
-            if candidates.len() == 1 {
-                return candidates.pop();
+            verified.dedup_by(|a, b| a.bangumi == b.bangumi);
+            if verified.len() == 1 {
+                return verified.pop();
             }
+        }
+        fallback_candidates.dedup_by(|a, b| a.bangumi == b.bangumi);
+        if fallback_candidates.len() == 1 {
+            return fallback_candidates.pop();
         }
     }
     let subject = super::bangumi::find_subject(titles, season_number, premiere_date).await?;
+    let dandanplay = bridge_dandanplay(work_ref, titles, premiere_date, Some(subject.id)).await;
     Some(Bridge {
         bangumi: ProviderRef {
             provider: Provider::Bangumi,
@@ -669,7 +789,7 @@ pub async fn bridge_bangumi(
             kind: Kind::Subject,
             id: subject.id.to_string(),
         },
-        dandanplay: None,
+        dandanplay,
         summary: subject.summary,
     })
 }
@@ -1090,5 +1210,93 @@ mod tests {
         // Season 1 (2016) must never accept Season 4 (2026) via an inherited root link.
         assert!(!premiere_matches("2016-04-04", &s4));
         assert!(!premiere_matches("2025-01-10", &s4));
+        assert!(strict_premiere_matches("2026-04-08", &s4));
+        assert!(!strict_premiere_matches("", &s4));
+        assert!(!strict_premiere_matches("2026-04-08", &Details::default()));
+    }
+
+    #[test]
+    fn dandanplay_bridge_queries_prioritization_and_unlinked_tmdb_fallback() {
+        let titles = vec![
+            "飙马野郎篇".to_string(),
+            "ジョジョの奇妙な冒険".to_string(),
+            "JOJO的奇妙冒险".to_string(),
+        ];
+        let queries = dandanplay_search_queries(&titles);
+        assert_eq!(
+            queries,
+            vec![
+                "飙马野郎篇",
+                "飙马野郎",
+                "ジョジョの奇妙な冒険",
+                "JOJO的奇妙冒险"
+            ]
+        );
+
+        // Long franchise list (> 10 items): the arc-matched season entry beyond index 10
+        // is ranked first instead of being truncated.
+        let mut found: Vec<crate::Found> = (1..=14)
+            .map(|id| crate::Found {
+                anime_id: id,
+                anime_title: format!("JOJO的奇妙冒险 第{id}部"),
+                image_url: String::new(),
+                summary: String::new(),
+                type_description: "tvseries".into(),
+                episode_count: 24,
+                rating: 0.0,
+            })
+            .collect();
+        found.push(crate::Found {
+            anime_id: 999,
+            anime_title: "飙马野郎 JOJO的奇妙冒险 第一赛段".into(),
+            image_url: String::new(),
+            summary: String::new(),
+            type_description: "web".into(),
+            episode_count: 11,
+            rating: 0.0,
+        });
+        let prioritized = prioritize_dandanplay_items(found, &titles, 10);
+        assert_eq!(prioritized[0].anime_id, 999);
+
+        let work_ref = ProviderRef {
+            provider: Provider::Tmdb,
+            scope: String::new(),
+            kind: Kind::Tv,
+            id: "45790".into(),
+        };
+
+        // Entry with Bangumi link + matching air date + matching title, but TMDB not yet linked.
+        let unlinked_tmdb: Details = serde_json::from_value(serde_json::json!({
+            "animeId": 999,
+            "animeTitle": "飙马野郎 JOJO的奇妙冒险 第一赛段",
+            "bangumiUrl": "https://bgm.tv/subject/551918",
+            "episodes": [{"episodeId": 9990001, "episodeNumber": "1", "airDate": "2026-03-19T00:00:00"}]
+        }))
+        .unwrap();
+        let (kind, bgm) =
+            classify_dandanplay_bridge(&work_ref, &titles, Some(6), "2026-03-19", &unlinked_tmdb)
+                .unwrap();
+        assert_eq!(kind, BridgeMatch::UnlinkedTmdbFallback);
+        assert_eq!(bgm.id, "551918");
+
+        // Entry linked to a DIFFERENT TMDB show must be rejected even with same date & title.
+        let conflicting_tmdb: Details = serde_json::from_value(serde_json::json!({
+            "animeId": 998,
+            "animeTitle": "飙马野郎 JOJO的奇妙冒险 第一赛段",
+            "bangumiUrl": "https://bgm.tv/subject/551918",
+            "onlineDatabases": [{"name": "TMDB", "url": "https://www.themoviedb.org/tv/999999"}],
+            "episodes": [{"episodeId": 9980001, "episodeNumber": "1", "airDate": "2026-03-19T00:00:00"}]
+        }))
+        .unwrap();
+        assert!(
+            classify_dandanplay_bridge(
+                &work_ref,
+                &titles,
+                Some(6),
+                "2026-03-19",
+                &conflicting_tmdb
+            )
+            .is_none()
+        );
     }
 }

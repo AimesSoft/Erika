@@ -1510,6 +1510,29 @@ impl erika::Commands for ErikaEngine {
         self.state.bangumi.expired = false;
         Ok(())
     }
+    #[cfg(feature = "bern-module-account")]
+    fn bangumi_update_collection(
+        &mut self,
+        subject_id: i64,
+        status: Option<String>,
+        score: Option<i64>,
+        comment: Option<String>,
+        tags: Option<String>,
+        private: Option<bool>,
+    ) -> Result<erika::BangumiCollectionResult, CommandError> {
+        self.require_account()?;
+        self.bangumi_update_collection(subject_id, status, score, comment, tags, private)
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn bangumi_mark_episodes(
+        &mut self,
+        subject_id: i64,
+        episode_ids: Vec<i64>,
+        watched: bool,
+    ) -> Result<erika::BangumiCollectionResult, CommandError> {
+        self.require_account()?;
+        self.bangumi_mark_episodes(subject_id, episode_ids, watched)
+    }
 
     fn set_appearance(&mut self, appearance: Appearance) -> Result<(), CommandError> {
         self.state.appearance = appearance;
