@@ -273,6 +273,17 @@ var extend = {
     __host.call('extendDanmakuDensity', [color === undefined ? 'accent' : color]);
     return true;
   },
+  // Register a resource search provider for the downloader's "Add task" modal:
+  // `{ title?: string, sources?: [{ id: string, name: string }] }` or `false`.
+  resourceSearch: function (config) {
+    __host.call('extendResourceSearch', [config === undefined ? {} : config]);
+    return true;
+  },
+  // Register AI assistant tools: `[{ name: string, description: string, parameters?: object }]`.
+  agentTools: function (tools) {
+    __host.call('extendAgentTools', [Array.isArray(tools) ? tools : []]);
+    return true;
+  },
 };
 
 function __erikaDrain() {

@@ -5,6 +5,16 @@
 use erika_protocol::erika::{PluginCategory, PluginIcon, PluginPermission};
 use serde_json::{Value, json};
 
+/// One gallery image or animated GIF declared by a plugin's `pack.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PackMedia {
+    pub src: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub caption: String,
+}
+
 /// One super-resolution network or post-processing filter bundled inside a
 /// picture plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +56,8 @@ pub struct Pack {
     pub upscalers: Vec<PackShader>,
     /// Bundled RGB post-processing shaders (mpv `//!HOOK MAIN` GLSL / WGSL).
     pub filters: Vec<PackShader>,
+    /// Gallery screenshots and animated GIFs shown in the plugin detail page.
+    pub media: Vec<PackMedia>,
     pub nipaplay: bool,
 }
 
@@ -84,6 +96,33 @@ fn is_safe_relative_path(path: &str) -> bool {
     }
     path.split(['/', '\\'])
         .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn parse_media(value: &Value) -> Vec<PackMedia> {
+    let Some(list) = value.get("media").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in list {
+        let (src, kind, caption) = match entry {
+            Value::String(s) => (s.trim().to_string(), String::new(), String::new()),
+            Value::Object(_) => (
+                text(entry, "src"),
+                text(entry, "kind"),
+                text(entry, "caption"),
+            ),
+            _ => continue,
+        };
+        let remote = src.starts_with("https://") || src.starts_with("http://");
+        if src.is_empty() || (!remote && !is_safe_relative_path(&src)) {
+            continue;
+        }
+        if items.iter().any(|existing: &PackMedia| existing.src == src) {
+            continue;
+        }
+        items.push(PackMedia { src, kind, caption });
+    }
+    items
 }
 
 fn parse_shaders(value: &Value, key: &str, default_group: &str) -> Result<Vec<PackShader>, String> {
@@ -146,6 +185,7 @@ impl Pack {
         pack.image = (!image.is_empty()).then_some(image);
         pack.upscalers = parse_shaders(value, "upscalers", &pack.name)?;
         pack.filters = parse_shaders(value, "filters", &pack.name)?;
+        pack.media = parse_media(value);
         pack.icon = icon_named(&text(value, "iconId")).unwrap_or_else(|| guess_icon(&pack));
         match value.get("main") {
             Some(Value::String(main)) => pack.main = main.trim().to_string(),
@@ -170,6 +210,17 @@ impl Pack {
         for entry in self.upscalers.iter().chain(&self.filters) {
             if !files.contains(&entry.file) {
                 files.push(entry.file.clone());
+            }
+        }
+        files
+    }
+
+    /// Unique relative local file paths declared by `media`.
+    pub fn media_files(&self) -> Vec<String> {
+        let mut files = Vec::new();
+        for entry in &self.media {
+            if is_safe_relative_path(&entry.src) && !files.contains(&entry.src) {
+                files.push(entry.src.clone());
             }
         }
         files
@@ -231,6 +282,7 @@ impl Pack {
             requires,
             upscalers: Vec::new(),
             filters: Vec::new(),
+            media: Vec::new(),
             nipaplay: false,
         })
     }
@@ -274,6 +326,9 @@ impl Pack {
         }
         if !self.filters.is_empty() {
             object.insert("filters".into(), Value::Array(shader_json(&self.filters)));
+        }
+        if !self.media.is_empty() {
+            object.insert("media".into(), json!(self.media));
         }
         Value::Object(object)
     }
@@ -444,6 +499,20 @@ impl Pack {
                 "system.override" => {
                     policy = policy.allow_many(["downloads.*", "erika.remote_control"]);
                 }
+                "agent.peers" => {
+                    policy = policy.allow_many([
+                        "erika.peer_set_enabled",
+                        "erika.peer_status",
+                        "erika.peer_configure_server",
+                        "erika.peer_reveal_token",
+                        "erika.peer_regenerate_token",
+                        "erika.peer_upsert",
+                        "erika.peer_remove",
+                        "erika.peer_discover",
+                        "erika.peer_probe",
+                        "erika.peer_decide_inbound",
+                    ]);
+                }
                 _ => {}
             }
         }
@@ -512,6 +581,7 @@ pub fn permission(id: &str) -> Option<PluginPermission> {
         "cli" => PluginPermission::Cli,
         "picture.upscaler" => PluginPermission::PictureUpscaler,
         "picture.filter" => PluginPermission::PictureFilter,
+        "agent.peers" => PluginPermission::AgentPeers,
         _ => return None,
     })
 }
@@ -669,5 +739,19 @@ mod tests {
         assert!(!scoped_policy.allows_target("downloads.delete", CliTargetKind::EngineCommand));
         assert!(!scoped_policy.allows_target("ui.activate", CliTargetKind::SessionCommand));
         assert!(scoped_policy.allows_target("catalog", CliTargetKind::Catalog));
+
+        let peers = Pack::from_pack(&json!({
+            "id": "erika.lan-peers", "name": "局域网互联", "version": "1.0.0",
+            "category": "tools", "permissions": ["agent.peers"],
+            "media": [{"src": "media/demo.gif", "kind": "gif", "caption": "联机演示"}]
+        }))
+        .unwrap();
+        assert_eq!(peers.tags(), vec![PluginPermission::AgentPeers]);
+        assert_eq!(peers.media.len(), 1);
+        assert_eq!(Pack::from_installed(&peers.to_value()).unwrap(), peers);
+        let peer_policy = peers.cli_policy();
+        assert!(peer_policy.allows_target("erika.peer_status", CliTargetKind::EngineCommand));
+        assert!(peer_policy.allows_target("erika.peer_configure_server", CliTargetKind::EngineCommand));
+        assert!(!peer_policy.allows_target("downloads.delete", CliTargetKind::EngineCommand));
     }
 }

@@ -103,6 +103,7 @@ fn run(
         Some(skills.clone()),
         prompt,
         "请记住这个页面",
+        None,
         move |e| tx.send(e).unwrap(),
     );
     let mut approvals = 0;

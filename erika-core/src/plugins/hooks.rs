@@ -93,6 +93,8 @@ impl ErikaEngine {
             Purpose::Suggest(tag) if tag == self.plugins.suggesting => self.take_suggestions(value),
             Purpose::Resolve(tag) => self.resolver_answered(id, tag, value, error),
             Purpose::Danmaku(tag) => self.chain_answered(id, tag),
+            Purpose::ResourceSearch(tag) => self.resource_search_answered(id, tag, value, error),
+            Purpose::Tool(tag) => self.plugin_tool_answered(id, tag, value, error),
             _ => {}
         }
     }

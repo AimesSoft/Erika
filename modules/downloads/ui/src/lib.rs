@@ -12,6 +12,8 @@ pub struct DownloadsDraft {
     pub link: String,
     pub torrent: MediaSource,
     pub place: MediaSource,
+    /// Query typed in the plugin resource search modal.
+    pub search_query: String,
 }
 
 /// Mounted everywhere: the clock that reads progress while something
@@ -22,6 +24,9 @@ pub fn downloads_clock(app: erika::Client, downloads: downloads::Client) -> impl
         Stack {
             if downloads.adding.open {
                 download_add(app: app, downloads: downloads)
+            }
+            if app.resource_search.open {
+                download_resource_search(app: app)
             }
             Timer(interval: 1.0, enabled: downloads.running) => downloads.tick()
             if let Some(notice) = downloads.notice {
@@ -266,6 +271,9 @@ pub fn download_add(
                         if !window.tv {
                             Button(id: read_torrent, label: tr! { "zh-Hans" => "选择种子文件", "en" => "Choose a torrent file" }, icon: "folder", shape: capsule, height: 30, pick: draft.torrent, files: ".torrent") => downloads.read_file(draft.torrent)
                         }
+                        if app.has_resource_search {
+                            Button(id: search_resources, label: tr! { "zh-Hans" => "搜索资源", "en" => "Search resources" }, icon: "magnifyingglass", shape: capsule, height: 30) => app.open_resource_search()
+                        }
                         Spacer
                     }
                     if downloads.adding.reading {
@@ -334,6 +342,78 @@ pub fn download_add(
                         Spacer
                         Button(id: cancel_add, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, shape: capsule, height: 32) => downloads.close_add()
                         Button(id: confirm_add, label: tr! { "zh-Hans" => "添加", "en" => "Add" }, icon: "arrow.down", shape: capsule, height: 32, prominence: prominent, clears: draft.link) => downloads.add(draft.link)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Plugin-powered torrent / magnet resource search modal opened from `download_add`.
+#[component]
+pub fn download_resource_search(
+    app: erika::Client,
+    #[session] draft: DownloadsDraft,
+) -> impl View {
+    ui! {
+        Modal(width: 680, appear: pop_in, disappear: fade) {
+            Column(gap: 12, padding: 24) {
+                Row(gap: 8, align: center) {
+                    Text(content: tr! { "zh-Hans" => "搜索资源", "en" => "Search resources" }, style: title2)
+                    Spacer
+                    IconButton(id: close_resource_search, label: tr! { "zh-Hans" => "关闭", "en" => "Close" }, icon: "xmark", prominence: plain, shortcut: app.keys.back) => app.close_resource_search()
+                }
+                Row(gap: 8, align: center) {
+                    TextInput(id: resource_search_query, label: tr! { "zh-Hans" => "关键词", "en" => "Keyword" }, label_hidden: true, value: draft.search_query, prompt: tr! { "zh-Hans" => "番剧名、字幕组或关键词", "en" => "Show title, fansub, or keyword" }) => app.search_resources(draft.search_query, app.resource_search.source)
+                    Button(id: run_resource_search, label: tr! { "zh-Hans" => "搜索", "en" => "Search" }, icon: "magnifyingglass", shape: capsule, height: 32, prominence: prominent, enabled: !app.resource_search.searching) => app.search_resources(draft.search_query, app.resource_search.source)
+                }
+                ScrollView(axis: horizontal, indicators: mouse) {
+                    Row(gap: 6, align: center) {
+                        if "" == app.resource_search.source {
+                            Button(id: resource_source_all_active, label: tr! { "zh-Hans" => "全部", "en" => "All" }, prominence: prominent, shape: chip, height: 28, variant: library_chip) => app.set_resource_search_source("")
+                        } else {
+                            Button(id: resource_source_all, label: tr! { "zh-Hans" => "全部", "en" => "All" }, shape: chip, height: 28, variant: library_chip) => app.set_resource_search_source("")
+                        }
+                        ForEach(items: app.resource_search_sources, key: id) |src| {
+                            if src.id == app.resource_search.source {
+                                Button(id: resource_source_selected, label: src.name, prominence: prominent, shape: chip, height: 28, variant: library_chip) => app.set_resource_search_source(src.id)
+                            } else {
+                                Button(id: resource_source, label: src.name, shape: chip, height: 28, variant: library_chip) => app.set_resource_search_source(src.id)
+                            }
+                        }
+                    }
+                }
+                if app.resource_search.searching {
+                    Progress(label: tr! { "zh-Hans" => "正在搜索…", "en" => "Searching…" })
+                } else if "" != app.resource_search.error {
+                    Text(content: app.resource_search.error, style: caption, emphasis: secondary, lines: 3)
+                } else if !app.resource_search.has_items && "" != app.resource_search.query {
+                    Text(content: tr! { "zh-Hans" => "没有找到匹配的资源", "en" => "No matching resources" }, style: caption, emphasis: secondary)
+                }
+                if app.resource_search.has_items {
+                    ScrollView {
+                        Stack(variant: row_group) {
+                            Column(gap: 0) {
+                                ForEach(items: app.resource_search.items, key: id) |item| {
+                                    Column(gap: 0) {
+                                        if !item.first { Divider }
+                                        Row(gap: 12, padding_x: 14, padding_y: 10, align: center) {
+                                            Column(gap: 3) {
+                                                Text(content: item.title, font_size: 13, lines: 2)
+                                                if "" != item.meta {
+                                                    Text(content: item.meta, style: caption, emphasis: secondary, lines: 1)
+                                                }
+                                            }
+                                            Spacer
+                                            Row(gap: 6, align: center) {
+                                                Button(id: preview_searched_resource, label: tr! { "zh-Hans" => "预览", "en" => "Preview" }, shape: capsule, height: 28) => app.preview_searched_resource(item.magnet)
+                                                Button(id: add_searched_resource, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, shape: capsule, height: 28, prominence: prominent) => app.add_searched_resource(item.magnet)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

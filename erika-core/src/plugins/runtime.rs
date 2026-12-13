@@ -30,6 +30,10 @@ pub enum Purpose {
     Danmaku(u64),
     /// Folders to download a torrent into.
     Suggest(u64),
+    /// Torrent/magnet resource search for the downloader modal.
+    ResourceSearch(u64),
+    /// AI assistant tool call (`pluginInvokeTool`).
+    Tool(u64),
     /// A request's answer, or reading back what continuations queued.
     Settle,
 }
@@ -99,6 +103,31 @@ impl Runtime {
              get handleAction() { return typeof pluginHandleUIAction === 'function' ? pluginHandleUIAction : undefined; },\n\
              get resolveUrl() { return typeof pluginResolveUrl === 'function' ? pluginResolveUrl : undefined; },\n\
              get downloadSuggestions() { return typeof pluginDownloadSuggestions === 'function' ? pluginDownloadSuggestions : undefined; },\n\
+             get searchResources() {\n\
+               if (typeof pluginSearchResources !== 'function') return undefined;\n\
+               return function (queryOrInput, source, page) {\n\
+                 var arg = (queryOrInput && typeof queryOrInput === 'object')\n\
+                   ? queryOrInput\n\
+                   : { query: queryOrInput == null ? '' : String(queryOrInput), source: source == null ? '' : String(source), page: page == null ? 1 : Number(page) };\n\
+                 return pluginSearchResources(arg);\n\
+               };\n\
+             },\n\
+             get invokeTool() {\n\
+               if (typeof pluginInvokeTool !== 'function') return undefined;\n\
+               return function (nameOrInput, argsJson) {\n\
+                 if (nameOrInput && typeof nameOrInput === 'object') {\n\
+                   var parsed = nameOrInput.args;\n\
+                   if (parsed === undefined && typeof nameOrInput.argsJson === 'string') {\n\
+                     parsed = nameOrInput.argsJson.trim() ? JSON.parse(nameOrInput.argsJson) : {};\n\
+                   }\n\
+                   return pluginInvokeTool(nameOrInput.name, parsed === undefined ? {} : parsed);\n\
+                 }\n\
+                 var args = typeof argsJson === 'string'\n\
+                   ? (argsJson.trim() ? JSON.parse(argsJson) : {})\n\
+                   : (argsJson === undefined ? {} : argsJson);\n\
+                 return pluginInvokeTool(nameOrInput, args);\n\
+               };\n\
+             },\n\
              };\n",
         );
         source.push_str(&format!("__erikaLoad({snapshot});\n"));

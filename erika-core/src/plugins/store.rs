@@ -8,7 +8,7 @@
 //! A plugin handed around on its own is a package, `.epk`: a zip archive of
 //! its folder, `pack.json` at its root. Installed, it is that folder again.
 
-use super::pack::Pack;
+use super::pack::{Pack, PackMedia};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -95,6 +95,8 @@ pub struct Listing {
     pub files: Files,
     /// Its icon, where the market keeps it.
     pub image: Option<String>,
+    /// Declared gallery screenshots / GIFs (`pack.json` `media`).
+    pub media: Vec<PackMedia>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,6 +220,7 @@ pub fn read_index(address: &str) -> Result<Vec<Listing>, String> {
                 pack,
                 files: Files::Script(script),
                 image: None,
+                media: Vec::new(),
             });
         } else if let Some(path) = entry.get("path").and_then(Value::as_str) {
             let Ok(pack) = Pack::from_pack(entry) else {
@@ -228,10 +231,12 @@ pub fn read_index(address: &str) -> Result<Vec<Listing>, String> {
                 let address = format!("{folder}/{image}");
                 cached_image(&address).unwrap_or(address)
             });
+            let media = pack.media.clone();
             listings.push(Listing {
                 pack,
                 files: Files::Folder(folder),
                 image,
+                media,
             });
         }
     }
@@ -279,10 +284,12 @@ fn local_listings() -> Vec<Listing> {
                 std::fs::write(&path, read_entry(&mut archive, name).ok()?).ok()?;
                 Some(bern::prelude::MediaSource::file(path).url)
             });
+            let media = pack.media.clone();
             Some(Listing {
                 pack,
                 files: Files::Local(package),
                 image,
+                media,
             })
         })
         .collect()
@@ -293,6 +300,34 @@ pub fn package_file(package: &[u8], name: &str) -> Result<Vec<u8>, String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(package))
         .map_err(|_| "这不是 Erika 插件包".to_string())?;
     read_entry(&mut archive, name)
+}
+
+/// Extract one relative media/image asset from a bundled `.epk` package into a
+/// local cache directory so `Image(source: ...)` can display PNG/JPG/WebP/GIF files.
+pub(super) fn cache_package_asset(id: &str, package: &[u8], relative: &str) -> Option<String> {
+    let relative = relative.trim_start_matches("./");
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative.starts_with('\\')
+        || relative.contains(':')
+        || relative
+            .split(['/', '\\'])
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    let bytes = package_file(package, relative).ok()?;
+    let base = bern::storage::cache_dir()
+        .map(|dir| dir.join("plugin-media"))
+        .or_else(|| folder().map(|dir| dir.join(".media")))?;
+    let target = base.join(id).join(relative);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    if std::fs::read(&target).ok().as_deref() != Some(bytes.as_slice()) {
+        std::fs::write(&target, &bytes).ok()?;
+    }
+    Some(bern::prelude::MediaSource::file(target).url)
 }
 
 /// One file of an opened package, whole.
@@ -350,6 +385,11 @@ pub fn install(listing: &Listing) -> Result<Pack, String> {
             for file in pack.shader_files() {
                 let bytes = resource(&format!("{address}/{file}"), Resource::Script)?;
                 assets.push((file, bytes));
+            }
+            for file in pack.media_files() {
+                if let Ok(bytes) = resource(&format!("{address}/{file}"), Resource::Image) {
+                    assets.push((file, bytes));
+                }
             }
             validate_pack_shaders(&pack, |name| {
                 assets
@@ -432,6 +472,11 @@ pub fn import_folder(path: &Path) -> Result<Pack, String> {
     for file in pack.shader_files() {
         let bytes = std::fs::read(path.join(&file)).map_err(|_| format!("文件夹里没有 {file}"))?;
         assets.push((file, bytes));
+    }
+    for file in pack.media_files() {
+        if let Ok(bytes) = std::fs::read(path.join(&file)) {
+            assets.push((file, bytes));
+        }
     }
     validate_pack_shaders(&pack, |name| {
         assets

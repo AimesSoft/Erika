@@ -102,6 +102,7 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> std::
         {
             continue;
         }
+        println!("cargo:rerun-if-changed={}", path.display());
         if path.is_dir() {
             collect(root, &path, files)?;
         } else {

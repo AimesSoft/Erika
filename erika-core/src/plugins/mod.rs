@@ -11,6 +11,7 @@
 
 mod catalog;
 mod deadline;
+mod extensions;
 mod hooks;
 mod http;
 mod links;
@@ -21,6 +22,8 @@ mod sources;
 pub(crate) mod store;
 #[cfg(feature = "bern-module-anime")]
 mod watched;
+
+pub(crate) use extensions::closed_resource_search;
 
 use crate::{ErikaEngine, in_background, markdown};
 use bern::CommandError;
@@ -112,6 +115,10 @@ pub(crate) struct Extensions {
     pub strip: Option<PluginColor>,
     /// The danmaku density chart along the bottom, and its color.
     pub density: Option<PluginColor>,
+    /// Resource search provider for the downloader modal (`extend.resourceSearch`).
+    pub resource_search: Option<extensions::ResourceSearchProvider>,
+    /// AI assistant tools registered by this plugin (`extend.agentTools`).
+    pub agent_tools: Vec<extensions::PluginAgentTool>,
 }
 
 /// One upscaler model or post-process filter declared by an enabled plugin.
@@ -157,6 +164,8 @@ enum Done {
     ),
     /// A plugin's parsed README, with public market pictures localized.
     Readme(String, Result<Vec<DocBlock>, String>),
+    /// An in-flight plugin resource search timed out.
+    ResourceSearchTimeout(u64),
 }
 
 /// Capture the engine wake target before starting async work. A discarded engine
@@ -204,6 +213,10 @@ pub(crate) struct Plugins {
     next_tag: u64,
     /// The download whose folders the plugins are asked for.
     suggesting: u64,
+    /// In-flight resource search across registered plugins.
+    active_resource_search: Option<extensions::ActiveResourceSearch>,
+    /// Pending AI tool invocations (`erika.call_plugin_tool`).
+    tool_calls: HashMap<u64, extensions::PendingToolCall>,
     /// The link a plugin is resolving.
     resolution: Option<links::Resolution>,
     source_metadata: sources::metadata::Queue,
@@ -241,6 +254,8 @@ impl Default for Plugins {
             extensions: HashMap::new(),
             next_tag: 1,
             suggesting: 0,
+            active_resource_search: None,
+            tool_calls: HashMap::new(),
             resolution: None,
             source_metadata: sources::metadata::Queue::default(),
             #[cfg(feature = "bern-module-anime")]
@@ -339,54 +354,254 @@ pub(crate) fn closed_info() -> PluginInfo {
     }
 }
 
-/// Where a plugin's `README.md` is: in its folder once installed, else
-/// beside what the market lists, or in the package this build carries.
-enum Readme {
-    File(PathBuf),
-    Address(String),
-    Package(&'static [u8]),
+/// Where a plugin's `README.md` and `media/` assets live: in its folder once
+/// installed, beside what the market lists, or in the package this build carries.
+struct PluginDocSource {
+    id: String,
+    installed_dir: Option<PathBuf>,
+    listing_files: Option<store::Files>,
+    media: Vec<pack::PackMedia>,
 }
 
-impl Readme {
-    fn of(installed: Option<&Installed>, listing: Option<&store::Listing>) -> Option<Readme> {
-        if let Some(path) = installed
-            .map(|plugin| plugin.dir.join("README.md"))
-            .filter(|path| path.is_file())
-        {
-            return Some(Readme::File(path));
+const EPK_BASE_PREFIX: &str = "epk://local/";
+
+fn looks_like_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("file://")
+        || trimmed.starts_with(EPK_BASE_PREFIX)
+        || trimmed.starts_with('/')
+}
+
+fn normalized_media_key(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("./")
+        .trim_start_matches(EPK_BASE_PREFIX)
+        .replace('\\', "/")
+}
+
+fn relative_suffix_for(url: &str, base_dir_url: Option<&str>, folder_url: Option<&str>) -> Option<String> {
+    if let Some(rel) = url.strip_prefix(EPK_BASE_PREFIX) {
+        return Some(normalized_media_key(rel));
+    }
+    if let Some(dir_url) = base_dir_url
+        && let Some(rest) = url.strip_prefix(dir_url)
+    {
+        return Some(normalized_media_key(rest.trim_start_matches('/')));
+    }
+    if let Some(folder) = folder_url
+        && let Some(rest) = url.strip_prefix(folder)
+    {
+        return Some(normalized_media_key(rest.trim_start_matches('/')));
+    }
+    None
+}
+
+impl PluginDocSource {
+    fn of(
+        id: &str,
+        installed: Option<&Installed>,
+        listing: Option<&store::Listing>,
+    ) -> Option<PluginDocSource> {
+        let installed_dir = installed.map(|plugin| plugin.dir.clone());
+        let listing_files = listing.map(|l| l.files.clone());
+        let media = installed
+            .map(|plugin| plugin.pack.media.clone())
+            .filter(|list| !list.is_empty())
+            .or_else(|| {
+                listing
+                    .map(|l| {
+                        if !l.media.is_empty() {
+                            l.media.clone()
+                        } else {
+                            l.pack.media.clone()
+                        }
+                    })
+                    .filter(|list| !list.is_empty())
+            })
+            .unwrap_or_default();
+        let has_installed_readme = installed_dir
+            .as_ref()
+            .is_some_and(|dir| dir.join("README.md").is_file());
+        if !has_installed_readme && listing_files.is_none() && media.is_empty() {
+            return None;
         }
-        Some(match &listing?.files {
-            store::Files::Local(package) => Readme::Package(package),
-            store::Files::Folder(address) => Readme::Address(format!("{address}/README.md")),
-            store::Files::Script(address) => Readme::Address(store::beside(address, "README.md")),
+        Some(PluginDocSource {
+            id: id.to_string(),
+            installed_dir,
+            listing_files,
+            media,
         })
     }
 
-    /// Its text, and the address its relative links resolve beside.
-    fn read(self) -> Result<(String, String), String> {
-        let (bytes, base) = match self {
-            Readme::File(path) => {
-                let base = MediaSource::file(path.clone()).url;
-                (
-                    std::fs::read(&path).map_err(|error| error.to_string())?,
-                    base,
-                )
+    fn read_readme(&self) -> Option<(String, String)> {
+        if let Some(path) = self
+            .installed_dir
+            .as_ref()
+            .map(|dir| dir.join("README.md"))
+            .filter(|path| path.is_file())
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            let base = MediaSource::file(path).url;
+            return Some((String::from_utf8_lossy(&bytes).into_owned(), base));
+        }
+        match self.listing_files.as_ref()? {
+            store::Files::Local(package) => {
+                let bytes = store::package_file(package, "README.md").ok()?;
+                Some((
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                    format!("{EPK_BASE_PREFIX}README.md"),
+                ))
             }
-            Readme::Address(address) => (store::readme(&address)?, address),
-            Readme::Package(package) => (store::package_file(package, "README.md")?, String::new()),
-        };
-        Ok((String::from_utf8_lossy(&bytes).into_owned(), base))
+            store::Files::Folder(address) => {
+                let url = format!("{address}/README.md");
+                let bytes = store::readme(&url).ok()?;
+                Some((String::from_utf8_lossy(&bytes).into_owned(), url))
+            }
+            store::Files::Script(address) => {
+                let url = store::beside(address, "README.md");
+                let bytes = store::readme(&url).ok()?;
+                Some((String::from_utf8_lossy(&bytes).into_owned(), url))
+            }
+        }
     }
 
-    /// Parse and download on the existing worker, not the engine/UI thread.
+    fn resolve_relative_asset(&self, relative: &str) -> Option<String> {
+        let rel = normalized_media_key(relative);
+        if rel.is_empty() {
+            return None;
+        }
+        if let Some(dir) = &self.installed_dir {
+            let local = dir.join(&rel);
+            if local.is_file() {
+                return Some(MediaSource::file(local).url);
+            }
+        }
+        match self.listing_files.as_ref()? {
+            store::Files::Local(package) => store::cache_package_asset(&self.id, package, &rel),
+            store::Files::Folder(folder) => {
+                let remote = format!("{folder}/{rel}");
+                Some(store::cached_image(&remote).unwrap_or(remote))
+            }
+            store::Files::Script(script) => {
+                let remote = store::beside(script, &rel);
+                Some(store::cached_image(&remote).unwrap_or(remote))
+            }
+        }
+    }
+
+    fn resolve_url(&self, url: &str) -> Option<String> {
+        if let Some(rel) = url.strip_prefix(EPK_BASE_PREFIX) {
+            return self.resolve_relative_asset(rel);
+        }
+        if url.starts_with("file://") {
+            if bern::files::file_path(url).is_some_and(|p| p.is_file()) {
+                return Some(url.to_string());
+            }
+            if let Some(dir) = &self.installed_dir {
+                let dir_url = MediaSource::file(dir.clone()).url;
+                if let Some(rel) = relative_suffix_for(url, Some(&dir_url), None)
+                    && let Some(found) = self.resolve_relative_asset(&rel)
+                {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+        if url.starts_with("https://") || url.starts_with("http://") {
+            return Some(store::cached_image(url).unwrap_or_else(|| url.to_string()));
+        }
+        self.resolve_relative_asset(url)
+    }
+
+    /// Parse README and merge `pack.media` gallery items on the worker thread.
     fn blocks(self) -> Result<Vec<DocBlock>, String> {
-        let (text, base) = self.read()?;
-        let mut blocks = markdown::blocks(&text, &base);
-        cache_readme_images(&mut blocks, store::cached_image);
+        let mut blocks = match self.read_readme() {
+            Some((text, base)) => markdown::blocks(&text, &base),
+            None => Vec::new(),
+        };
+        let installed_dir_url = self
+            .installed_dir
+            .as_ref()
+            .map(|dir| MediaSource::file(dir.clone()).url);
+        let folder_url = match self.listing_files.as_ref() {
+            Some(store::Files::Folder(folder)) => Some(folder.as_str()),
+            _ => None,
+        };
+        let mut seen = std::collections::HashSet::new();
+        for block in &mut blocks {
+            if !matches!(block.kind, DocKind::Image) {
+                continue;
+            }
+            let Some(image) = &mut block.image else {
+                continue;
+            };
+            let raw_url = image.url.clone();
+            seen.insert(raw_url.clone());
+            let rel_suffix =
+                relative_suffix_for(&raw_url, installed_dir_url.as_deref(), folder_url);
+            if let Some(rel) = &rel_suffix {
+                seen.insert(rel.clone());
+            }
+            let resolved = self.resolve_url(&raw_url).unwrap_or_else(|| raw_url.clone());
+            seen.insert(resolved.clone());
+            *image = MediaSource::new(resolved);
+            if block.text == raw_url || looks_like_url(&block.text) {
+                let matched_caption = self
+                    .media
+                    .iter()
+                    .find(|item| {
+                        let key = normalized_media_key(&item.src);
+                        item.src == raw_url
+                            || rel_suffix.as_deref() == Some(key.as_str())
+                    })
+                    .map(|item| item.caption.trim().to_string())
+                    .filter(|caption| !caption.is_empty());
+                block.text = matched_caption.unwrap_or_default();
+            }
+        }
+        let mut gallery = Vec::new();
+        for item in &self.media {
+            let key = normalized_media_key(&item.src);
+            if seen.contains(&item.src) || seen.contains(&key) {
+                continue;
+            }
+            let Some(resolved) = self.resolve_url(&item.src) else {
+                continue;
+            };
+            if seen.contains(&resolved) {
+                continue;
+            }
+            seen.insert(item.src.clone());
+            seen.insert(key);
+            seen.insert(resolved.clone());
+            gallery.push(DocBlock {
+                id: 0,
+                kind: DocKind::Image,
+                text: item.caption.trim().to_string(),
+                detail: String::new(),
+                marker: String::new(),
+                depth: 0,
+                image: Some(MediaSource::new(resolved)),
+            });
+        }
+        if !gallery.is_empty() {
+            let insert_at = usize::from(
+                blocks
+                    .first()
+                    .is_some_and(|block| matches!(block.kind, DocKind::Title)),
+            );
+            blocks.splice(insert_at..insert_at, gallery);
+        }
+        for (index, block) in blocks.iter_mut().enumerate() {
+            block.id = index as i64;
+        }
         Ok(blocks)
     }
 }
 
+#[cfg(test)]
 fn cache_readme_images(blocks: &mut [DocBlock], mut cache: impl FnMut(&str) -> Option<String>) {
     for block in blocks {
         if let Some(image) = &mut block.image {
@@ -424,6 +639,59 @@ mod market_readme_tests {
             images,
             vec!["file:///cache/icon.png", "https://example.com/a.png"]
         );
+    }
+
+    #[test]
+    fn pack_media_extracts_epk_gifs_and_deduplicates_readme_images() {
+        use std::io::Write;
+        let gif: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opt = zip::write::SimpleFileOptions::default();
+            zip.start_file("README.md", opt).unwrap();
+            zip.write_all(b"# Demo Plugin\n\nIntro text.\n\n![first](media/hero.gif)\n")
+                .unwrap();
+            zip.start_file("media/hero.gif", opt).unwrap();
+            zip.write_all(gif).unwrap();
+            zip.start_file("media/extra.gif", opt).unwrap();
+            zip.write_all(gif).unwrap();
+            zip.finish().unwrap();
+        }
+        let leaked: &'static [u8] = Box::leak(cursor.into_inner().into_boxed_slice());
+        let doc = PluginDocSource {
+            id: format!("test.media.{}", std::process::id()),
+            installed_dir: None,
+            listing_files: Some(store::Files::Local(leaked)),
+            media: vec![
+                pack::PackMedia {
+                    src: "media/hero.gif".into(),
+                    kind: "gif".into(),
+                    caption: "主展示".into(),
+                },
+                pack::PackMedia {
+                    src: "media/extra.gif".into(),
+                    kind: "gif".into(),
+                    caption: "补充动图".into(),
+                },
+            ],
+        };
+        let blocks = doc.blocks().unwrap();
+        // Block 0 is Title, Block 1 is the non-duplicate extra.gif inserted at top,
+        // and hero.gif in README is NOT duplicated and receives its caption.
+        assert!(matches!(blocks[0].kind, DocKind::Title));
+        assert!(matches!(blocks[1].kind, DocKind::Image));
+        assert_eq!(blocks[1].text, "补充动图");
+        assert!(blocks[1].image.as_ref().unwrap().url.starts_with("file://"));
+        assert!(blocks[1].image.as_ref().unwrap().url.ends_with("extra.gif"));
+
+        let image_blocks: Vec<&DocBlock> = blocks
+            .iter()
+            .filter(|b| matches!(b.kind, DocKind::Image))
+            .collect();
+        assert_eq!(image_blocks.len(), 2);
+        assert_eq!(image_blocks[1].text, "主展示");
+        assert!(image_blocks[1].image.as_ref().unwrap().url.ends_with("hero.gif"));
     }
 }
 
@@ -678,6 +946,7 @@ impl ErikaEngine {
                 #[cfg(feature = "bern-module-anime")]
                 Done::EpisodeWatched(tag, result) => self.plugin_watch_finished(tag, result),
                 Done::Readme(id, readme) => self.readme_read(&id, readme),
+                Done::ResourceSearchTimeout(tag) => self.resource_search_timeout(tag),
                 Done::Fetched(id, instance, request, answer) => {
                     self.plugin_fetched(&id, instance, request, answer);
                 }
@@ -746,6 +1015,12 @@ impl ErikaEngine {
         self.plugins.watches.stop(id);
         self.stop_source_metadata(id);
         self.resolver_stopped(id);
+        self.resource_search_plugin_stopped(id);
+        self.plugin_tool_stopped(id);
+        let had_peer_permission = self
+            .plugins
+            .find(id)
+            .is_some_and(|plugin| plugin.pack.has("agent.peers"));
         if let Some(mut runtime) = self.plugins.runtimes.remove(id) {
             // The context goes with it: `pluginOnDestroy` runs if it is quick.
             runtime.invoke("onDestroy", None, &Value::Null, 0, Purpose::Event);
@@ -754,6 +1029,19 @@ impl ErikaEngine {
         if self.plugins.extensions.remove(id).is_some() {
             self.apply_extensions();
         }
+        #[cfg(feature = "bern-agent")]
+        if had_peer_permission {
+            let any_peer_plugin_running = self.plugins.installed.iter().any(|plugin| {
+                plugin.pack.id != id
+                    && plugin.pack.has("agent.peers")
+                    && self.plugins.runtimes.contains_key(&plugin.pack.id)
+            });
+            if !any_peer_plugin_running {
+                let _ = self.peer_set_enabled_command(false);
+            }
+        }
+        #[cfg(not(feature = "bern-agent"))]
+        let _ = had_peer_permission;
         if let Some(plugin) = self.plugins.find_mut(id) {
             plugin.loaded = false;
             plugin.entries.clear();
@@ -879,7 +1167,11 @@ impl ErikaEngine {
             Err(error) => {
                 match purpose {
                     Purpose::Load => self.plugin_failed(id, error),
-                    Purpose::Resolve(_) | Purpose::Suggest(_) | Purpose::Danmaku(_) => {
+                    Purpose::Resolve(_)
+                    | Purpose::Suggest(_)
+                    | Purpose::Danmaku(_)
+                    | Purpose::ResourceSearch(_)
+                    | Purpose::Tool(_) => {
                         self.plugin_hook_answered(id, purpose, None, Some(error))
                     }
                     _ => eprintln!("erika: plugin {id}: {error}"),
@@ -961,10 +1253,20 @@ impl ErikaEngine {
                 .unwrap_or_default();
             self.apply_plugin_call(id, name, &args);
         }
+        let pending = reply.get("pending").and_then(Value::as_bool) == Some(true);
+        if pending && let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+            // Drain any `__later` / follow-up calls queued by resolved microtasks
+            // after `__erikaReply` returned synchronously.
+            runtime.drain();
+        }
         if matches!(
             purpose,
-            Purpose::Danmaku(_) | Purpose::Resolve(_) | Purpose::Suggest(_)
-        ) && reply.get("pending").and_then(Value::as_bool) != Some(true)
+            Purpose::Danmaku(_)
+                | Purpose::Resolve(_)
+                | Purpose::Suggest(_)
+                | Purpose::ResourceSearch(_)
+                | Purpose::Tool(_)
+        ) && !pending
         {
             self.plugin_hook_answered(id, purpose, reply.get("value").cloned(), error);
         }
@@ -1182,6 +1484,8 @@ impl ErikaEngine {
                     .density = overlays::shown_in(args.first());
                 self.apply_extensions();
             }
+            "extendResourceSearch" => self.register_resource_search(id, &pack, args),
+            "extendAgentTools" => self.register_agent_tools(id, args),
             "__later" => self.plugin_later(id, args),
             _ => {}
         }
@@ -1236,6 +1540,7 @@ impl ErikaEngine {
         self.state.download_quick_select = self.plugins.extensions().quick_select;
         self.plugin_controls_changed();
         self.show_plugin_overlays();
+        self.sync_plugin_extensions_state();
     }
 
     /// The account sync brought what was kept of the plugins from another
@@ -1813,21 +2118,21 @@ impl ErikaEngine {
             .or(listing.map(|listing| &listing.pack))
             .ok_or_else(|| CommandError::new("unknown_plugin", format!("没有插件 {id}")))?;
         let plugin = self.plugin_row(pack, installed, listing, &host);
-        let readme = Readme::of(installed, listing);
+        let doc = PluginDocSource::of(&id, installed, listing);
         self.state.plugin_info = PluginInfo {
             open: true,
-            loading: readme.is_some(),
+            loading: doc.is_some(),
             error: String::new(),
-            blocks: if readme.is_some() {
+            blocks: if doc.is_some() {
                 Vec::new()
             } else {
                 markdown::paragraph(&plugin.description)
             },
             plugin: Some(plugin),
         };
-        if let Some(readme) = readme {
+        if let Some(doc) = doc {
             in_background(&self.plugins.inbox, move || {
-                vec![Done::Readme(id, readme.blocks())]
+                vec![Done::Readme(id, doc.blocks())]
             });
         }
         Ok(())
@@ -2048,7 +2353,7 @@ fn manifest_of(script: &str) -> Result<Value, String> {
     let context = bern::script::Context::with_policy(bern::script::CliPolicy::deny_all())
         .map_err(|error| error.to_string())?;
     let stubs = "var __s = new Proxy(function(){ return __s; }, { get: function(){ return __s; } });\
-                 var player = __s, danmaku = __s, ui = __s, storage = __s, settings = __s, dev = __s, system = __s, process = __s, plugin = __s, net = __s, library = __s;\n";
+                 var player = __s, danmaku = __s, ui = __s, storage = __s, settings = __s, dev = __s, system = __s, process = __s, plugin = __s, net = __s, library = __s, extend = __s;\n";
     let source = format!(
         "{stubs}{script}\n;(typeof pluginManifest === 'undefined' ? null : JSON.parse(JSON.stringify(pluginManifest)));"
     );
@@ -2062,7 +2367,7 @@ fn manifest_of(script: &str) -> Result<Value, String> {
 }
 
 /// Wait for an evaluation on a worker thread.
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
     use std::task::{Context, Poll, Wake, Waker};
     struct Thread(std::thread::Thread);
     impl Wake for Thread {

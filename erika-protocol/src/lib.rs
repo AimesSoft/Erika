@@ -159,6 +159,61 @@ pub mod erika {
         pub folder: MediaSource,
     }
 
+    /// One search source exposed by an enabled resource-search plugin.
+    #[value]
+    pub struct ResourceSearchSource {
+        pub id: String,
+        #[content]
+        pub name: String,
+    }
+
+    /// One torrent/magnet search result returned by a resource-search plugin.
+    #[value]
+    pub struct ResourceSearchItem {
+        pub id: String,
+        #[content]
+        pub title: String,
+        pub magnet: String,
+        #[content]
+        pub size: String,
+        #[content]
+        pub date: String,
+        #[content]
+        pub fansub: String,
+        #[content]
+        pub source: String,
+        #[content]
+        pub meta: String,
+        pub first: bool,
+    }
+
+    /// State of the downloader's plugin resource search modal.
+    #[value]
+    pub struct ResourceSearchState {
+        pub open: bool,
+        #[content]
+        pub query: String,
+        pub source: String,
+        pub searching: bool,
+        #[content]
+        pub error: String,
+        pub items: Vec<ResourceSearchItem>,
+        pub has_items: bool,
+    }
+
+    /// An inbound LAN peer assistant request awaiting local confirmation
+    /// when `TokenAndApproval` mode is active.
+    #[value]
+    pub struct PeerAsking {
+        pub id: i64,
+        #[content]
+        pub remote_addr: String,
+        #[content]
+        pub kind: String,
+        #[content]
+        pub summary: String,
+    }
+
     #[value]
     pub enum DanmakuArea {
         #[label(tr! { "zh-Hans" => "半屏", "en" => "Half" })]
@@ -376,6 +431,10 @@ pub mod erika {
         /// Bundled RGB post-processing shaders (e.g. CRT filters).
         #[label(tr! { "zh-Hans" => "画面滤镜", "en" => "Picture filters" })]
         PictureFilter,
+        /// LAN cross-device assistant interop: configure local peer server,
+        /// access tokens, and paired remote Erika assistants.
+        #[label(tr! { "zh-Hans" => "局域网助手互联", "en" => "LAN assistant interop" })]
+        AgentPeers,
     }
     #[value]
     pub struct PluginTag {
@@ -1299,6 +1358,12 @@ pub mod erika {
         pub download_quick_select: bool,
         pub download_suggestions: Vec<FolderSuggestion>,
         pub has_download_suggestions: bool,
+        /// A plugin registered resource search for the downloader's add-task modal.
+        pub has_resource_search: bool,
+        pub resource_search_sources: Vec<ResourceSearchSource>,
+        pub resource_search: ResourceSearchState,
+        /// An inbound LAN peer assistant request waiting for user approval.
+        pub peer_asking: Option<PeerAsking>,
         pub accent: Accent,
         pub appearance: Appearance,
         pub app_icon: AppIcon,
@@ -1514,6 +1579,64 @@ pub mod erika {
             color: PluginColor,
         ) -> Result<(), CommandError>;
         fn dismiss_plugin_message(&mut self) -> Result<(), CommandError>;
+        /// Open the downloader's plugin resource search modal.
+        fn open_resource_search(&mut self) -> Result<(), CommandError>;
+        /// Close the downloader's plugin resource search modal.
+        fn close_resource_search(&mut self) -> Result<(), CommandError>;
+        /// Select the active resource search source (`""` for all sources).
+        fn set_resource_search_source(&mut self, source: String) -> Result<(), CommandError>;
+        /// Query enabled resource-search plugins asynchronously.
+        fn search_resources(&mut self, query: String, source: String) -> Result<(), CommandError>;
+        /// Close resource search and preview the chosen magnet link in the downloader.
+        fn preview_searched_resource(&mut self, magnet: String) -> Result<(), CommandError>;
+        /// Close resource search and start downloading the chosen magnet link immediately.
+        fn add_searched_resource(&mut self, magnet: String) -> Result<(), CommandError>;
+        /// Invoke a tool declared by an enabled plugin via `extend.agentTools`.
+        #[errors("unknown_plugin", "unknown_tool", "invalid_arguments", "plugin_tool_failed", "plugin_tool_timeout")]
+        fn call_plugin_tool(
+            &mut self,
+            plugin_id: String,
+            tool: String,
+            args_json: String,
+        ) -> Result<String, CommandError>;
+        /// Enable or disable mounting the LAN peer registry on the assistant;
+        /// disabling also stops any running LAN peer server.
+        fn peer_set_enabled(&mut self, enabled: bool) -> Result<String, CommandError>;
+        /// Return current LAN peer server status, local LAN URLs, and redacted peers as JSON.
+        fn peer_status(&mut self) -> Result<String, CommandError>;
+        /// Configure and start/update/stop the local LAN peer HTTP server and UDP beacon.
+        fn peer_configure_server(
+            &mut self,
+            enabled: bool,
+            port: i64,
+            device_name: String,
+            auth_token: String,
+            auth_mode: String,
+            discoverable: bool,
+        ) -> Result<String, CommandError>;
+        /// Reveal the current local LAN peer Bearer token for pairing another device.
+        fn peer_reveal_token(&mut self) -> Result<String, CommandError>;
+        /// Regenerate and persist a fresh local LAN peer Bearer token.
+        fn peer_regenerate_token(&mut self) -> Result<String, CommandError>;
+        /// Add or update a remote LAN peer device entry.
+        fn peer_upsert(
+            &mut self,
+            id: String,
+            name: String,
+            base_url: String,
+            token: String,
+            enabled: bool,
+            allow_delegate: bool,
+            allow_cli: bool,
+        ) -> Result<String, CommandError>;
+        /// Remove a configured remote LAN peer device entry.
+        fn peer_remove(&mut self, id: String) -> Result<String, CommandError>;
+        /// Broadcast a UDP LAN discovery probe for nearby Erika peer devices.
+        fn peer_discover(&mut self, timeout_ms: i64) -> Result<String, CommandError>;
+        /// Probe a configured remote LAN peer to verify connectivity and authentication.
+        fn peer_probe(&mut self, id: String) -> Result<String, CommandError>;
+        /// Allow or deny the currently displayed inbound LAN peer request.
+        fn peer_decide_inbound(&mut self, allow: bool) -> Result<(), CommandError>;
         /// Start the plugins that wait; the interface's clock calls it.
         fn plugins_tick(&mut self) -> Result<(), CommandError>;
         fn show_notice(&mut self, notice: Notice) -> Result<(), CommandError>;
@@ -1920,6 +2043,8 @@ pub mod erika {
         /// comment, tags, privacy, and per-episode watched state directly by
         /// `subject_id` without requiring a local library entry.
         fn bangumi_subject(&self, subject_id: i64, answer: Answer<BangumiSubjectDetail>);
+        /// Return a JSON array of AI tools registered by enabled plugins via `extend.agentTools`.
+        fn plugin_tools(&self, answer: Answer<String>);
     }
 }
 
@@ -1952,6 +2077,20 @@ impl Default for erika::BangumiAccount {
             settings_window: false,
             expired: false,
             captcha: None,
+        }
+    }
+}
+
+impl Default for erika::ResourceSearchState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            source: String::new(),
+            searching: false,
+            error: String::new(),
+            items: Vec::new(),
+            has_items: false,
         }
     }
 }

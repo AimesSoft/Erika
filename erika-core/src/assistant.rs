@@ -2,6 +2,8 @@
 use erika_protocol::erika::{ChatHistory, ChatState};
 #[cfg(feature = "bern-agent")]
 mod history;
+#[cfg(feature = "bern-agent")]
+pub(crate) mod peers;
 
 pub(super) fn initial() -> ChatState {
     ChatState {
@@ -110,6 +112,55 @@ mod inactive {
         ) -> Result<(), CommandError> {
             disabled()
         }
+        pub(crate) fn peer_set_enabled_command(&mut self, _enabled: bool) -> Result<String, CommandError> {
+            Err(CommandError::new("disabled", "Assistant unavailable"))
+        }
+        pub(crate) fn peer_status_command(&mut self) -> Result<String, CommandError> {
+            Err(CommandError::new("disabled", "Assistant unavailable"))
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn peer_configure_server_command(
+            &mut self,
+            _enabled: bool,
+            _port: i64,
+            _device_name: String,
+            _auth_token: String,
+            _auth_mode: String,
+            _discoverable: bool,
+        ) -> Result<String, CommandError> {
+            Err(CommandError::new("disabled", "Assistant unavailable"))
+        }
+        pub(crate) fn peer_reveal_token_command(&mut self) -> Result<String, CommandError> {
+            Err(CommandError::new("disabled", "Assistant unavailable"))
+        }
+        pub(crate) fn peer_regenerate_token_command(&mut self) -> Result<String, CommandError> {
+            Err(CommandError::new("disabled", "Assistant unavailable"))
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn peer_upsert_command(
+            &mut self,
+            _id: String,
+            _name: String,
+            _base_url: String,
+            _token: String,
+            _enabled: bool,
+            _allow_delegate: bool,
+            _allow_cli: bool,
+        ) -> Result<String, CommandError> {
+            Err(CommandError::new("disabled", "Assistant unavailable"))
+        }
+        pub(crate) fn peer_remove_command(&mut self, _id: String) -> Result<String, CommandError> {
+            Err(CommandError::new("disabled", "Assistant unavailable"))
+        }
+        pub(crate) fn peer_discover_command(&mut self, _timeout_ms: i64) -> Result<String, CommandError> {
+            Err(CommandError::new("disabled", "Assistant unavailable"))
+        }
+        pub(crate) fn peer_probe_command(&mut self, _id: String) -> Result<String, CommandError> {
+            Err(CommandError::new("disabled", "Assistant unavailable"))
+        }
+        pub(crate) fn peer_decide_inbound_command(&mut self, _allow: bool) -> Result<(), CommandError> {
+            disabled()
+        }
     }
 }
 #[cfg(feature = "bern-agent")]
@@ -148,14 +199,26 @@ mod active {
         "erika.remote_control",
         "erika.browser_file",
         "erika.browser_exchange",
+        "erika.peer_set_enabled",
+        "erika.peer_status",
+        "erika.peer_configure_server",
+        "erika.peer_reveal_token",
+        "erika.peer_regenerate_token",
+        "erika.peer_upsert",
+        "erika.peer_remove",
+        "erika.peer_discover",
+        "erika.peer_probe",
+        "erika.peer_decide_inbound",
     ];
-    fn cli_policy() -> agent::CliPolicy {
+    pub(super) fn cli_policy() -> agent::CliPolicy {
         agent::CliPolicy::allow_all()
             .deny_many(DENIED_COMMANDS.iter().copied())
             .deny_state("chat.*")
     }
     fn is_denied_command(target: &str) -> bool {
-        target.starts_with("erika.chat_") || DENIED_COMMANDS.contains(&target)
+        target.starts_with("erika.chat_")
+            || target.starts_with("erika.peer_")
+            || DENIED_COMMANDS.contains(&target)
     }
     /// Operations that write/overwrite remote cloud data, change remote account
     /// state, delete downloaded files, or install/uninstall external plugins.
@@ -182,7 +245,7 @@ mod active {
                 | "erika.uninstall_plugin"
         )
     }
-    fn permission(action: &Action) -> Decision {
+    pub(super) fn permission(action: &Action) -> Decision {
         match action {
             Action::WebSearch { source, .. } if source == "DeepSeek" => Decision::Allow,
             Action::Command {
@@ -199,6 +262,7 @@ mod active {
                 }
             }
             Action::RememberSkill { .. } => Decision::Allow,
+            Action::RemotePeer { .. } => Decision::Allow,
             Action::Plugin { .. } => Decision::Ask,
             _ => Decision::Deny,
         }
@@ -372,6 +436,9 @@ mod active {
                 format!("{verb}插件「{id}」")
             }
             Action::WebSearch { query, .. } => format!("联网搜索「{}」", truncate_preview(query, 40)),
+            Action::RemotePeer { peer, detail, .. } => {
+                format!("向局域网设备「{peer}」发送请求：{}", truncate_preview(detail, 40))
+            }
         }
     }
 
@@ -520,6 +587,7 @@ mod active {
         skills: Option<Arc<agent::Skills>>,
         prompt: &str,
         context: &str,
+        plugin_tools_hint: Option<&str>,
         sink: impl Fn(Update) + Send + Sync + 'static,
     ) -> agent::RunHandle {
         let sink = Arc::new(sink);
@@ -563,12 +631,15 @@ mod active {
                 decision
             },
         );
-        let context: String = context.chars().take(256).collect();
-        let context = if context.is_empty() {
-            context
-        } else {
-            format!("当前 Erika 页面（供参考）：{context}")
-        };
+        let page_context: String = context.chars().take(256).collect();
+        let mut parts = Vec::new();
+        if !page_context.is_empty() {
+            parts.push(format!("当前 Erika 页面（供参考）：{page_context}"));
+        }
+        if let Some(hint) = plugin_tools_hint.filter(|s| !s.trim().is_empty()) {
+            parts.push(hint.to_string());
+        }
+        let context = parts.join("\n\n");
         agent.start_in_with_context(session, prompt, &context, move |event| {
             sink(Update::Agent(event))
         })
@@ -738,7 +809,11 @@ mod active {
             if prompt.is_empty() {
                 return Ok(());
             }
-            let agent = agent::current().map_err(error)?.with_deepseek_web_api();
+            let mut agent = agent::current().map_err(error)?.with_deepseek_web_api();
+            if self.peers.is_bridge_enabled() {
+                agent = agent.with_peers(Arc::clone(&self.peers.registry));
+            }
+            let plugin_tools_hint = self.plugin_tools_context_hint();
             if self.state.chat.thread_id.is_empty() {
                 self.state.chat.thread_id = uuid::Uuid::new_v4().to_string();
             }
@@ -762,6 +837,7 @@ mod active {
                 agent::Skills::application().ok().map(Arc::new),
                 prompt,
                 &context,
+                plugin_tools_hint.as_deref(),
                 self.sink(),
             ));
             Ok(())
@@ -1653,6 +1729,39 @@ mod active {
             assert_eq!(
                 permission(&command("erika.remote_control", json!({}))),
                 Decision::Deny
+            );
+            // LAN peer configuration/token commands are strictly denied to AI;
+            // plugin tools and paired RemotePeer actions are automatically allowed.
+            for peer_cmd in [
+                "erika.peer_status",
+                "erika.peer_configure_server",
+                "erika.peer_reveal_token",
+                "erika.peer_regenerate_token",
+                "erika.peer_upsert",
+                "erika.peer_remove",
+                "erika.peer_discover",
+                "erika.peer_probe",
+                "erika.peer_set_enabled",
+                "erika.peer_decide_inbound",
+            ] {
+                assert!(!policy.allows_target(peer_cmd, CliTargetKind::EngineCommand));
+                assert_eq!(permission(&command(peer_cmd, json!({}))), Decision::Deny);
+            }
+            assert!(policy.allows_target("erika.plugin_tools", CliTargetKind::EngineQuery));
+            assert!(policy.allows_target("erika.call_plugin_tool", CliTargetKind::EngineCommand));
+            assert_eq!(permission(&query("erika.plugin_tools")), Decision::Allow);
+            assert_eq!(
+                permission(&command("erika.call_plugin_tool", json!({"plugin_id":"p","tool":"t","args_json":"{}"}))),
+                Decision::Allow
+            );
+            assert_eq!(
+                permission(&Action::RemotePeer {
+                    peer: "desk".into(),
+                    operation: "ask".into(),
+                    detail: "帮我搜索新番".into(),
+                    read_only: false,
+                }),
+                Decision::Allow
             );
 
             // Human-readable approval descriptions never expose raw command IDs or JSON.

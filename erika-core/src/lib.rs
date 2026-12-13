@@ -49,6 +49,8 @@ const STILL: &str = "design/assets/still1.jpg";
 pub struct ErikaEngine {
     #[cfg(feature = "bern-agent")]
     chat: assistant::Runtime,
+    #[cfg(feature = "bern-agent")]
+    pub(crate) peers: assistant::peers::PeerHost,
     pub(crate) state: State,
     feedback_remaining: f64,
     pub(crate) plugins: plugins::Plugins,
@@ -232,6 +234,8 @@ impl Default for ErikaEngine {
             rate_override: None,
             #[cfg(feature = "bern-agent")]
             chat: assistant::Runtime::default(),
+            #[cfg(feature = "bern-agent")]
+            peers: assistant::peers::PeerHost::default(),
             state: State {
                 chat: assistant::initial(),
                 onboarding: onboarding::initial(),
@@ -269,6 +273,10 @@ impl Default for ErikaEngine {
                 download_quick_select: false,
                 download_suggestions: Vec::new(),
                 has_download_suggestions: false,
+                has_resource_search: false,
+                resource_search_sources: Vec::new(),
+                resource_search: plugins::closed_resource_search(),
+                peer_asking: None,
 
                 accent: Accent::Crimson,
                 appearance: Appearance::System,
@@ -680,6 +688,86 @@ impl erika::Commands for ErikaEngine {
     }
     fn dismiss_plugin_message(&mut self) -> Result<(), CommandError> {
         self.dismiss_plugin_message_command()
+    }
+    fn open_resource_search(&mut self) -> Result<(), CommandError> {
+        self.open_resource_search_command()
+    }
+    fn close_resource_search(&mut self) -> Result<(), CommandError> {
+        self.close_resource_search_command()
+    }
+    fn set_resource_search_source(&mut self, source: String) -> Result<(), CommandError> {
+        self.set_resource_search_source_command(source)
+    }
+    fn search_resources(&mut self, query: String, source: String) -> Result<(), CommandError> {
+        self.search_resources_command(query, source)
+    }
+    fn preview_searched_resource(&mut self, magnet: String) -> Result<(), CommandError> {
+        self.preview_searched_resource_command(magnet)
+    }
+    fn add_searched_resource(&mut self, magnet: String) -> Result<(), CommandError> {
+        self.add_searched_resource_command(magnet)
+    }
+    fn call_plugin_tool(
+        &mut self,
+        plugin_id: String,
+        tool: String,
+        args_json: String,
+    ) -> Result<String, CommandError> {
+        self.call_plugin_tool_command(plugin_id, tool, args_json)
+    }
+    fn peer_set_enabled(&mut self, enabled: bool) -> Result<String, CommandError> {
+        self.peer_set_enabled_command(enabled)
+    }
+    fn peer_status(&mut self) -> Result<String, CommandError> {
+        self.peer_status_command()
+    }
+    fn peer_configure_server(
+        &mut self,
+        enabled: bool,
+        port: i64,
+        device_name: String,
+        auth_token: String,
+        auth_mode: String,
+        discoverable: bool,
+    ) -> Result<String, CommandError> {
+        self.peer_configure_server_command(
+            enabled,
+            port,
+            device_name,
+            auth_token,
+            auth_mode,
+            discoverable,
+        )
+    }
+    fn peer_reveal_token(&mut self) -> Result<String, CommandError> {
+        self.peer_reveal_token_command()
+    }
+    fn peer_regenerate_token(&mut self) -> Result<String, CommandError> {
+        self.peer_regenerate_token_command()
+    }
+    fn peer_upsert(
+        &mut self,
+        id: String,
+        name: String,
+        base_url: String,
+        token: String,
+        enabled: bool,
+        allow_delegate: bool,
+        allow_cli: bool,
+    ) -> Result<String, CommandError> {
+        self.peer_upsert_command(id, name, base_url, token, enabled, allow_delegate, allow_cli)
+    }
+    fn peer_remove(&mut self, id: String) -> Result<String, CommandError> {
+        self.peer_remove_command(id)
+    }
+    fn peer_discover(&mut self, timeout_ms: i64) -> Result<String, CommandError> {
+        self.peer_discover_command(timeout_ms)
+    }
+    fn peer_probe(&mut self, id: String) -> Result<String, CommandError> {
+        self.peer_probe_command(id)
+    }
+    fn peer_decide_inbound(&mut self, allow: bool) -> Result<(), CommandError> {
+        self.peer_decide_inbound_command(allow)
     }
     fn plugins_tick(&mut self) -> Result<(), CommandError> {
         self.plugins_wake();
@@ -1607,7 +1695,10 @@ impl erika::Engine for ErikaEngine {
     /// account's token is renewed when it is old.
     fn wake(&mut self) {
         #[cfg(feature = "bern-agent")]
-        self.chat_wake();
+        {
+            self.chat_wake();
+            self.peers_wake();
+        }
         self.take_kernel_results();
         self.plugins_wake();
         #[cfg(feature = "bern-module-account")]

@@ -212,7 +212,7 @@ fn live_market_mirror_resources_and_isolated_install() {
             if candidate == address {
                 Err("simulated original outage".into())
             } else {
-                fetch_once(candidate)
+                fetch_once(candidate, LIMIT)
             }
         })
         .unwrap();

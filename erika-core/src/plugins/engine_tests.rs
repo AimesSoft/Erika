@@ -614,3 +614,150 @@ function pluginHandleUIAction(id) {{ apply(); return null; }}
     assert_eq!(engine.state.player.plugin_menu.len(), 1);
     assert!(engine.state.player.danmaku_density_shown);
 }
+
+#[test]
+fn plugin_resource_search_and_agent_tools_bridge_end_to_end() {
+    let root = folder();
+    let plugin_dir = root.join("src-resource-tools");
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("pack.json"),
+        serde_json::to_string(&json!({
+            "id": "test.resource_tools",
+            "name": "资源与工具测试插件",
+            "version": "1.0.0",
+            "category": "tools",
+            "permissions": ["network"],
+            "main": "main.js",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("main.js"),
+        r#"
+function pluginOnInitialize() {
+  extend.resourceSearch({
+    title: '番剧资源',
+    sources: [
+      { id: 'mikan', name: '蜜柑计划' },
+      { id: 'dmhy', name: '动漫花园' },
+    ],
+  });
+  extend.agentTools([
+    {
+      name: 'search_magnet',
+      description: '按关键词搜索番剧磁力链接',
+      parameters: {
+        type: 'object',
+        properties: { keyword: { type: 'string' } },
+        required: ['keyword'],
+      },
+    },
+  ]);
+}
+async function pluginSearchResources({ query, source, page }) {
+  return {
+    items: [
+      {
+        id: 'r1',
+        title: '[LoliHouse] ' + query + ' - 01',
+        magnet: 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567',
+        size: '420 MB',
+        date: '2026-12-13',
+        fansub: 'LoliHouse',
+        source: source || 'mikan',
+      },
+    ],
+  };
+}
+async function pluginInvokeTool(name, args) {
+  if (name === 'search_magnet') {
+    return { ok: true, keyword: args.keyword, count: 1 };
+  }
+  throw new Error('unsupported tool ' + name);
+}
+"#,
+    )
+    .unwrap();
+
+    let mut engine = ErikaEngine::default();
+    engine.plugins_wake();
+    engine
+        .import_plugin_command(MediaSource::file(&plugin_dir))
+        .unwrap();
+    settle(&mut engine, |engine| {
+        row(engine, "test.resource_tools").is_some_and(|p| p.loaded)
+            && engine.state.has_resource_search
+    });
+
+    // 1. Resource search registration & async hook execution.
+    assert_eq!(engine.state.resource_search_sources.len(), 2);
+    assert_eq!(engine.state.resource_search_sources[0].id, "mikan");
+    assert_eq!(engine.state.resource_search_sources[1].id, "dmhy");
+
+    engine.open_resource_search_command().unwrap();
+    assert!(engine.state.resource_search.open);
+    engine
+        .search_resources_command("芙莉莲".into(), "mikan".into())
+        .unwrap();
+    settle(&mut engine, |engine| {
+        !engine.state.resource_search.searching && engine.state.resource_search.has_items
+    });
+    assert_eq!(engine.state.resource_search.items.len(), 1);
+    let item = &engine.state.resource_search.items[0];
+    assert_eq!(item.title, "[LoliHouse] 芙莉莲 - 01");
+    assert_eq!(item.source, "mikan");
+    assert_eq!(item.fansub, "LoliHouse");
+    assert_eq!(item.size, "420 MB");
+    assert_eq!(item.meta, "mikan · LoliHouse · 420 MB · 2026-12-13");
+
+    // 2. Agent tools listing, context hint, and invocation.
+    let tools: Vec<Value> = serde_json::from_str(&engine.plugin_tools_json()).unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["plugin_id"], "test.resource_tools");
+    assert_eq!(tools[0]["name"], "search_magnet");
+    #[cfg(feature = "bern-agent")]
+    {
+        let hint = engine.plugin_tools_context_hint().unwrap();
+        assert!(hint.contains("erika.call_plugin_tool"));
+        assert!(hint.contains("search_magnet"));
+    }
+
+    let out_raw = engine
+        .call_plugin_tool_command(
+            "test.resource_tools".into(),
+            "search_magnet".into(),
+            r#"{"keyword":"芙莉莲"}"#.into(),
+        )
+        .unwrap();
+    let out: Value = serde_json::from_str(&out_raw).unwrap();
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["keyword"], "芙莉莲");
+    assert_eq!(out["count"], 1);
+
+    // Unknown tool fails cleanly with unknown_tool.
+    assert_eq!(
+        engine
+            .call_plugin_tool_command("test.resource_tools".into(), "missing".into(), "{}".into())
+            .unwrap_err()
+            .code,
+        "unknown_tool"
+    );
+
+    // Disabling plugin clears resource search and agent tools.
+    engine
+        .set_plugin_enabled_command("test.resource_tools".into(), false)
+        .unwrap();
+    assert!(!engine.state.has_resource_search);
+    assert!(!engine.state.resource_search.open);
+    assert_eq!(engine.plugin_tools_json(), "[]");
+    #[cfg(feature = "bern-agent")]
+    assert!(engine.plugin_tools_context_hint().is_none());
+
+    engine
+        .uninstall_plugin_command("test.resource_tools".into())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}

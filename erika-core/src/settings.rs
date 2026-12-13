@@ -2,6 +2,67 @@
 //! accounts and the plugin catalogue do not perform external operations.
 use super::*;
 
+/// Erika's unified credential store wrapper over `bern::secrets`, using a
+/// process-local in-memory store during unit tests so tests never touch the
+/// host OS keychain.
+#[cfg(feature = "bern-agent")]
+pub(crate) mod secrets {
+    use bern::CommandError;
+
+    #[cfg(test)]
+    fn test_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+        static STORE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, String>>,
+        > = std::sync::OnceLock::new();
+        STORE.get_or_init(Default::default)
+    }
+
+    pub(crate) fn read(key: &str) -> Result<Option<String>, CommandError> {
+        #[cfg(test)]
+        {
+            return Ok(test_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key)
+                .cloned());
+        }
+        #[cfg(not(test))]
+        {
+            bern::secrets::read(key)
+        }
+    }
+
+    pub(crate) fn write(key: &str, value: &str) -> Result<(), CommandError> {
+        #[cfg(test)]
+        {
+            test_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.to_string(), value.to_string());
+            return Ok(());
+        }
+        #[cfg(not(test))]
+        {
+            bern::secrets::write(key, value)
+        }
+    }
+
+    pub(crate) fn delete(key: &str) -> Result<(), CommandError> {
+        #[cfg(test)]
+        {
+            test_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(key);
+            return Ok(());
+        }
+        #[cfg(not(test))]
+        {
+            bern::secrets::delete(key)
+        }
+    }
+}
+
 pub const ALL_MODULES: &[&str] = &[
     #[cfg(feature = "bern-module-account")]
     "account",
@@ -459,6 +520,10 @@ impl erika::Queries for ErikaEngine {
                 });
             });
         }
+    }
+
+    fn plugin_tools(&self, answer: Answer<String>) {
+        answer.ok(self.plugin_tools_json());
     }
 }
 

@@ -864,6 +864,27 @@ pub fn main_window(
             }
             info_dialogs(app: app)
             danmaku_preload_dialog(app: app)
+            if let Some(asking) = app.peer_asking {
+                Modal(width: 420, appear: pop_in, disappear: fade) {
+                    Column(gap: 14, padding: 24) {
+                        Column(gap: 4) {
+                            Text(content: tr! { "zh-Hans" => "局域网助手请求", "en" => "LAN Assistant Request" }, style: title3)
+                            Text(content: asking.remote_addr, style: caption, emphasis: secondary, lines: 1)
+                        }
+                        Stack(variant: document_block, align: leading) {
+                            Row(padding: 12) {
+                                Text(content: asking.summary, lines: 5)
+                                Spacer
+                            }
+                        }
+                        Row(gap: 10, align: center) {
+                            Spacer
+                            Button(id: peer_inbound_deny, label: tr! { "zh-Hans" => "拒绝", "en" => "Deny" }, shape: capsule, height: 32) => app.peer_decide_inbound(false)
+                            Button(id: peer_inbound_allow, label: tr! { "zh-Hans" => "允许", "en" => "Allow" }, shape: capsule, height: 32, prominence: prominent) => app.peer_decide_inbound(true)
+                        }
+                    }
+                }
+            }
         }
     }
 }

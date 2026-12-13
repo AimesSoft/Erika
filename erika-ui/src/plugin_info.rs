@@ -131,7 +131,14 @@ pub fn document(blocks: Vec<DocBlock>, reading: bool) -> impl View {
                     DocKind::Rule => { Divider }
                     DocKind::Image => {
                         if let Some(picture) = block.image {
-                            Image(source: picture, width: 360, fit: contain)
+                            Stack(variant: document_block, align: center) {
+                                Column(gap: 8, padding: 10, align: center) {
+                                    Image(source: picture, width: if window.compact { 300.0 } else { 500.0 }, corner: 10, fit: contain, label: block.text)
+                                    if "" != block.text {
+                                        Text(content: block.text, style: caption, emphasis: secondary, lines: 2)
+                                    }
+                                }
+                            }
                         }
                     }
                     DocKind::Term => {

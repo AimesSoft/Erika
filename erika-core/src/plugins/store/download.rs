@@ -9,6 +9,7 @@ use std::time::Duration;
 use url::Url;
 
 const LIMIT: u64 = 8 << 20;
+const IMAGE_LIMIT: u64 = 16 << 20;
 const MIRRORS: [&str; 3] = [
     "https://gh-proxy.com/",
     "https://ghfast.top/",
@@ -47,7 +48,14 @@ fn candidates(address: &str) -> Vec<String> {
     urls
 }
 
-fn fetch_once(address: &str) -> Result<Vec<u8>, String> {
+fn limit_for(resource: Resource) -> u64 {
+    match resource {
+        Resource::Image => IMAGE_LIMIT,
+        _ => LIMIT,
+    }
+}
+
+fn fetch_once(address: &str, limit: u64) -> Result<Vec<u8>, String> {
     // No business cookies or authentication headers. Defaults retain system
     // proxy discovery; redirects carry no application credentials.
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -74,15 +82,16 @@ fn fetch_once(address: &str) -> Result<Vec<u8>, String> {
     response
         .body_mut()
         .with_config()
-        .limit(LIMIT)
+        .limit(limit)
         .read_to_vec()
         .map_err(|e| e.to_string())
 }
 
 pub(super) fn read(address: &str, resource: Resource) -> Result<Vec<u8>, String> {
+    let limit = limit_for(resource);
     read_with(address, resource, |candidate| {
         if candidate.starts_with("https://") || candidate.starts_with("http://") {
-            fetch_once(candidate)
+            fetch_once(candidate, limit)
         } else {
             super::get(candidate)
         }
@@ -94,11 +103,12 @@ fn read_with(
     resource: Resource,
     mut fetch: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
+    let limit = limit_for(resource);
     let mut failures = Vec::new();
     for (attempt, candidate) in candidates(address).iter().enumerate() {
         let result = fetch(candidate).and_then(|bytes| {
-            if bytes.len() as u64 > LIMIT {
-                return Err("文件超过 8 MiB".into());
+            if bytes.len() as u64 > limit {
+                return Err(format!("文件超过 {} MiB", limit >> 20));
             }
             validate(resource, &bytes)?;
             Ok(bytes)
@@ -233,11 +243,11 @@ fn cache_image_with(
                 .filter_map(|entry| {
                     let path = entry.path();
                     let metadata = entry.metadata().ok()?;
-                    if !metadata.is_file() || metadata.len() > LIMIT {
+                    if !metadata.is_file() || metadata.len() > IMAGE_LIMIT {
                         return None;
                     }
                     let bytes = std::fs::read(&path).ok()?;
-                    if bytes.len() as u64 > LIMIT {
+                    if bytes.len() as u64 > IMAGE_LIMIT {
                         return None;
                     }
                     image_format(&bytes).ok()?;
@@ -246,7 +256,7 @@ fn cache_image_with(
                 .next();
         }
     };
-    if bytes.len() as u64 > LIMIT {
+    if bytes.len() as u64 > IMAGE_LIMIT {
         return None;
     }
     let extension = image_format(&bytes).ok()?;
@@ -254,7 +264,7 @@ fn cache_image_with(
     std::fs::create_dir_all(root).ok()?;
     let path = root.join(format!("{key}-{digest}.{extension}"));
     if path.is_file() {
-        if std::fs::metadata(&path).ok()?.len() <= LIMIT
+        if std::fs::metadata(&path).ok()?.len() <= IMAGE_LIMIT
             && std::fs::read(&path).ok().as_deref() == Some(bytes.as_slice())
         {
             return Some(path);

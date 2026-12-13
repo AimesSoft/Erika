@@ -69,6 +69,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 roxmltree = "0.20"
 scraper = { version = "0.24", default-features = false, optional = true }
 regex = { version = "1", optional = true }
+gethostname = "0.5"
+if-addrs = "0.13"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-channel = "0.3"
@@ -88,4 +90,4 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Plugins run in Boa where the tests have no system JavaScript host.
 [dev-dependencies]
-bern-script = { git = "https://github.com/AimesSoft/Bern", rev = "a41c56b23f4552ef30c16b88fa611c5571fd7628", features = ["boa"] }
+bern-script = { git = "https://github.com/AimesSoft/Bern", rev = "3ecf2ebca25b9c7e20a180a35001ec4c7c62816c", features = ["boa"] }
