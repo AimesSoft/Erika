@@ -272,14 +272,16 @@ pub fn chat_controls(
 ) -> impl View {
     ui! {
         Stack(align: center) {
-            Row(gap: 8, padding_x: if page { 12 } else { 4 }, align: center) {
+            Row(gap: 0, padding_x: if page { 12 } else { 4 }, align: center) {
                 if mac_bar && shell.sidebar_collapsed && !window.fullscreen {
-                    Canvas(width: 124, height: 1)
+                    Stack(variant: chat_mac_clearance) {}
                 }
-                IconButton(id: chat_new, label: tr! { "zh-Hans" => "新对话", "en" => "New chat" }, icon: "plus", height: 36, font_size: 17, enabled: !app.chat.busy) => app.chat_new_chat()
-                if page {
-                    PopoverButton(id: history, icon: "clock.arrow.circlepath", label: tr! { "zh-Hans" => "对话记录", "en" => "Conversations" }, height: 36, font_size: 17, shape: capsule, placement: below, presented: draft.history_open) {
-                        chat_history_panel(app: app)
+                Row(gap: 8, align: center) {
+                    IconButton(id: chat_new, label: tr! { "zh-Hans" => "新对话", "en" => "New chat" }, icon: "plus", height: 36, font_size: 17, enabled: !app.chat.busy) => app.chat_new_chat()
+                    if page {
+                        PopoverButton(id: history, icon: "clock.arrow.circlepath", label: tr! { "zh-Hans" => "对话记录", "en" => "Conversations" }, height: 36, font_size: 17, shape: capsule, placement: below, presented: draft.history_open) {
+                            chat_history_panel(app: app)
+                        }
                     }
                 }
                 Spacer

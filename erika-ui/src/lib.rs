@@ -51,6 +51,13 @@ style! {
     Stack.chat_dock { background: color(light: "#FAFAFA", dark: "#303030"), corner: 18, border: border(control.border, width: 1), shadow: shadow(6, y: 2, opacity: 0.14) }
     Stack.chat_user { background: fill.subtle, foreground: text.primary, corner: 16 }
     Button.chat_action { foreground: text.primary }
+    // Reserve leading room only on macOS when the assistant page sits under
+    // the unified title bar with the sidebar collapsed (clearing traffic
+    // lights and the sidebar toggle); Windows and Linux keep those controls
+    // in the window's own title bar above the split view.
+    Stack.chat_mac_clearance { width: 0, height: 1 }
+    #[target(macos)]
+    Stack.chat_mac_clearance { width: 132, height: 1 }
     Stack.app_background { background: color(light: "#F2F2F2", dark: "#1E1E1E") }
     // Apple platforms keep their system presentation material and Windows
     // its acrylic, in the appearance of where they open. The browser
