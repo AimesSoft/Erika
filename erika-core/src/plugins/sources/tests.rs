@@ -11,6 +11,7 @@ pub(super) fn engine(permissions: &[&str]) -> ErikaEngine {
         e.plugins.installed.push(super::super::Installed {
             pack,
             dir: PathBuf::new(),
+            image: None,
             entries: vec![],
             block_words: vec![],
             loaded: false,

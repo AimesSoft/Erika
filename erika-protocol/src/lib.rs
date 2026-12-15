@@ -487,6 +487,8 @@ pub mod erika {
         pub icon: PluginIcon,
         /// Its `icon.png`, 256 × 256, when it has one.
         pub image: Option<MediaSource>,
+        /// Its GitHub page, when known.
+        pub github: String,
         pub installed: bool,
         pub enabled: bool,
         /// Running: its script loaded without an error.

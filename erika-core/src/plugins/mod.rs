@@ -135,11 +135,21 @@ pub(crate) struct PluginShaderItem {
 struct Installed {
     pack: Pack,
     dir: PathBuf,
+    /// Content-addressed local icon URL, refreshed on load and update so
+    /// native image caches never hold onto a replaced icon.
+    image: Option<MediaSource>,
     /// `pluginUIEntries` and `pluginBlockWords` as the script left them.
     entries: Vec<Value>,
     block_words: Vec<String>,
     loaded: bool,
     error: String,
+}
+
+fn installed_icon(pack: &Pack, dir: &std::path::Path) -> Option<MediaSource> {
+    pack.image
+        .as_deref()
+        .and_then(|name| store::cached_local_file(&dir.join(name)))
+        .map(MediaSource::new)
 }
 
 /// Work done on other threads.
@@ -474,8 +484,8 @@ impl PluginDocSource {
         }
         if let Some(dir) = &self.installed_dir {
             let local = dir.join(&rel);
-            if local.is_file() {
-                return Some(MediaSource::file(local).url);
+            if let Some(cached) = store::cached_local_file(&local) {
+                return Some(cached);
             }
         }
         match self.listing_files.as_ref()? {
@@ -496,8 +506,8 @@ impl PluginDocSource {
             return self.resolve_relative_asset(rel);
         }
         if url.starts_with("file://") {
-            if bern::files::file_path(url).is_some_and(|p| p.is_file()) {
-                return Some(url.to_string());
+            if let Some(path) = bern::files::file_path(url).filter(|p| p.is_file()) {
+                return store::cached_local_file(&path).or_else(|| Some(url.to_string()));
             }
             if let Some(dir) = &self.installed_dir {
                 let dir_url = MediaSource::file(dir.clone()).url;
@@ -852,13 +862,17 @@ impl ErikaEngine {
         }
         self.plugins.installed = store::installed()
             .into_iter()
-            .map(|(pack, dir)| Installed {
-                pack,
-                dir,
-                entries: Vec::new(),
-                block_words: Vec::new(),
-                loaded: false,
-                error: String::new(),
+            .map(|(pack, dir)| {
+                let image = installed_icon(&pack, &dir);
+                Installed {
+                    pack,
+                    dir,
+                    image,
+                    entries: Vec::new(),
+                    block_words: Vec::new(),
+                    loaded: false,
+                    error: String::new(),
+                }
             })
             .collect();
         self.plugins.waiting = self
@@ -1836,10 +1850,12 @@ impl ErikaEngine {
         let dir = store::folder()
             .map(|folder| folder.join(&id))
             .unwrap_or_default();
+        let image = installed_icon(&pack, &dir);
         self.plugins.installed.retain(|plugin| plugin.pack.id != id);
         self.plugins.installed.push(Installed {
             pack,
             dir,
+            image,
             entries: Vec::new(),
             block_words: Vec::new(),
             loaded: false,
@@ -1910,13 +1926,34 @@ impl ErikaEngine {
         listing: Option<&store::Listing>,
         host: &str,
     ) -> Plugin {
-        let image = match (installed, &pack.image) {
-            (Some(plugin), Some(name)) => {
-                let path = plugin.dir.join(name);
-                path.is_file().then(|| MediaSource::file(path))
-            }
-            _ => listing.and_then(|l| l.image.clone()).map(MediaSource::new),
+        let image = match installed {
+            Some(plugin) => plugin
+                .image
+                .clone()
+                .or_else(|| installed_icon(pack, &plugin.dir))
+                .or_else(|| listing.and_then(|l| l.image.clone()).map(MediaSource::new)),
+            None => listing.and_then(|l| l.image.clone()).map(MediaSource::new),
         };
+        let github = [
+            pack.github.as_str(),
+            listing.map(|l| l.pack.github.as_str()).unwrap_or(""),
+        ]
+        .into_iter()
+        .map(str::trim)
+        .find(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .map(String::from)
+        .unwrap_or_else(|| {
+            if pack.nipaplay {
+                "https://github.com/AimesSoft/Nipaplay-plugins".to_string()
+            } else if pack.id.starts_with("erika.") {
+                format!(
+                    "https://github.com/AimesSoft/erika_plugins/tree/main/plugins/{}",
+                    pack.id
+                )
+            } else {
+                String::new()
+            }
+        });
         let mut unsupported: Vec<String> =
             pack.unsupported().iter().map(|s| s.to_string()).collect();
         if !pack.fits(host) {
@@ -1942,6 +1979,7 @@ impl ErikaEngine {
             category: pack.category.clone(),
             icon: pack.icon.clone(),
             image,
+            github,
             installed: installed.is_some(),
             enabled: installed.is_some() && self.plugins.enabled(&pack.id),
             loaded: installed.is_some_and(|plugin| plugin.loaded),

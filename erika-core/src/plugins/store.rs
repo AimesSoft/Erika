@@ -10,6 +10,7 @@
 
 use super::pack::{Pack, PackMedia};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -154,6 +155,79 @@ pub fn get(_address: &str) -> Result<Vec<u8>, String> {
     Err("网页版暂时连不上插件市场".into())
 }
 
+/// Convert a `raw.githubusercontent.com` URL into the corresponding GitHub
+/// web URL (`tree` for folders, `blob` for files) so the user can inspect the
+/// plugin source directly in their browser.
+pub(super) fn github_url_for_raw(raw_url: &str, is_file: bool) -> Option<String> {
+    let rest = raw_url.strip_prefix("https://raw.githubusercontent.com/")?;
+    let mut parts = rest.splitn(4, '/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    let third = parts.next()?.trim();
+    let tail = parts.next()?.trim();
+    if owner.is_empty() || repo.is_empty() || third.is_empty() || tail.is_empty() {
+        return None;
+    }
+    let (branch, path) = if third == "refs" {
+        let after_heads = tail.strip_prefix("heads/")?;
+        let (branch, path) = after_heads.split_once('/')?;
+        (branch, path)
+    } else {
+        (third, tail)
+    };
+    let path = path.trim_matches('/');
+    if branch.is_empty() || path.is_empty() {
+        return None;
+    }
+    let kind = if is_file { "blob" } else { "tree" };
+    Some(format!("https://github.com/{owner}/{repo}/{kind}/{branch}/{path}"))
+}
+
+/// Mirror a local plugin icon or media file into a content-addressed cache
+/// file (`<sha256_prefix>-<basename>`). Updating a plugin in-place overwrites
+/// `plugins/<id>/icon.png` at the exact same path; content-addressing changes
+/// the `file://` URL immediately so native image caches (`BernPictures`, etc.)
+/// never serve a stale icon or GIF after an update.
+pub(super) fn cached_local_file(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let base = bern::storage::cache_dir()
+        .map(|dir| dir.join("plugin-local"))
+        .or_else(|| folder().map(|dir| dir.join(".local-cache")))
+        .unwrap_or_else(|| std::env::temp_dir().join("erika-plugin-local"));
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let short = &digest[..16];
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
+        .unwrap_or("asset.bin");
+    let target = base.join(format!("{short}-{file_name}"));
+    if !target.is_file()
+        || std::fs::metadata(&target).ok().map(|m| m.len()) != Some(bytes.len() as u64)
+    {
+        if std::fs::create_dir_all(&base).is_ok() {
+            let tmp = base.join(format!(".{}-{short}.tmp", std::process::id()));
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                if std::fs::rename(&tmp, &target).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+    let chosen = if target.is_file() {
+        target
+    } else {
+        path.to_path_buf()
+    };
+    Some(bern::media::MediaSource::file(chosen).url)
+}
+
 /// The address `relative` names beside `base`, the index or folder it is
 /// listed in.
 pub fn beside(base: &str, relative: &str) -> String {
@@ -216,6 +290,11 @@ pub fn read_index(address: &str) -> Result<Vec<Listing>, String> {
                 }))
                 .unwrap_or(pack);
             }
+            if pack.github.trim().is_empty() {
+                if let Some(url) = github_url_for_raw(&script, true) {
+                    pack.github = url;
+                }
+            }
             listings.push(Listing {
                 pack,
                 files: Files::Script(script),
@@ -223,10 +302,15 @@ pub fn read_index(address: &str) -> Result<Vec<Listing>, String> {
                 media: Vec::new(),
             });
         } else if let Some(path) = entry.get("path").and_then(Value::as_str) {
-            let Ok(pack) = Pack::from_pack(entry) else {
+            let Ok(mut pack) = Pack::from_pack(entry) else {
                 continue;
             };
             let folder = beside(address, path.trim_end_matches('/'));
+            if pack.github.trim().is_empty() {
+                if let Some(url) = github_url_for_raw(&folder, false) {
+                    pack.github = url;
+                }
+            }
             let image = pack.image.as_ref().map(|image| {
                 let address = format!("{folder}/{image}");
                 cached_image(&address).unwrap_or(address)
@@ -277,11 +361,21 @@ fn local_listings() -> Vec<Listing> {
             let mut archive = zip::ZipArchive::new(std::io::Cursor::new(*package)).ok()?;
             let declared: Value =
                 serde_json::from_slice(&read_entry(&mut archive, "pack.json").ok()?).ok()?;
-            let pack = Pack::from_pack(&declared).ok()?;
+            let mut pack = Pack::from_pack(&declared).ok()?;
+            if pack.github.trim().is_empty() {
+                pack.github = format!(
+                    "https://github.com/AimesSoft/erika_plugins/tree/main/plugins/{id}"
+                );
+            }
             let image = pack.image.as_ref().and_then(|name| {
-                let path = folder()?.join(".icons").join(format!("{id}.png"));
+                let bytes = read_entry(&mut archive, name).ok()?;
+                let digest = format!("{:x}", Sha256::digest(&bytes));
+                let short = &digest[..16];
+                let path = folder()?.join(".icons").join(format!("{id}-{short}.png"));
                 std::fs::create_dir_all(path.parent()?).ok()?;
-                std::fs::write(&path, read_entry(&mut archive, name).ok()?).ok()?;
+                if std::fs::metadata(&path).ok().map(|m| m.len()) != Some(bytes.len() as u64) {
+                    std::fs::write(&path, &bytes).ok()?;
+                }
                 Some(bern::prelude::MediaSource::file(path).url)
             });
             let media = pack.media.clone();
@@ -317,14 +411,26 @@ pub(super) fn cache_package_asset(id: &str, package: &[u8], relative: &str) -> O
         return None;
     }
     let bytes = package_file(package, relative).ok()?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let short = &digest[..16];
     let base = bern::storage::cache_dir()
         .map(|dir| dir.join("plugin-media"))
-        .or_else(|| folder().map(|dir| dir.join(".media")))?;
-    let target = base.join(id).join(relative);
+        .or_else(|| folder().map(|dir| dir.join(".media")))
+        .unwrap_or_else(|| std::env::temp_dir().join("erika-plugin-media"));
+    let rel_path = Path::new(relative);
+    let file_name = rel_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("asset.bin");
+    let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+    let target = base
+        .join(id)
+        .join(parent_rel)
+        .join(format!("{short}-{file_name}"));
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).ok()?;
     }
-    if std::fs::read(&target).ok().as_deref() != Some(bytes.as_slice()) {
+    if std::fs::metadata(&target).ok().map(|m| m.len()) != Some(bytes.len() as u64) {
         std::fs::write(&target, &bytes).ok()?;
     }
     Some(bern::prelude::MediaSource::file(target).url)
@@ -784,5 +890,39 @@ mod tests {
             vec!["danmaku.modify", "ui.dialog"]
         );
         assert!(declared_permissions("const a = 1;").is_empty());
+    }
+
+    #[test]
+    fn raw_github_urls_convert_to_web_urls() {
+        assert_eq!(
+            github_url_for_raw(
+                "https://raw.githubusercontent.com/AimesSoft/erika_plugins/refs/heads/main/plugins/erika.crt_filter",
+                false
+            ),
+            Some("https://github.com/AimesSoft/erika_plugins/tree/main/plugins/erika.crt_filter".into())
+        );
+        assert_eq!(
+            github_url_for_raw(
+                "https://raw.githubusercontent.com/AimesSoft/Nipaplay-plugins/main/plugins/foo/bar.js",
+                true
+            ),
+            Some("https://github.com/AimesSoft/Nipaplay-plugins/blob/main/plugins/foo/bar.js".into())
+        );
+    }
+
+    #[test]
+    fn cached_local_file_changes_url_when_file_bytes_change() {
+        let root = std::env::temp_dir().join(format!("erika-local-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let icon = root.join("icon.png");
+        std::fs::write(&icon, b"v1-icon-bytes").unwrap();
+        let first = cached_local_file(&icon).unwrap();
+        std::fs::write(&icon, b"v2-icon-bytes-updated").unwrap();
+        let second = cached_local_file(&icon).unwrap();
+        assert_ne!(first, second);
+        assert!(first.ends_with("icon.png"));
+        assert!(second.ends_with("icon.png"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

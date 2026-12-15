@@ -85,6 +85,7 @@ fn add_plugin(e: &mut ErikaEngine, id: &str, script: &str) {
     e.plugins.installed.push(Installed {
         pack: pack.clone(),
         dir: Default::default(),
+        image: None,
         entries: vec![],
         block_words: vec![],
         loaded: false,

@@ -53,6 +53,9 @@ pub fn plugin_info(app: erika::Client) -> impl View {
                             }
                             Button(id: plugin_info_uninstall, label: tr! { "zh-Hans" => "卸载", "en" => "Uninstall" }, role: destructive, prominence: plain) => app.uninstall_plugin(plugin.id)
                         }
+                        if "" != plugin.github {
+                            Button(id: plugin_info_github, label: tr! { "zh-Hans" => "GitHub", "en" => "GitHub" }, icon: "arrow.up.right.square", prominence: plain) => app.open_url(plugin.github)
+                        }
                     }
                     Spacer
                     Button(id: plugin_info_done, label: tr! { "zh-Hans" => "完成", "en" => "Done" }, prominence: prominent, shortcut: app.keys.back) => app.close_plugin_info()
