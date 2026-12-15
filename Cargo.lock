@@ -386,25 +386,27 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 [[package]]
 name = "bern"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
  "bern-agent",
  "bern-command",
  "bern-macros",
  "bern-media",
- "bern-protocol",
+ "bern-protocol 0.6.1",
  "bern-runtime",
- "bern-script",
+ "bern-script 0.6.1",
  "chrono",
 ]
 
 [[package]]
 name = "bern-adapter-cli"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
  "bern-adapter-json",
  "bern-command",
  "bern-media",
- "bern-protocol",
+ "bern-protocol 0.6.1",
  "bern-runtime",
  "serde_json",
 ]
@@ -412,9 +414,10 @@ dependencies = [
 [[package]]
 name = "bern-adapter-json"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
  "bern-media",
- "bern-protocol",
+ "bern-protocol 0.6.1",
  "serde",
  "serde_json",
 ]
@@ -422,10 +425,11 @@ dependencies = [
 [[package]]
 name = "bern-agent"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
  "bern-adapter-cli",
  "bern-command",
- "bern-protocol",
+ "bern-protocol 0.6.1",
  "block2",
  "curl",
  "futures-channel",
@@ -451,8 +455,9 @@ dependencies = [
 [[package]]
 name = "bern-command"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
- "bern-protocol",
+ "bern-protocol 0.6.1",
  "block2",
  "dispatch2",
  "keyring",
@@ -476,8 +481,9 @@ dependencies = [
 [[package]]
 name = "bern-ir"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
- "bern-protocol",
+ "bern-protocol 0.6.1",
  "serde",
  "serde_json",
 ]
@@ -485,9 +491,10 @@ dependencies = [
 [[package]]
 name = "bern-macros"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
  "bern-ir",
- "bern-protocol",
+ "bern-protocol 0.6.1",
  "bern-syntax",
  "proc-macro2",
  "quote",
@@ -498,13 +505,24 @@ dependencies = [
 [[package]]
 name = "bern-media"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
- "bern-protocol",
+ "bern-protocol 0.6.1",
+]
+
+[[package]]
+name = "bern-protocol"
+version = "0.6.0"
+source = "git+https://github.com/AimesSoft/Bern?rev=d637563b138ef7fc87a3fb3235dc384edf600b08#d637563b138ef7fc87a3fb3235dc384edf600b08"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "bern-protocol"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
  "http",
  "serde",
@@ -514,15 +532,28 @@ dependencies = [
 [[package]]
 name = "bern-runtime"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
- "bern-protocol",
+ "bern-protocol 0.6.1",
+]
+
+[[package]]
+name = "bern-script"
+version = "0.6.0"
+source = "git+https://github.com/AimesSoft/Bern?rev=d637563b138ef7fc87a3fb3235dc384edf600b08#d637563b138ef7fc87a3fb3235dc384edf600b08"
+dependencies = [
+ "bern-protocol 0.6.0",
+ "cc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "bern-script"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
- "bern-protocol",
+ "bern-protocol 0.6.1",
  "cc",
  "serde",
  "serde_json",
@@ -531,9 +562,10 @@ dependencies = [
 [[package]]
 name = "bern-syntax"
 version = "0.6.1"
+source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
 dependencies = [
  "bern-media",
- "bern-protocol",
+ "bern-protocol 0.6.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -1519,7 +1551,7 @@ name = "erika-core"
 version = "0.1.5"
 dependencies = [
  "bern",
- "bern-script",
+ "bern-script 0.6.0",
  "chrono",
  "crossbeam-channel",
  "erika",
@@ -5966,6 +5998,8 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "29.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31f8e1a9e7a8512f276f7c62e018c7fa8d60954303fed2e5750114332049193f"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -6850,15 +6884,3 @@ dependencies = [
  "syn 3.0.10",
  "winnow 1.0.5",
 ]
-
-[[patch.unused]]
-name = "erika"
-version = "0.3.9"
-
-[[patch.unused]]
-name = "erika_ffmpeg_sys"
-version = "0.3.9"
-
-[[patch.unused]]
-name = "erika_plugin"
-version = "0.3.9"
