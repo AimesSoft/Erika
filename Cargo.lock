@@ -385,51 +385,51 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bern"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
  "bern-agent",
  "bern-command",
  "bern-macros",
  "bern-media",
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
  "bern-runtime",
- "bern-script 0.6.1",
+ "bern-script 0.6.2",
  "chrono",
 ]
 
 [[package]]
 name = "bern-adapter-cli"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
  "bern-adapter-json",
  "bern-command",
  "bern-media",
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
  "bern-runtime",
  "serde_json",
 ]
 
 [[package]]
 name = "bern-adapter-json"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
  "bern-media",
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "bern-agent"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
  "bern-adapter-cli",
  "bern-command",
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
  "block2",
  "curl",
  "futures-channel",
@@ -454,10 +454,10 @@ dependencies = [
 
 [[package]]
 name = "bern-command"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
  "block2",
  "dispatch2",
  "keyring",
@@ -480,21 +480,21 @@ dependencies = [
 
 [[package]]
 name = "bern-ir"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "bern-macros"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
  "bern-ir",
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
  "bern-syntax",
  "proc-macro2",
  "quote",
@@ -504,10 +504,10 @@ dependencies = [
 
 [[package]]
 name = "bern-media"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
 ]
 
 [[package]]
@@ -521,8 +521,8 @@ dependencies = [
 
 [[package]]
 name = "bern-protocol"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
  "http",
  "serde",
@@ -531,10 +531,10 @@ dependencies = [
 
 [[package]]
 name = "bern-runtime"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
 ]
 
 [[package]]
@@ -550,10 +550,10 @@ dependencies = [
 
 [[package]]
 name = "bern-script"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
  "cc",
  "serde",
  "serde_json",
@@ -561,11 +561,11 @@ dependencies = [
 
 [[package]]
 name = "bern-syntax"
-version = "0.6.1"
-source = "git+https://github.com/AimesSoft/Bern?rev=6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23#6b97a13a6c1c509fdd2f48c9d3fd592601a5bb23"
+version = "0.6.2"
+source = "git+https://github.com/AimesSoft/Bern?rev=45cb21ae3a6d884df1959fcd124d03d118b621cf#45cb21ae3a6d884df1959fcd124d03d118b621cf"
 dependencies = [
  "bern-media",
- "bern-protocol 0.6.1",
+ "bern-protocol 0.6.2",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5218,7 +5218,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
