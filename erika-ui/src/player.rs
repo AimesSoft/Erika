@@ -33,16 +33,38 @@ pub struct PlayerDraft {
 }
 
 #[component]
+pub fn player_enhancement_open_watcher(#[session] draft: PlayerDraft) -> impl View {
+    ui! {
+        Watch(value: draft.enhancement_open) => draft.enhancement_page.set("")
+    }
+}
+
+#[component]
+pub fn player_tab_watcher(app: erika::Client, #[session] draft: PlayerDraft) -> impl View {
+    ui! {
+        Watch(value: app.player.tab) => draft.enhancement_page.set("")
+    }
+}
+
+#[component]
+pub fn player_notice_toast(app: erika::Client) -> impl View {
+    ui! {
+        if let Some(notice) = app.notice {
+            Toast(content: notice, key: app.notice_revision, duration: 3)
+        }
+    }
+}
+
+#[component]
 pub fn player(
     app: erika::Client,
     players: Players,
     windows: AppWindows,
-    #[session] draft: PlayerDraft,
 ) -> impl View {
     ui! {
         Stack(appearance: dark, tint: text.primary, variant: player_black) {
-            Watch(value: draft.enhancement_open) => draft.enhancement_page.set("")
-            Watch(value: app.player.tab) => draft.enhancement_page.set("")
+            player_enhancement_open_watcher()
+            player_tab_watcher(app: app)
             // Every device has the desktop's layout at its own size: the title
             // and its actions along the top, a long seek bar, and the controls
             // along the bottom from both corners, so nothing has to be learned
@@ -50,7 +72,7 @@ pub fn player(
             if window.tv {
                 Stack(under_bars: true) {
                     ScaleBox(width: 1280, height: 720) {
-                        player_tv_scene(app: app, players: players, shown: !window.idle || app.paused || app.matching.open || app.player.panel || draft.enhancement_open || draft.saying)
+                        player_tv_scene(app: app, players: players)
                     }
                 }
             } else if window.tabletop {
@@ -58,7 +80,7 @@ pub fn player(
             } else if window.short || window.compact || window.medium {
                 Stack(under_bars: true, variant: player_black) {
                     ScaleBox(width: 844, height: 390) {
-                        player_scene(app: app, players: players, windows: windows, shown: (if window.touch { !draft.touch_hidden } else { !window.idle }) || app.matching.open || app.player.panel || draft.volume_open || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open)
+                        player_scene(app: app, players: players, windows: windows)
                     }
                 }
             } else {
@@ -105,12 +127,10 @@ pub fn player(
                             MenuItem(id: ctx_close, label: tr! { "zh-Hans" => "停止播放", "en" => "Stop playback" }, icon: "xmark") => app.close_player()
                         }
                     } => app.toggle_pause()
-                    player_desktop_hud(app: app, windows: windows, shown: !window.idle || app.matching.open || app.player.panel || draft.volume_open || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open)
+                    player_desktop_hud(app: app, windows: windows)
                 }
             }
-            if let Some(notice) = app.notice {
-                Toast(content: notice, key: app.notice_revision, duration: 3)
-            }
+            player_notice_toast(app: app)
         }
     }
 }
@@ -120,7 +140,6 @@ pub fn player_scene(
     app: erika::Client,
     players: Players,
     windows: AppWindows,
-    shown: bool,
     #[session] draft: PlayerDraft,
 ) -> impl View {
     ui! {
@@ -142,7 +161,7 @@ pub fn player_scene(
                     } => app.toggle_pause()
                 }
             }
-            if shown {
+            if (if window.touch { !draft.touch_hidden } else { !window.idle }) || app.matching.open || app.player.panel || draft.volume_open || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open {
                 Positioned(x: if window.short || window.compact || window.medium { 12 } else { 35 }, y: if window.short || window.compact || window.medium { 6 } else { 22 }, width: if window.short || window.compact || window.medium { 820 } else { 1210 }, height: 64, appear: top_bar_in, disappear: top_bar_out) {
                     player_top(app: app, desktop: false)
                 }
@@ -163,34 +182,70 @@ pub fn player_scene(
 }
 
 #[component]
-pub fn player_desktop_hud(
+pub fn player_desktop_top_bar(
     app: erika::Client,
-    windows: AppWindows,
-    shown: bool,
+    #[session] draft: PlayerDraft,
 ) -> impl View {
     ui! {
-        Column(gap: 0) {
-            if shown {
-                Column(gap: 0, variant: player_top_wrap, appear: top_bar_in, disappear: top_bar_out) {
-                    player_top(app: app, desktop: true)
-                }
+        if !window.idle || app.matching.open || app.player.panel || draft.volume_open || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open {
+            Column(gap: 0, variant: player_top_wrap, appear: top_bar_in, disappear: top_bar_out) {
+                player_top(app: app, desktop: true)
             }
-            Spacer
-            if app.player.skip_kind != SkipKind::None {
+        }
+    }
+}
+
+#[component]
+pub fn player_desktop_skip_row(app: erika::Client) -> impl View {
+    ui! {
+        if app.player.skip_kind != SkipKind::None {
+            Column(gap: 0) {
                 Row(padding_x: 20) {
                     Spacer
                     player_skip_button(app: app)
                 }
                 Canvas(height: 12)
             }
-            if shown {
-                Column(gap: 4, padding_x: 20, appear: controls_in, disappear: controls_out) {
-                    player_desktop_timeline(app: app)
-                    player_controls(app: app, windows: windows)
-                    Canvas(height: 10)
-                }
+        }
+    }
+}
+
+#[component]
+pub fn player_desktop_bottom_bar(
+    app: erika::Client,
+    windows: AppWindows,
+    #[session] draft: PlayerDraft,
+) -> impl View {
+    ui! {
+        if !window.idle || app.matching.open || app.player.panel || draft.volume_open || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open {
+            Column(gap: 4, padding_x: 20, appear: controls_in, disappear: controls_out) {
+                player_desktop_timeline(app: app)
+                player_controls(app: app, windows: windows)
+                Canvas(height: 10)
             }
         }
+    }
+}
+
+#[component]
+pub fn player_desktop_hud(
+    app: erika::Client,
+    windows: AppWindows,
+) -> impl View {
+    ui! {
+        Column(gap: 0) {
+            player_desktop_top_bar(app: app)
+            Spacer
+            player_desktop_skip_row(app: app)
+            player_desktop_bottom_bar(app: app, windows: windows)
+        }
+    }
+}
+
+#[component]
+pub fn player_picture_still(app: erika::Client) -> impl View {
+    ui! {
+        Image(source: app.still, width: 1280, height: 720, corner: 0, fit: cover, label: app.title, hero: frame, hero_key: app.title, animate: hero)
     }
 }
 
@@ -199,7 +254,7 @@ pub fn player_picture_content(app: erika::Client, players: Players) -> impl View
     ui! {
                     Stack {
                         ScaleBox(width: 1280, height: 720) {
-                            Image(source: app.still, width: 1280, height: 720, corner: 0, fit: cover, label: app.title, hero: frame, hero_key: app.title, animate: hero)
+                            player_picture_still(app: app)
                         }
                         // Give liberika the whole window: it fits the video and
                         // subtitles inside it, while danmaku can cross the bars.
@@ -340,14 +395,13 @@ pub fn player_tabletop(
 pub fn player_tv_scene(
     app: erika::Client,
     players: Players,
-    shown: bool,
     #[session] draft: PlayerDraft,
 ) -> impl View {
     ui! {
         Stack(variant: player_black, width: 1280, height: 720, align: top_leading) {
             Positioned(x: 0, y: 0, width: 1280, height: 720, bleed: true) {
                 Stack {
-                    Image(source: app.still, width: 1280, height: 720, corner: 0, fit: cover, label: app.title, hero: frame, hero_key: app.title, animate: hero)
+                    player_picture_still(app: app)
                     if app.video {
                         Video(id: video_tv, player: players.video, label: app.title, controls: none, sizing: fill, fit: contain, corner: 0, appear: video_in, appear_delay: 0.4)
                     }
@@ -366,7 +420,7 @@ pub fn player_tv_scene(
                     }
                 }
             }
-            if shown {
+            if !window.idle || app.paused || app.matching.open || app.player.panel || draft.enhancement_open || draft.saying {
                 // The controls stay readable over a bright picture: black, the
                 // text of the light appearance, as a television's canvas has
                 // no color of its own.
@@ -412,11 +466,11 @@ pub fn player_tv_scene(
                         } else {
                             Stack(variant: player_overlay) {
                                 Row(gap: 12, align: center) {
-                                    Stack(variant: player_text) { Text(content: tr! { "zh-Hans" => "{time, duration, mm:ss}", "en" => "{time, duration, mm:ss}"; time: app.elapsed }, style: caption2) }
+                                    Stack(variant: player_text) { player_elapsed_text(app: app) }
                                     // Left and right on the focused bar: 10 seconds
                                     // of a 24-minute episode.
                                     Slider(id: position_tv, appearance: dark, tint: text.primary, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }, label_hidden: true, current: app.progress, min: 0, max: 1, step: 0.00694) => app.seek(app.progress)
-                                    Stack(variant: player_secondary) { Text(content: tr! { "zh-Hans" => "{time, duration, mm:ss}", "en" => "{time, duration, mm:ss}"; time: app.duration }, style: caption2) }
+                                    Stack(variant: player_secondary) { player_duration_text(app: app) }
                                 }
                             }
                         }
@@ -700,6 +754,38 @@ pub fn player_top(app: erika::Client, desktop: bool, #[session] draft: PlayerDra
     }
 }
 
+/// Leaf elapsed-time label so 250 ms playback ticks do not invalidate
+/// surrounding timeline chrome or chapter lists.
+#[component]
+pub fn player_elapsed_text(app: erika::Client) -> impl View {
+    ui! {
+        Text(content: tr! { "zh-Hans" => "{time, duration, mm:ss}", "en" => "{time, duration, mm:ss}"; time: app.elapsed }, style: caption2)
+    }
+}
+
+/// Leaf duration label isolated from 250 ms elapsed/progress ticks.
+#[component]
+pub fn player_duration_text(app: erika::Client) -> impl View {
+    ui! {
+        Text(content: tr! { "zh-Hans" => "{time, duration, mm:ss}", "en" => "{time, duration, mm:ss}"; time: app.duration }, style: caption2)
+    }
+}
+
+/// Leaf chapter tick marks rendered on a `Rail` over the seek track so
+/// 250 ms progress ticks do not re-evaluate `ForEach(chapters)`.
+#[component]
+pub fn player_chapter_ticks(app: erika::Client) -> impl View {
+    ui! {
+        if app.player.has_chapters && app.duration > 0.0 {
+            Rail {
+                ForEach(items: app.player.chapters, key: id) |chapter| {
+                    Canvas(at: chapter.at, width: 2, height: 4) { Shape(kind: rect, fill: text.primary) }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn player_desktop_timeline(app: erika::Client) -> impl View {
     ui! {
@@ -708,20 +794,14 @@ pub fn player_desktop_timeline(app: erika::Client) -> impl View {
                 Column(gap: 2) {
                     Row(gap: 10, align: center) {
                         Stack(variant: player_text, width: 44, align: trailing) {
-                            Text(content: tr! { "zh-Hans" => "{time, duration, mm:ss}", "en" => "{time, duration, mm:ss}"; time: app.elapsed }, style: caption2)
+                            player_elapsed_text(app: app)
                         }
                         Stack(align: center) {
                             Slider(id: position, appearance: dark, tint: text.primary, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }, label_hidden: true, current: app.progress, min: 0, max: 1) => app.seek(app.progress)
-                            if app.player.has_chapters && app.duration > 0.0 {
-                                Rail {
-                                    ForEach(items: app.player.chapters, key: id) |chapter| {
-                                        Canvas(at: chapter.at, width: 2, height: 4) { Shape(kind: rect, fill: text.primary) }
-                                    }
-                                }
-                            }
+                            player_chapter_ticks(app: app)
                         }
                         Stack(variant: player_secondary, width: 44, align: leading) {
-                            Text(content: tr! { "zh-Hans" => "{time, duration, mm:ss}", "en" => "{time, duration, mm:ss}"; time: app.duration }, style: caption2)
+                            player_duration_text(app: app)
                         }
                     }
                     if app.player.has_chapters && app.duration > 0.0 {
@@ -761,11 +841,7 @@ pub fn player_timeline(app: erika::Client, width: f64, end: f64) -> impl View {
                 }
                 if app.player.has_chapters && app.duration > 0.0 {
                     Positioned(x: 0, y: 20, width: width, height: 4) {
-                        Rail {
-                            ForEach(items: app.player.chapters, key: id) |chapter| {
-                                Canvas(at: chapter.at, width: 2, height: 4) { Shape(kind: rect, fill: text.primary) }
-                            }
-                        }
+                        player_chapter_ticks(app: app)
                     }
                     Positioned(x: 0, y: 40, width: width, height: 24) {
                         Rail(anchor: start) {
@@ -781,8 +857,8 @@ pub fn player_timeline(app: erika::Client, width: f64, end: f64) -> impl View {
                         }
                     }
                 }
-                Positioned(x: -68, y: 14, width: 54, height: 16) { Row { Spacer Stack(variant: player_text) { Text(content: tr! { "zh-Hans" => "{time, duration, mm:ss}", "en" => "{time, duration, mm:ss}"; time: app.elapsed }, style: caption2) } } }
-                Positioned(x: end, y: 14, width: 54, height: 16) { Stack(variant: player_secondary) { Text(content: tr! { "zh-Hans" => "{time, duration, mm:ss}", "en" => "{time, duration, mm:ss}"; time: app.duration }, style: caption2) } }
+                Positioned(x: -68, y: 14, width: 54, height: 16) { Row { Spacer Stack(variant: player_text) { player_elapsed_text(app: app) } } }
+                Positioned(x: end, y: 14, width: 54, height: 16) { Stack(variant: player_secondary) { player_duration_text(app: app) } }
             }
         }
     }
@@ -1177,6 +1253,64 @@ pub fn player_plugin_settings(app: erika::Client) -> impl View {
     }
 }
 
+/// Leaf danmaku density band, isolated from the 250 ms progress strip updates.
+#[component]
+pub fn player_danmaku_density_overlay(app: erika::Client) -> impl View {
+    ui! {
+        if app.player.danmaku_density_shown {
+            match app.player.danmaku_density_color {
+                PluginColor::Accent => {
+                    Canvas(height: 20, label: tr! { "zh-Hans" => "弹幕密度", "en" => "Danmaku density" }) {
+                        Series(values: app.player.danmaku_density, kind: area, fill: accent, opacity: 0.35)
+                        Series(values: app.player.danmaku_density, kind: line, stroke: accent, stroke_width: 1.5, opacity: 0.9)
+                    }
+                }
+                PluginColor::Red => {
+                    Canvas(height: 20, label: tr! { "zh-Hans" => "弹幕密度", "en" => "Danmaku density" }) {
+                        Series(values: app.player.danmaku_density, kind: area, fill: status.error, opacity: 0.35)
+                        Series(values: app.player.danmaku_density, kind: line, stroke: status.error, stroke_width: 1.5, opacity: 0.9)
+                    }
+                }
+                PluginColor::Orange => {
+                    Canvas(height: 20, label: tr! { "zh-Hans" => "弹幕密度", "en" => "Danmaku density" }) {
+                        Series(values: app.player.danmaku_density, kind: area, fill: status.warning, opacity: 0.35)
+                        Series(values: app.player.danmaku_density, kind: line, stroke: status.warning, stroke_width: 1.5, opacity: 0.9)
+                    }
+                }
+                PluginColor::Green => {
+                    Canvas(height: 20, label: tr! { "zh-Hans" => "弹幕密度", "en" => "Danmaku density" }) {
+                        Series(values: app.player.danmaku_density, kind: area, fill: status.success, opacity: 0.35)
+                        Series(values: app.player.danmaku_density, kind: line, stroke: status.success, stroke_width: 1.5, opacity: 0.9)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Leaf progress strip band, updated every 250 ms while playing.
+#[component]
+pub fn player_progress_strip_overlay(app: erika::Client) -> impl View {
+    ui! {
+        if app.player.progress_strip_shown {
+            match app.player.progress_strip_color {
+                PluginColor::Accent => {
+                    Canvas(height: 2, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }) { Series(values: app.player.progress_strip, kind: area, max: 1, fill: accent) }
+                }
+                PluginColor::Red => {
+                    Canvas(height: 2, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }) { Series(values: app.player.progress_strip, kind: area, max: 1, fill: status.error) }
+                }
+                PluginColor::Orange => {
+                    Canvas(height: 2, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }) { Series(values: app.player.progress_strip, kind: area, max: 1, fill: status.warning) }
+                }
+                PluginColor::Green => {
+                    Canvas(height: 2, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }) { Series(values: app.player.progress_strip, kind: area, max: 1, fill: status.success) }
+                }
+            }
+        }
+    }
+}
+
 /// What plugins draw along the bottom of the picture: the danmaku density
 /// chart above a separate progress line. Each keeps its own height and
 /// theme color, whether the other plugin is on or off.
@@ -1188,50 +1322,8 @@ pub fn player_plugin_overlays(app: erika::Client) -> impl View {
         // letterbox room beyond the design scene.
         Column(gap: 0) {
             Spacer
-            if app.player.danmaku_density_shown {
-                match app.player.danmaku_density_color {
-                    PluginColor::Accent => {
-                        Canvas(height: 20, label: tr! { "zh-Hans" => "弹幕密度", "en" => "Danmaku density" }) {
-                            Series(values: app.player.danmaku_density, kind: area, fill: accent, opacity: 0.35)
-                            Series(values: app.player.danmaku_density, kind: line, stroke: accent, stroke_width: 1.5, opacity: 0.9)
-                        }
-                    }
-                    PluginColor::Red => {
-                        Canvas(height: 20, label: tr! { "zh-Hans" => "弹幕密度", "en" => "Danmaku density" }) {
-                            Series(values: app.player.danmaku_density, kind: area, fill: status.error, opacity: 0.35)
-                            Series(values: app.player.danmaku_density, kind: line, stroke: status.error, stroke_width: 1.5, opacity: 0.9)
-                        }
-                    }
-                    PluginColor::Orange => {
-                        Canvas(height: 20, label: tr! { "zh-Hans" => "弹幕密度", "en" => "Danmaku density" }) {
-                            Series(values: app.player.danmaku_density, kind: area, fill: status.warning, opacity: 0.35)
-                            Series(values: app.player.danmaku_density, kind: line, stroke: status.warning, stroke_width: 1.5, opacity: 0.9)
-                        }
-                    }
-                    PluginColor::Green => {
-                        Canvas(height: 20, label: tr! { "zh-Hans" => "弹幕密度", "en" => "Danmaku density" }) {
-                            Series(values: app.player.danmaku_density, kind: area, fill: status.success, opacity: 0.35)
-                            Series(values: app.player.danmaku_density, kind: line, stroke: status.success, stroke_width: 1.5, opacity: 0.9)
-                        }
-                    }
-                }
-            }
-            if app.player.progress_strip_shown {
-                match app.player.progress_strip_color {
-                    PluginColor::Accent => {
-                        Canvas(height: 2, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }) { Series(values: app.player.progress_strip, kind: area, max: 1, fill: accent) }
-                    }
-                    PluginColor::Red => {
-                        Canvas(height: 2, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }) { Series(values: app.player.progress_strip, kind: area, max: 1, fill: status.error) }
-                    }
-                    PluginColor::Orange => {
-                        Canvas(height: 2, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }) { Series(values: app.player.progress_strip, kind: area, max: 1, fill: status.warning) }
-                    }
-                    PluginColor::Green => {
-                        Canvas(height: 2, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }) { Series(values: app.player.progress_strip, kind: area, max: 1, fill: status.success) }
-                    }
-                }
-            }
+            player_danmaku_density_overlay(app: app)
+            player_progress_strip_overlay(app: app)
         }
     }
 }

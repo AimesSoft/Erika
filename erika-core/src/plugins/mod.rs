@@ -98,6 +98,16 @@ const EXTENSION: &str = "plugins";
 /// plugin does not say.
 const OPENING_SECONDS: f64 = 10.0;
 
+/// How long a cached `library.getShows()` snapshot stays valid without an
+/// explicit library/catalog invalidation event.
+const LIBRARY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct LibraryCache {
+    value: Value,
+    cached_at: web_time::Instant,
+    version: u64,
+}
+
 /// What a running plugin added to Erika's controls (`extend`).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Extensions {
@@ -241,6 +251,10 @@ pub(crate) struct Plugins {
     /// Whether the anime module shows the episodes' mark buttons.
     watched_button: bool,
     hover_glow: bool,
+    /// Cached `library.getShows()` snapshot so playback hot paths (`play`,
+    /// `pause`, `seek`) never rescan SQLite on every event.
+    library_version: u64,
+    library_cache: Mutex<Option<LibraryCache>>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     processes: HashMap<String, std::process::Child>,
 }
@@ -276,6 +290,8 @@ impl Default for Plugins {
             waiting_tracks: Vec::new(),
             watched_button: false,
             hover_glow: false,
+            library_version: 0,
+            library_cache: Mutex::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             processes: HashMap::new(),
         }
@@ -328,6 +344,16 @@ impl Plugins {
             .flat_map(|plugin| plugin.block_words.iter().cloned())
             .chain(self.filters.iter().cloned())
             .collect()
+    }
+
+    /// Whether any running plugin currently requests a bottom progress strip.
+    pub(crate) fn has_progress_strip(&self) -> bool {
+        self.extensions.values().any(|ext| ext.strip.is_some())
+    }
+
+    /// Whether any running plugin currently requests a danmaku density chart.
+    pub(crate) fn has_danmaku_density(&self) -> bool {
+        self.extensions.values().any(|ext| ext.density.is_some())
     }
 
     /// What the running plugins added to the controls, together.
@@ -1110,7 +1136,7 @@ impl ErikaEngine {
         );
         snapshot.insert("process.running".into(), json!(self.process_running(id)));
         if pack.is_some_and(|pack| pack.has("library.read")) {
-            snapshot.insert("library".into(), self.library_for_plugins());
+            snapshot.insert("library".into(), self.cached_library_for_plugins());
             snapshot.insert(
                 "library.mediaContext".into(),
                 match self.plugin_media_context() {
@@ -1127,6 +1153,51 @@ impl ErikaEngine {
     /// The rate playing now.
     fn plugin_rate(&self) -> f64 {
         self.rate()
+    }
+
+    /// Invalidate the cached `library.getShows()` snapshot after library,
+    /// catalog, matching, or sync mutations.
+    pub(crate) fn invalidate_plugin_library_cache(&mut self) {
+        self.plugins.library_version = self.plugins.library_version.wrapping_add(1);
+        *self
+            .plugins
+            .library_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Cached version of [`Self::library_for_plugins`] for plugin snapshots.
+    /// Avoids full SQLite library scans on hot playback events (`play`,
+    /// `pause`, `seek`) while refreshing on catalog/library invalidation or
+    /// after [`LIBRARY_CACHE_TTL`].
+    fn cached_library_for_plugins(&self) -> Value {
+        let version = self.plugins.library_version;
+        let now = web_time::Instant::now();
+        {
+            let cache = self
+                .plugins
+                .library_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.as_ref()
+                && entry.version == version
+                && now.saturating_duration_since(entry.cached_at) < LIBRARY_CACHE_TTL
+            {
+                return entry.value.clone();
+            }
+        }
+        let value = self.library_for_plugins();
+        let mut cache = self
+            .plugins
+            .library_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some(LibraryCache {
+            value: value.clone(),
+            cached_at: now,
+            version,
+        });
+        value
     }
 
     /// The library's shows for `library.getShows()`: their ids, titles and

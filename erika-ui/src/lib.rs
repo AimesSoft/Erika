@@ -1008,12 +1008,22 @@ pub fn main_shell(
                     }
                 }
                 Detail(titled: false) {
-                    if draft.page == MainPage::Assistant && app.chat.enabled {
-                        if draft.assistant_context == "" { assistant_chat(app: app, context: draft.assistant_context, library: false, page: true) }
-                    } else {
-                        Stack {
-                            desktop_toolbar(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
-                            PageContent(slot: main, selected: draft.page)
+                    Stack {
+                        if !(draft.page == MainPage::Assistant && app.chat.enabled) {
+                            Stack {
+                                Column(gap: 0) { Spacer }
+                                desktop_toolbar(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
+                            }
+                        }
+                        match draft.page {
+                            MainPage::Assistant => {
+                                if app.chat.enabled && draft.assistant_context == "" {
+                                    assistant_chat(app: app, context: draft.assistant_context, library: false, page: true)
+                                }
+                            }
+                            _ => {
+                                PageContent(slot: main, selected: draft.page)
+                            }
                         }
                     }
                 }
@@ -1158,6 +1168,29 @@ pub fn fold_side(
     }
 }
 
+/// Leaf progress strip for mini players so 250 ms progress ticks stay isolated
+/// from image/video hosts and transport buttons.
+#[component]
+pub fn mini_player_progress(app: erika::Client, width: f64) -> impl View {
+    ui! {
+        Stack(width: width, height: 3) {
+            Rail {
+                Canvas(from: 0, to: app.progress, height: 3) {
+                    Shape(kind: rect, fill: accent)
+                }
+            }
+        }
+    }
+}
+
+/// Leaf elapsed caption for the desktop sidebar mini player.
+#[component]
+pub fn mini_player_elapsed(app: erika::Client) -> impl View {
+    ui! {
+        Text(content: tr! { "zh-Hans" => "{subtitle} · {elapsed, duration, mm:ss}", "en" => "{subtitle} · {elapsed, duration, mm:ss}"; subtitle: app.subtitle, elapsed: app.elapsed }, style: caption, emphasis: secondary)
+    }
+}
+
 /// The frame shrunk into the foot of the sidebar: its bottom edge is the
 /// progress. Clicking it grows the frame back.
 #[component]
@@ -1174,17 +1207,13 @@ pub fn mini_player(app: erika::Client, players: Players) -> impl View {
                             Video(id: mini_video, player: players.video, label: app.title, controls: none, corner: card, appear: video_in, appear_delay: 0.4)
                         }
                     }
-                    Rail {
-                        Canvas(from: 0, to: app.progress, height: 3) {
-                            Shape(kind: rect, fill: accent)
-                        }
-                    }
+                    mini_player_progress(app: app, width: 208.0)
                 }
             } => app.expand()
             Row(gap: 4, align: center) {
                 Column(gap: 2) {
                     Text(content: app.title, style: footnote)
-                    Text(content: tr! { "zh-Hans" => "{subtitle} · {elapsed, duration, mm:ss}", "en" => "{subtitle} · {elapsed, duration, mm:ss}"; subtitle: app.subtitle, elapsed: app.elapsed }, style: caption, emphasis: secondary)
+                    mini_player_elapsed(app: app)
                 }
                 Spacer
                 if app.paused {

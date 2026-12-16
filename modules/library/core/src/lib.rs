@@ -7,6 +7,7 @@
 
 mod catalog_api;
 mod catalog_view;
+mod dirty;
 mod matching;
 mod names;
 mod remote;
@@ -70,8 +71,35 @@ enum Busy {
     Matching { done: usize, total: usize },
 }
 
+#[derive(Default)]
+struct ListingCache {
+    revision: i64,
+    entries: HashMap<(i64, u8, u8), LibraryListing>,
+}
+
+const LISTING_CACHE_CAPACITY: usize = 8;
+
+fn filter_key(filter: &LibraryFilter) -> u8 {
+    match filter {
+        LibraryFilter::All => 0,
+        LibraryFilter::Watching => 1,
+        LibraryFilter::Unwatched => 2,
+        LibraryFilter::Finished => 3,
+    }
+}
+
+fn sort_key(sort: &LibrarySort) -> u8 {
+    match sort {
+        LibrarySort::Recent => 0,
+        LibrarySort::Name => 1,
+        LibrarySort::Rating => 2,
+    }
+}
+
 pub struct LibraryEngine {
     state: State,
+    dirty: dirty::DirtyTracker,
+    quiet: bool,
     db: erika_store::Db,
     inbox: Arc<Mutex<Vec<Done>>>,
     busy: HashMap<i64, Busy>,
@@ -96,6 +124,8 @@ pub struct LibraryEngine {
     contents: HashMap<i64, catalog_view::Content>,
     names: HashMap<String, String>,
     browse_sources: Option<catalog_view::SourceWalls>,
+    poster_index: HashMap<String, usize>,
+    listing_cache: Mutex<ListingCache>,
     notice_at: Option<web_time::Instant>,
 }
 
@@ -144,7 +174,7 @@ fn initial(title: &str) -> String {
         .unwrap_or_else(|| "#".into())
 }
 
-use catalog_view::poster;
+use catalog_view::PosterMemo;
 
 fn nothing() -> LibraryPoster {
     LibraryPoster {
@@ -259,39 +289,43 @@ impl Default for LibraryEngine {
 
 impl LibraryEngine {
     fn with_db(db: erika_store::Db) -> Self {
+        let state = State {
+            shared_prompt: false,
+            shared_connecting: false,
+            shared_error: String::new(),
+            remote_prompt: false,
+            remote_connecting: false,
+            remote_error: String::new(),
+            remote_editing: 0,
+            remote_name: String::new(),
+            remote_address: String::new(),
+            remote_has_token: false,
+            remote_saved: 0,
+            show: nothing(),
+            posters: Vec::new(),
+            browse_revision: 0,
+            recent: Vec::new(),
+            has_recent: false,
+            opened: String::new(),
+            sources: Vec::new(),
+            has_sources: false,
+            several_sources: false,
+            unmatched: Vec::new(),
+            unmatched_count: 0,
+            browsing: false,
+            folder: no_folder(),
+            matching: matching::closed(),
+            notice: None,
+            has_notice: false,
+            notice_revision: 0,
+            catalog_result: None,
+        };
+        let dirty = dirty::DirtyTracker::new(&state);
         let mut engine = Self {
             db,
-            state: State {
-                shared_prompt: false,
-                shared_connecting: false,
-                shared_error: String::new(),
-                remote_prompt: false,
-                remote_connecting: false,
-                remote_error: String::new(),
-                remote_editing: 0,
-                remote_name: String::new(),
-                remote_address: String::new(),
-                remote_has_token: false,
-                remote_saved: 0,
-                show: nothing(),
-                posters: Vec::new(),
-                browse_revision: 0,
-                recent: Vec::new(),
-                has_recent: false,
-                opened: String::new(),
-                sources: Vec::new(),
-                has_sources: false,
-                several_sources: false,
-                unmatched: Vec::new(),
-                unmatched_count: 0,
-                browsing: false,
-                folder: no_folder(),
-                matching: matching::closed(),
-                notice: None,
-                has_notice: false,
-                notice_revision: 0,
-                catalog_result: None,
-            },
+            state,
+            dirty,
+            quiet: false,
             inbox: Arc::default(),
             busy: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -309,10 +343,20 @@ impl LibraryEngine {
             contents: HashMap::new(),
             names: HashMap::new(),
             browse_sources: None,
+            poster_index: HashMap::new(),
+            listing_cache: Mutex::new(ListingCache::default()),
             notice_at: None,
         };
         engine.load();
+        engine.dirty = dirty::DirtyTracker::new(&engine.state);
         engine
+    }
+
+    fn clear_listing_cache(&self) {
+        if let Ok(mut cache) = self.listing_cache.lock() {
+            cache.entries.clear();
+            cache.revision = self.state.browse_revision;
+        }
     }
 
     fn notify(&mut self, notice: LibraryNotice) {
@@ -322,7 +366,7 @@ impl LibraryEngine {
         self.notice_at = Some(web_time::Instant::now());
     }
 
-    fn clear_expired_notice(&mut self) {
+    fn clear_expired_notice(&mut self) -> bool {
         if self
             .notice_at
             .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(3))
@@ -330,6 +374,9 @@ impl LibraryEngine {
             self.state.notice = None;
             self.state.has_notice = false;
             self.notice_at = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -943,7 +990,7 @@ impl LibraryEngine {
     }
 
     /// Take in what the other threads came back with.
-    fn take_done(&mut self) {
+    fn take_done(&mut self) -> bool {
         let done: Vec<Done> = std::mem::take(
             &mut *self
                 .inbox
@@ -951,7 +998,7 @@ impl LibraryEngine {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
         if done.is_empty() {
-            return;
+            return false;
         }
         let mut changed = false;
         for done in done {
@@ -1114,6 +1161,7 @@ impl LibraryEngine {
         } else {
             self.load_status();
         }
+        true
     }
 
     /// Capture both the address identity and the binding revision before any
@@ -1206,28 +1254,112 @@ impl LibraryEngine {
         filter: LibraryFilter,
         sort: LibrarySort,
     ) -> erika_store::catalog::Result<LibraryListing> {
-        let mut posters: Vec<LibraryPoster> = if source == 0 && self.browse_sources.is_some() {
-            self.state.posters.clone()
-        } else {
-            let scope = (source != 0).then_some(source);
-            let rows = if catalog_view::merge_seasons(&self.db) {
-                self.db.catalog_shelf(scope)?
-            } else {
-                self.db.catalog_season_shelf(scope)?
-            };
-            let images = self.db.catalog_images();
-            rows.iter().map(|s| poster(&self.db, s, &images)).collect()
-        };
-        let total = posters.len() as i64;
-        let watching = posters.iter().filter(|p| p.watching).count() as i64;
-        let unwatched = posters.iter().filter(|p| p.watched == 0).count() as i64;
-        let finished = total - watching - unwatched;
-        posters.retain(|p| match filter {
+        let cache_key = (source, filter_key(&filter), sort_key(&sort));
+        if self.browse_sources.is_some()
+            && let Ok(cache) = self.listing_cache.lock()
+            && cache.revision == self.state.browse_revision
+            && let Some(cached) = cache.entries.get(&cache_key)
+        {
+            return Ok(cached.clone());
+        }
+
+        let matches_filter = |watching: bool, watched: i64, episodes: i64| match filter {
             LibraryFilter::All => true,
-            LibraryFilter::Watching => p.watching,
-            LibraryFilter::Unwatched => p.watched == 0,
-            LibraryFilter::Finished => p.watched >= p.episodes,
-        });
+            LibraryFilter::Watching => watching,
+            LibraryFilter::Unwatched => watched == 0,
+            LibraryFilter::Finished => watched >= episodes,
+        };
+
+        let (mut posters, total, watching, unwatched, finished) =
+            if let Some(walls) = &self.browse_sources {
+                if source == 0 {
+                    let mut total = 0i64;
+                    let mut watching = 0i64;
+                    let mut unwatched = 0i64;
+                    let mut out = Vec::new();
+                    for p in &self.state.posters {
+                        total += 1;
+                        if p.watching {
+                            watching += 1;
+                        }
+                        if p.watched == 0 {
+                            unwatched += 1;
+                        }
+                        if matches_filter(p.watching, p.watched, p.episodes) {
+                            out.push(p.clone());
+                        }
+                    }
+                    let finished = total - watching - unwatched;
+                    (out, total, watching, unwatched, finished)
+                } else {
+                    let rows = walls.source_rows(source);
+                    let mut total = 0i64;
+                    let mut watching = 0i64;
+                    let mut unwatched = 0i64;
+                    let mut out = Vec::new();
+                    for (id, raw_episodes, row_watched) in rows {
+                        let Some(base) = self
+                            .poster_index
+                            .get(&id.0)
+                            .and_then(|&idx| self.state.posters.get(idx))
+                            .or_else(|| walls.extra_poster(id))
+                        else {
+                            continue;
+                        };
+                        let episodes = (*raw_episodes).max(1);
+                        let watched = *row_watched;
+                        let is_watching = watched > 0 && watched < episodes;
+                        total += 1;
+                        if is_watching {
+                            watching += 1;
+                        }
+                        if watched == 0 {
+                            unwatched += 1;
+                        }
+                        if matches_filter(is_watching, watched, episodes) {
+                            let mut p = base.clone();
+                            p.episodes = episodes;
+                            p.watched = watched;
+                            p.progress = watched as f64 / episodes as f64;
+                            p.watching = is_watching;
+                            out.push(p);
+                        }
+                    }
+                    let finished = total - watching - unwatched;
+                    (out, total, watching, unwatched, finished)
+                }
+            } else {
+                let scope = (source != 0).then_some(source);
+                let rows = if catalog_view::merge_seasons(&self.db) {
+                    self.db.catalog_shelf(scope)?
+                } else {
+                    self.db.catalog_season_shelf(scope)?
+                };
+                let images = self.db.catalog_images();
+                let mut memo = PosterMemo::default();
+                let mut total = 0i64;
+                let mut watching = 0i64;
+                let mut unwatched = 0i64;
+                let mut out = Vec::new();
+                for s in &rows {
+                    let episodes = s.episodes.max(1);
+                    let watched = s.watched;
+                    let is_watching = watched > 0 && watched < episodes;
+                    total += 1;
+                    if is_watching {
+                        watching += 1;
+                    }
+                    if watched == 0 {
+                        unwatched += 1;
+                    }
+                    if matches_filter(is_watching, watched, episodes) {
+                        out.push(memo.poster(&self.db, s, &images));
+                    }
+                }
+                let finished = total - watching - unwatched;
+                (out, total, watching, unwatched, finished)
+            };
+
         match sort {
             LibrarySort::Recent => posters.sort_by_key(|p| !p.watching),
             LibrarySort::Name => posters.sort_by(|a, b| {
@@ -1237,16 +1369,23 @@ impl LibraryEngine {
             }),
             LibrarySort::Rating => posters.sort_by(|a, b| b.rating.total_cmp(&a.rating)),
         }
-        let letters = "ABCDEFGHJKLMNOPQRSTWXYZ"
-            .chars()
-            .map(|c| {
-                let letter = c.to_string();
-                let target = posters
-                    .iter()
-                    .find(|p| p.initial == letter)
-                    .map(|p| p.id.clone())
-                    .unwrap_or_default();
-                LibraryLetter { letter, target }
+
+        const LETTERS: &[u8; 23] = b"ABCDEFGHJKLMNOPQRSTWXYZ";
+        let mut first_by_letter: [Option<&str>; 23] = [None; 23];
+        for p in &posters {
+            let bytes = p.initial.as_bytes();
+            if bytes.len() == 1
+                && let Some(pos) = LETTERS.iter().position(|&b| b == bytes[0])
+            {
+                first_by_letter[pos].get_or_insert(p.id.as_str());
+            }
+        }
+        let letters = LETTERS
+            .iter()
+            .zip(first_by_letter)
+            .map(|(&byte, target)| LibraryLetter {
+                letter: (byte as char).to_string(),
+                target: target.unwrap_or_default().to_string(),
             })
             .collect();
         let filters = [
@@ -1262,7 +1401,7 @@ impl LibraryEngine {
             count,
         })
         .collect();
-        Ok(LibraryListing {
+        let listing = LibraryListing {
             filters,
             empty: posters.is_empty(),
             posters,
@@ -1278,7 +1417,20 @@ impl LibraryEngine {
                 .find(|row| row.id == source)
                 .map(|row| row.name.clone())
                 .unwrap_or_default(),
-        })
+        };
+        if self.browse_sources.is_some()
+            && let Ok(mut cache) = self.listing_cache.lock()
+        {
+            if cache.revision != self.state.browse_revision {
+                cache.entries.clear();
+                cache.revision = self.state.browse_revision;
+            }
+            if cache.entries.len() >= LISTING_CACHE_CAPACITY {
+                cache.entries.clear();
+            }
+            cache.entries.insert(cache_key, listing.clone());
+        }
+        Ok(listing)
     }
 }
 
@@ -1442,6 +1594,7 @@ impl library::Commands for LibraryEngine {
 
     fn history_changed(&mut self) -> Result<(), CommandError> {
         self.load();
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
@@ -1452,6 +1605,7 @@ impl library::Commands for LibraryEngine {
             }
         }
         self.load();
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
@@ -1481,6 +1635,7 @@ impl library::Commands for LibraryEngine {
             self.start_scan(id);
         }
         self.load();
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
@@ -1880,7 +2035,7 @@ impl library::Commands for LibraryEngine {
     }
 
     fn expire_notice(&mut self) -> Result<(), CommandError> {
-        self.clear_expired_notice();
+        let _ = self.clear_expired_notice();
         Ok(())
     }
 }
@@ -1945,18 +2100,32 @@ impl library::Engine for LibraryEngine {
         &self.state
     }
 
+    fn take_dirty_fields(&mut self) -> Option<Vec<usize>> {
+        Some(self.dirty.take(&self.state))
+    }
+
+    fn quiet(&self) -> bool {
+        self.quiet
+    }
+
     /// Scans and requests come back; as the app starts, every folder is
     /// scanned for what changed while it was closed.
     fn wake(&mut self) {
-        self.clear_expired_notice();
-        self.take_done();
+        let notice_cleared = self.clear_expired_notice();
+        let had_done = self.take_done();
+        let mut started_now = false;
         if !self.started {
             self.started = true;
+            started_now = true;
             for source in self.db.sources() {
                 self.start_scan(source.id);
             }
             self.take_done();
             self.load();
+        }
+        self.quiet = !notice_cleared && !had_done && !started_now;
+        if !self.quiet {
+            self.dirty.sync(&self.state);
         }
     }
 }

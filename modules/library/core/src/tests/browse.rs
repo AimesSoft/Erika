@@ -272,3 +272,17 @@ fn a_specials_only_sources_root_artwork_can_change_with_no_change_to_global_post
             .ends_with("/replacement.jpg")
     );
 }
+
+#[test]
+fn dirty_tracker_reports_only_mutated_library_fields() {
+    use erika_library_protocol::library::{Engine, field_index};
+    let mut engine = LibraryEngine::with_db(Db::in_memory());
+    assert_eq!(engine.take_dirty_fields(), Some(Vec::new()));
+
+    engine.open_shared_mount().unwrap();
+    assert_eq!(
+        engine.take_dirty_fields(),
+        Some(vec![field_index::SHARED_PROMPT])
+    );
+    assert_eq!(engine.take_dirty_fields(), Some(Vec::new()));
+}

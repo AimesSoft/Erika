@@ -721,6 +721,7 @@ impl ErikaEngine {
                         .catalog_finish_resolution(&job, danmaku_revision, &report)
                     {
                         Ok(_) => {
+                            self.invalidate_plugin_library_cache();
                             if let Err(error) = self.show_catalog(file) {
                                 self.notify(Notice::OperationFailed {
                                     reason: error.message,
@@ -764,6 +765,7 @@ impl ErikaEngine {
                         .catalog_finish_resolution(&job, danmaku_revision, &report)
                     {
                         Ok(_) => {
+                            self.invalidate_plugin_library_cache();
                             #[cfg(feature = "bern-module-anime")]
                             erika_anime_protocol::anime::calls::history_changed();
                             #[cfg(feature = "bern-module-library")]

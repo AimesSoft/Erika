@@ -418,7 +418,8 @@ impl ErikaEngine {
         Ok(())
     }
 
-    fn catalog_changed(&self) {
+    fn catalog_changed(&mut self) {
+        self.invalidate_plugin_library_cache();
         #[cfg(feature = "bern-module-anime")]
         erika_anime_protocol::anime::calls::history_changed();
         #[cfg(feature = "bern-module-library")]

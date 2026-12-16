@@ -9,13 +9,18 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+
 [workspace.dependencies]
 # All native HTTP callers inherit Windows Internet Settings as well as proxy
 # environment variables. Keep this here so independently built modules do too.
 ureq = { version = "3", features = ["win-system-proxy"] }
 # Bern, at the same immutable revision as the build tool
 # (docs/dependencies.md).
-bern = { git = "https://github.com/AimesSoft/Bern", rev = "45cb21ae3a6d884df1959fcd124d03d118b621cf" }
+bern = { git = "https://github.com/AimesSoft/Bern", rev = "6ae91776099c8e56a09a179984c07cef9276f71b" }
 erika-protocol = { path = "erika-protocol", default-features = false }
 erika-store = { path = "erika-store" }
 erika-catalog = { path = "erika-catalog" }

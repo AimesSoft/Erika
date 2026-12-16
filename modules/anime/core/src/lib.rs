@@ -8,6 +8,7 @@
 mod catalog;
 mod clock;
 mod content;
+mod dirty;
 mod marks;
 mod metadata;
 mod provider_editor;
@@ -56,6 +57,8 @@ enum Done {
 
 pub struct AnimeEngine {
     state: State,
+    dirty: dirty::DirtyTracker,
+    quiet: bool,
     accounts: catalog::Accounts,
     preferred_season_source: SeasonSource,
     links: catalog::Links,
@@ -72,6 +75,8 @@ pub struct AnimeEngine {
     started: bool,
     /// The minute, since 1970, the timeline was laid out at.
     minute: i64,
+    /// Precomputed layout bounds for lightweight per-minute `now_at` updates.
+    timeline_meta: timeline::TimelineMeta,
     reviews: reviews::Runtime,
     metadata: metadata::Runtime,
     /// Coalesce writes made while draining one batch of worker replies.
@@ -115,6 +120,94 @@ impl AnimeEngine {
         links: catalog::Links,
     ) -> Self {
         let season_source = accounts.season_source(&preferred_season_source);
+        let state = State {
+            signed_in: accounts.signed_in(),
+            bangumi_signed_in: accounts.bangumi,
+            season_source,
+            can_choose_season_source: accounts.can_choose(),
+            loading: false,
+            error: String::new(),
+            season_label: String::new(),
+            has_stage: false,
+            has_airing: false,
+            today: bern::date::CalendarDate::new(1970, 1, 1),
+            stage: shows::nothing_watched(),
+            also: Vec::new(),
+            airing: Vec::new(),
+            breaks: Vec::new(),
+            now_at: 0.0,
+            track_width: timeline::FLOOR,
+            track_wide: timeline::FLOOR_WIDE,
+            now: 0,
+            aired_count: 0,
+            later_count: 0,
+            week: Vec::new(),
+            selected_day: 0,
+            opened_from_schedule: false,
+            opened: String::new(),
+            hero_id: String::new(),
+            view_generation: erika_catalog::MediaId::new().0,
+            show: shows::untitled(),
+            details_loading: false,
+            details_failed: false,
+            details_error: String::new(),
+            seasons: Vec::new(),
+            selected_season: String::new(),
+            selected_season_title: String::new(),
+            episodes: Vec::new(),
+            episode_list_open: false,
+            episode_filter: EpisodeFilter::All,
+            episode_sort: EpisodeSort::Ascending,
+            has_seasons: false,
+            listed_episodes: Vec::new(),
+            has_listed_episodes: false,
+            episode_jump_target: String::new(),
+            episode_jump_seq: 0,
+            episode_jump_error: String::new(),
+            first_episode: String::new(),
+            last_episode: String::new(),
+            next_episode: String::new(),
+            next: NextAction::Start,
+            back: BackTo::Home,
+            comments: Vec::new(),
+            comments_loading: false,
+            has_comments: false,
+            comments_source: String::new(),
+            comments_error: String::new(),
+            my_score: Score::Unrated,
+            can_rate: false,
+            fine_scores: accounts.bangumi,
+            can_review: false,
+            sync_targets: SyncTargets::Local,
+            syncing: false,
+            sync_note: String::new(),
+            status_open: false,
+            comments_open: false,
+            rating_open: false,
+            review_open: false,
+            review_loading: false,
+            review_saving: false,
+            review_text: String::new(),
+            review_error: String::new(),
+            episode_marking: false,
+            hover_glow: false,
+            can_map: false,
+            mapping_open: false,
+            mapping_targets: Vec::new(),
+            mapping_target: String::new(),
+            mapping_movie: false,
+            mapping_episode: false,
+            mapping_rows: Vec::new(),
+            mapping_error: String::new(),
+            mapping_searching: false,
+            mapping_has_results: false,
+            mapping_results: Vec::new(),
+            watch_history_open: false,
+            has_watch_history: false,
+            watch_history_count: 0,
+            watch_history: Vec::new(),
+        };
+        let dirty = dirty::DirtyTracker::new(&state);
         let mut engine = Self {
             accounts,
             preferred_season_source,
@@ -130,102 +223,20 @@ impl AnimeEngine {
             inbox: Arc::default(),
             started: false,
             minute: 0,
+            timeline_meta: timeline::TimelineMeta::default(),
             reviews: reviews::Runtime::default(),
             metadata: metadata::Runtime::default(),
             catalog_written: false,
             calendar_projection: None,
             provider_editor: provider_editor::Editor::default(),
-            state: State {
-                signed_in: accounts.signed_in(),
-                bangumi_signed_in: accounts.bangumi,
-                season_source,
-                can_choose_season_source: accounts.can_choose(),
-                loading: false,
-                error: String::new(),
-                season_label: String::new(),
-                has_stage: false,
-                has_airing: false,
-                today: bern::date::CalendarDate::new(1970, 1, 1),
-                stage: shows::nothing_watched(),
-                also: Vec::new(),
-                airing: Vec::new(),
-                breaks: Vec::new(),
-                now_at: 0.0,
-                track_width: timeline::FLOOR,
-                track_wide: timeline::FLOOR_WIDE,
-                now: 0,
-                aired_count: 0,
-                later_count: 0,
-                week: Vec::new(),
-                selected_day: 0,
-                opened_from_schedule: false,
-                opened: String::new(),
-                hero_id: String::new(),
-                view_generation: erika_catalog::MediaId::new().0,
-                show: shows::untitled(),
-                details_loading: false,
-                details_failed: false,
-                details_error: String::new(),
-                seasons: Vec::new(),
-                selected_season: String::new(),
-                selected_season_title: String::new(),
-                episodes: Vec::new(),
-                episode_list_open: false,
-                episode_filter: EpisodeFilter::All,
-                episode_sort: EpisodeSort::Ascending,
-                has_seasons: false,
-                listed_episodes: Vec::new(),
-                has_listed_episodes: false,
-                episode_jump_target: String::new(),
-                episode_jump_seq: 0,
-                episode_jump_error: String::new(),
-                first_episode: String::new(),
-                last_episode: String::new(),
-                next_episode: String::new(),
-                next: NextAction::Start,
-                back: BackTo::Home,
-                comments: Vec::new(),
-                comments_loading: false,
-                has_comments: false,
-                comments_source: String::new(),
-                comments_error: String::new(),
-                my_score: Score::Unrated,
-                can_rate: false,
-                fine_scores: accounts.bangumi,
-                can_review: false,
-                sync_targets: SyncTargets::Local,
-                syncing: false,
-                sync_note: String::new(),
-                status_open: false,
-                comments_open: false,
-                rating_open: false,
-                review_open: false,
-                review_loading: false,
-                review_saving: false,
-                review_text: String::new(),
-                review_error: String::new(),
-                episode_marking: false,
-                hover_glow: false,
-                can_map: false,
-                mapping_open: false,
-                mapping_targets: Vec::new(),
-                mapping_target: String::new(),
-                mapping_movie: false,
-                mapping_episode: false,
-                mapping_rows: Vec::new(),
-                mapping_error: String::new(),
-                mapping_searching: false,
-                mapping_has_results: false,
-                mapping_results: Vec::new(),
-                watch_history_open: false,
-                has_watch_history: false,
-                watch_history_count: 0,
-                watch_history: Vec::new(),
-            },
+            state,
+            dirty,
+            quiet: false,
         };
         engine.show_season();
         engine.show_watching();
         engine.refresh_watch_history();
+        engine.dirty = dirty::DirtyTracker::new(&engine.state);
         engine
     }
 }
@@ -274,6 +285,7 @@ impl AnimeEngine {
         self.minute = clock.unix.div_euclid(60);
         let mut season = season::build(&self.season, &self.schedule, &clock);
         self.project_calendar(&mut season);
+        self.timeline_meta = season.timeline.meta;
         let state = &mut self.state;
         state.today = season.today;
         state.season_label = season.label;
@@ -608,13 +620,16 @@ impl AnimeEngine {
         self.show_opened();
     }
 
-    fn take_done(&mut self) {
+    fn take_done(&mut self) -> bool {
         let done: Vec<Done> = std::mem::take(
             &mut *self
                 .inbox
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
+        if done.is_empty() {
+            return false;
+        }
         for done in done {
             match done {
                 Done::Metadata(result) => self.take_metadata(result),
@@ -664,6 +679,7 @@ impl AnimeEngine {
             self.catalog_written = false;
             anime::emit::catalog_changed();
         }
+        true
     }
 
     fn watching_of(&self, id: &str) -> Option<&erika_store::catalog::MediaWatching> {
@@ -994,11 +1010,13 @@ impl anime::Commands for AnimeEngine {
     /// off. The buttons call `mark_episode`.
     fn set_episode_marking(&mut self, enabled: bool) -> Result<(), CommandError> {
         self.state.episode_marking = enabled;
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
     fn set_hover_glow(&mut self, enabled: bool) -> Result<(), CommandError> {
         self.state.hover_glow = enabled;
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
@@ -1241,6 +1259,7 @@ impl anime::Commands for AnimeEngine {
         self.refresh();
         self.load_reviews();
         self.accounts_changed(signed_in);
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
@@ -1251,6 +1270,7 @@ impl anime::Commands for AnimeEngine {
         self.refresh();
         self.load_reviews();
         self.accounts_changed(signed_in);
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
@@ -1301,14 +1321,34 @@ impl anime::Commands for AnimeEngine {
         self.refresh_watch_history();
         self.show_opened();
         self.sync_played();
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
-    /// Lay the timeline out anew once the minute has turned.
+    /// Advance "now" once the minute has turned, only rebuilding the 7-day
+    /// calendar and timeline groups when the broadcast day turns or a show's
+    /// airing moment / edge-space layout actually changes.
     fn tick(&mut self) -> Result<(), CommandError> {
-        if Clock::now().unix.div_euclid(60) != self.minute {
-            self.show_season_inner();
+        let clock = Clock::now();
+        let minute = clock.unix.div_euclid(60);
+        if minute == self.minute {
+            return Ok(());
         }
+        let (today, now_hour) = clock.today();
+        if today == self.state.today
+            && let Some(now_at) = timeline::now_position(
+                &self.state.airing,
+                self.state.track_width,
+                &self.timeline_meta,
+                now_hour,
+            )
+        {
+            self.minute = minute;
+            self.state.now = clock.seconds();
+            self.state.now_at = now_at;
+            return Ok(());
+        }
+        self.show_season_inner();
         Ok(())
     }
 }
@@ -1318,13 +1358,27 @@ impl anime::Engine for AnimeEngine {
         &self.state
     }
 
+    fn take_dirty_fields(&mut self) -> Option<Vec<usize>> {
+        Some(self.dirty.take(&self.state))
+    }
+
+    fn quiet(&self) -> bool {
+        self.quiet
+    }
+
     /// Requests come back; as the app starts, the season is fetched anew.
     fn wake(&mut self) {
-        self.take_done();
+        let had_done = self.take_done();
+        let mut started_now = false;
         if !self.started {
             self.started = true;
+            started_now = true;
             self.refresh();
             self.sync_all_again();
+        }
+        self.quiet = !had_done && !started_now;
+        if !self.quiet {
+            self.dirty.sync(&self.state);
         }
     }
 }

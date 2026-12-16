@@ -147,17 +147,34 @@ fn clear_tracks(player: &mut PlayerState) {
     name_tracks(player);
 }
 
+fn track_name(tracks: &[MediaTrack], id: i64) -> &str {
+    tracks
+        .iter()
+        .find(|track| track.id == id)
+        .map(|track| track.name.as_str())
+        .unwrap_or("")
+}
+
 /// The selected tracks' names.
 fn name_tracks(player: &mut PlayerState) {
-    let name = |tracks: &[MediaTrack], id: i64| {
-        tracks
+    let subtitle = track_name(&player.subtitle_tracks, player.subtitle_track);
+    if player.subtitle_name != subtitle {
+        player.subtitle_name.clear();
+        player.subtitle_name.push_str(subtitle);
+    }
+    let audio = track_name(&player.audio_tracks, player.audio_track);
+    if player.audio_name != audio {
+        player.audio_name.clear();
+        player.audio_name.push_str(audio);
+    }
+}
+
+fn tracks_equal(current: &[MediaTrack], incoming: &[Track]) -> bool {
+    current.len() == incoming.len()
+        && current
             .iter()
-            .find(|track| track.id == id)
-            .map(|track| track.name.clone())
-            .unwrap_or_default()
-    };
-    player.subtitle_name = name(&player.subtitle_tracks, player.subtitle_track);
-    player.audio_name = name(&player.audio_tracks, player.audio_track);
+            .zip(incoming.iter())
+            .all(|(a, b)| a.id == b.id && a.name == b.name)
 }
 
 fn media_tracks(tracks: &[Track]) -> Vec<MediaTrack> {
@@ -977,7 +994,10 @@ impl ErikaEngine {
         }
         self.feedback_remaining = (self.feedback_remaining - 0.25).max(0.0);
         self.refresh_playing_catalog();
-        self.state.player.feedback = self.feedback_remaining > 0.0;
+        let feedback = self.feedback_remaining > 0.0;
+        if self.state.player.feedback != feedback {
+            self.state.player.feedback = feedback;
+        }
         if self.state.video {
             if let Some(kernel) = self.kernel() {
                 self.follow(kernel.playback());
@@ -1090,14 +1110,33 @@ impl ErikaEngine {
             self.update_kernel_capabilities(caps);
         }
         let player = &mut self.state.player;
-        player.subtitle_tracks = media_tracks(&playback.subtitle_tracks);
-        player.audio_tracks = media_tracks(&playback.audio_tracks);
-        player.subtitle_track = playback.subtitle_track.unwrap_or(-1);
-        player.audio_track = playback.audio_track.unwrap_or(-1);
-        player.video_info = playback.video;
-        player.enhancement_status = crate::enhance::format_status(&playback.upscaler_status);
-        player.filter_status = crate::enhance::format_status(&playback.filter_status);
-        name_tracks(player);
+        let mut tracks_changed = false;
+        if !tracks_equal(&player.subtitle_tracks, &playback.subtitle_tracks) {
+            player.subtitle_tracks = media_tracks(&playback.subtitle_tracks);
+            tracks_changed = true;
+        }
+        if !tracks_equal(&player.audio_tracks, &playback.audio_tracks) {
+            player.audio_tracks = media_tracks(&playback.audio_tracks);
+            tracks_changed = true;
+        }
+        let subtitle_track = playback.subtitle_track.unwrap_or(-1);
+        if player.subtitle_track != subtitle_track {
+            player.subtitle_track = subtitle_track;
+            tracks_changed = true;
+        }
+        let audio_track = playback.audio_track.unwrap_or(-1);
+        if player.audio_track != audio_track {
+            player.audio_track = audio_track;
+            tracks_changed = true;
+        }
+        if player.video_info != playback.video {
+            player.video_info = playback.video;
+        }
+        crate::enhance::sync_status(&mut player.enhancement_status, &playback.upscaler_status);
+        crate::enhance::sync_status(&mut player.filter_status, &playback.filter_status);
+        if tracks_changed {
+            name_tracks(player);
+        }
         self.update_chapter_position();
         self.refresh_progress_strip();
         if duration_changed {
@@ -3112,5 +3151,64 @@ pub(crate) mod tests {
         assert!(!e.state.player.loading.active);
         assert!(e.state.playing);
         assert!(e.state.video);
+    }
+
+    #[test]
+    fn steady_follow_ticks_do_not_dirty_player_when_tracks_and_chapters_are_unchanged() {
+        use erika::{Engine, field_index as F};
+
+        let (mut e, kernel) = with_kernel();
+        e.open_file(MediaSource::new("file:///Videos/steady.mkv"))
+            .unwrap();
+        let mut pb = Playback {
+            source: Some("file:///Videos/steady.mkv".into()),
+            loaded: true,
+            playing: true,
+            position: 10.0,
+            duration: Some(1200.0),
+            subtitle_tracks: vec![Track {
+                id: 1,
+                name: "简中".into(),
+            }],
+            subtitle_track: Some(1),
+            audio_tracks: vec![Track {
+                id: 2,
+                name: "JPN".into(),
+            }],
+            audio_track: Some(2),
+            video: "HEVC · 1080p".into(),
+            chapters: vec![crate::kernel::Chapter {
+                title: "Part A".into(),
+                start: 0.0,
+                end: Some(600.0),
+            }],
+            ..Playback::default()
+        };
+        *kernel.playback.lock().unwrap() = pb.clone();
+        e.player_tick().unwrap();
+        // Drain initial open/load dirty fields.
+        let _ = e.take_dirty_fields();
+
+        // Next 250 ms tick with only position advancing: only PROGRESS and ELAPSED may be dirty.
+        pb.position = 10.25;
+        *kernel.playback.lock().unwrap() = pb.clone();
+        e.player_tick().unwrap();
+        let dirty = e.take_dirty_fields().unwrap();
+        assert!(dirty.contains(&F::PROGRESS));
+        assert!(dirty.contains(&F::ELAPSED));
+        assert!(
+            !dirty.contains(&F::PLAYER),
+            "steady playback tick unexpectedly dirtied PLAYER: {dirty:?}"
+        );
+
+        // Changing subtitle selection DOES dirty PLAYER and updates subtitle_name.
+        pb.position = 10.5;
+        pb.subtitle_track = None;
+        *kernel.playback.lock().unwrap() = pb;
+        e.player_tick().unwrap();
+        let dirty = e.take_dirty_fields().unwrap();
+        assert!(dirty.contains(&F::PLAYER));
+        assert_eq!(e.state.player.subtitle_track, -1);
+        assert_eq!(e.state.player.subtitle_name, "");
     }
 }

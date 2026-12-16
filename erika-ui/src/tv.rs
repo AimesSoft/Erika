@@ -9,7 +9,10 @@
 use crate::assistant::{assistant_chat, assistant_chat_props};
 use crate::pure::{link_resolving, link_resolving_props, pure_link, pure_link_props};
 use crate::search::{search_results, search_results_props};
-use crate::{AppWindows, ErikaDraft, MainPage, avatar, avatar_props};
+use crate::{
+    AppWindows, ErikaDraft, MainPage, avatar, avatar_props, mini_player_progress,
+    mini_player_progress_props,
+};
 use bern::prelude::*;
 #[cfg(feature = "bern-module-anime")]
 use erika_anime_protocol::anime::{self, BackTo};
@@ -367,11 +370,7 @@ pub fn tv_mini_player(app: erika::Client) -> impl View {
         Button(id: tv_mini, label: app.title, variant: stage) {
             Stack(align: bottom_leading) {
                 Image(source: app.still, width: 300, height: 169, corner: 22, fit: cover, label: app.title, hero: frame, hero_key: app.title)
-                Rail {
-                    Canvas(from: 0, to: app.progress, height: 3) {
-                        Shape(kind: rect, fill: accent)
-                    }
-                }
+                mini_player_progress(app: app, width: 300.0)
             }
         } => app.expand()
     }

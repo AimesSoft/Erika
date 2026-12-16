@@ -44,6 +44,8 @@ pub async fn get(
 static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .max_idle_connections(4)
+        .max_idle_connections_per_host(2)
         .build()
         .into()
 });

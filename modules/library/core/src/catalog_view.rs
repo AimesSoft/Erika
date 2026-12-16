@@ -27,56 +27,67 @@ fn season_bangumi_id(db: &erika_store::Db, media: &erika_catalog::MediaId) -> Op
         .filter(|id| *id > 0)
 }
 
-pub(super) fn poster(
-    db: &erika_store::Db,
-    shelf: &MediaShelf,
-    images: &erika_store::catalog_images::Images,
-) -> LibraryPoster {
-    let (episodes, watched) = (shelf.episodes.max(1), shelf.watched);
-    let (title, poster_url) = if shelf.node.kind == Kind::Season {
-        let root = db.catalog_node(&shelf.node.root).ok().flatten();
-        let bgm = season_bangumi_id(db, &shelf.node.id);
-        let base_title = root
-            .as_ref()
-            .map(|r| r.title.as_str())
-            .unwrap_or(shelf.node.title.as_str());
-        let title = bgm
-            .and_then(|id| db.setting(&format!("bangumi.title_cn.{id}")))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| match shelf.node.season_number {
-                Some(0) => format!("{base_title} 特别篇"),
-                Some(1) | None => base_title.to_string(),
-                Some(n) => format!("{base_title} 第 {n} 季"),
-            });
-        let season_tmdb = images.url(shelf.node.artwork.poster.as_ref(), 342);
-        let poster_url = if !season_tmdb.is_empty() {
-            season_tmdb
-        } else if let Some(cover) = bgm
-            .and_then(|id| db.setting(&format!("bangumi.cover.{id}")))
-            .filter(|u| u.starts_with("https://"))
-        {
-            erika_catalog::artwork::accelerate_bangumi_image(&cover)
+#[derive(Default)]
+pub(super) struct PosterMemo {
+    roots: HashMap<erika_catalog::MediaId, Option<MediaNode>>,
+}
+
+impl PosterMemo {
+    pub(super) fn poster(
+        &mut self,
+        db: &erika_store::Db,
+        shelf: &MediaShelf,
+        images: &erika_store::catalog_images::Images,
+    ) -> LibraryPoster {
+        let (episodes, watched) = (shelf.episodes.max(1), shelf.watched);
+        let (title, poster_url) = if shelf.node.kind == Kind::Season {
+            let root = self
+                .roots
+                .entry(shelf.node.root.clone())
+                .or_insert_with(|| db.catalog_node(&shelf.node.root).ok().flatten());
+            let bgm = season_bangumi_id(db, &shelf.node.id);
+            let base_title = root
+                .as_ref()
+                .map(|r| r.title.as_str())
+                .unwrap_or(shelf.node.title.as_str());
+            let title = bgm
+                .and_then(|id| db.setting(&format!("bangumi.title_cn.{id}")))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| match shelf.node.season_number {
+                    Some(0) => format!("{base_title} 特别篇"),
+                    Some(1) | None => base_title.to_string(),
+                    Some(n) => format!("{base_title} 第 {n} 季"),
+                });
+            let season_tmdb = images.url(shelf.node.artwork.poster.as_ref(), 342);
+            let poster_url = if !season_tmdb.is_empty() {
+                season_tmdb
+            } else if let Some(cover) = bgm
+                .and_then(|id| db.setting(&format!("bangumi.cover.{id}")))
+                .filter(|u| u.starts_with("https://"))
+            {
+                erika_catalog::artwork::accelerate_bangumi_image(&cover)
+            } else {
+                images.url(root.as_ref().and_then(|r| r.artwork.poster.as_ref()), 342)
+            };
+            (title, poster_url)
         } else {
-            images.url(root.as_ref().and_then(|r| r.artwork.poster.as_ref()), 342)
+            (
+                shelf.node.title.clone(),
+                images.url(shelf.node.artwork.poster.as_ref(), 342),
+            )
         };
-        (title, poster_url)
-    } else {
-        (
-            shelf.node.title.clone(),
-            images.url(shelf.node.artwork.poster.as_ref(), 342),
-        )
-    };
-    LibraryPoster {
-        id: shelf.node.id.0.clone(),
-        initial: initial(&title),
-        title,
-        poster: MediaSource::new(poster_url),
-        episodes,
-        watched,
-        rating: 0.,
-        progress: watched as f64 / episodes as f64,
-        watching: watched > 0 && watched < episodes,
-        movie: shelf.node.kind == Kind::Movie,
+        LibraryPoster {
+            id: shelf.node.id.0.clone(),
+            initial: initial(&title),
+            title,
+            poster: MediaSource::new(poster_url),
+            episodes,
+            watched,
+            rating: 0.,
+            progress: watched as f64 / episodes as f64,
+            watching: watched > 0 && watched < episodes,
+            movie: shelf.node.kind == Kind::Movie,
+        }
     }
 }
 /// Only the parts of a scoped wall that the global posters don't describe.
@@ -91,6 +102,16 @@ pub(super) struct SourceWalls {
     extra: HashMap<erika_catalog::MediaId, LibraryPoster>,
 }
 
+impl SourceWalls {
+    pub(super) fn source_rows(&self, source: i64) -> &[(erika_catalog::MediaId, i64, i64)] {
+        self.rows.get(&source).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn extra_poster(&self, id: &erika_catalog::MediaId) -> Option<&LibraryPoster> {
+        self.extra.get(id)
+    }
+}
+
 impl LibraryEngine {
     pub(super) fn update_walls(&mut self, sources: &[Source], shelves: Result<MediaShelves>) {
         let mut shelves = match shelves {
@@ -101,6 +122,7 @@ impl LibraryEngine {
                 // on each possible write, not just on the first read failure.
                 self.browse_sources = None;
                 self.state.browse_revision += 1;
+                self.clear_listing_cache();
                 self.notify(LibraryNotice::Failed {
                     reason: error.message,
                 });
@@ -109,7 +131,11 @@ impl LibraryEngine {
         };
         let whole = shelves.remove(&0).unwrap_or_default();
         let images = self.db.catalog_images();
-        let posters: Vec<_> = whole.iter().map(|s| poster(&self.db, s, &images)).collect();
+        let mut memo = PosterMemo::default();
+        let posters: Vec<_> = whole
+            .iter()
+            .map(|s| memo.poster(&self.db, s, &images))
+            .collect();
         let whole_ids: HashSet<_> = whole.iter().map(|s| &s.node.id).collect();
         let mut inputs = SourceWalls {
             names: sources.iter().map(|s| (s.id, s.name.clone())).collect(),
@@ -123,7 +149,7 @@ impl LibraryEngine {
                         inputs
                             .extra
                             .entry(s.node.id.clone())
-                            .or_insert_with(|| poster(&self.db, &s, &images));
+                            .or_insert_with(|| memo.poster(&self.db, &s, &images));
                     }
                     (s.node.id, s.episodes, s.watched)
                 })
@@ -132,6 +158,7 @@ impl LibraryEngine {
         }
         if posters != self.state.posters || self.browse_sources.as_ref() != Some(&inputs) {
             self.state.browse_revision += 1;
+            self.clear_listing_cache();
         }
         self.browse_sources = Some(inputs);
         let mut added: Vec<_> = whole.iter().zip(&posters).collect();
@@ -142,6 +169,11 @@ impl LibraryEngine {
             .map(|(_, p)| p.clone())
             .collect();
         self.state.has_recent = !self.state.recent.is_empty();
+        self.poster_index = posters
+            .iter()
+            .enumerate()
+            .map(|(index, poster)| (poster.id.clone(), index))
+            .collect();
         self.state.posters = posters;
     }
 

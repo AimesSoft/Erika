@@ -15,6 +15,8 @@ static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .http_status_as_error(false)
+        .max_idle_connections(4)
+        .max_idle_connections_per_host(2)
         .build()
         .into()
 });

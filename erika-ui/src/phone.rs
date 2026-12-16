@@ -213,6 +213,28 @@ pub fn phone_settings_button(
     }
 }
 
+/// Leaf progress bar for the phone mini player so 250 ms progress ticks stay
+/// isolated from the thumbnail image and transport buttons.
+#[component]
+pub fn phone_mini_player_progress(app: erika::Client) -> impl View {
+    ui! {
+        Stack(width: 64, height: 3) {
+            Rail {
+                Canvas(from: 0, to: 1, height: 3) { Shape(kind: rect, fill: surface.canvas, opacity: 0.35) }
+                Canvas(from: 0, to: app.progress, height: 3) { Shape(kind: rect, fill: accent) }
+            }
+        }
+    }
+}
+
+/// Leaf elapsed caption for the phone mini player.
+#[component]
+pub fn phone_mini_player_elapsed(app: erika::Client) -> impl View {
+    ui! {
+        Text(content: tr! { "zh-Hans" => "{subtitle} · {elapsed, duration, mm:ss}", "en" => "{subtitle} · {elapsed, duration, mm:ss}"; subtitle: app.subtitle, elapsed: app.elapsed }, style: caption, font_size: 11, emphasis: secondary, lines: 1, line_height: 16.25)
+    }
+}
+
 /// The phone's mini player (`.x-pmini .x-mp`): the picture 64 × 36 with
 /// its progress, the title and where it is, then play or pause and close
 /// on 28-point targets. Touching the picture or the words grows the player
@@ -225,14 +247,11 @@ pub fn phone_mini_player(app: erika::Client) -> impl View {
                 Row(gap: 4, align: center) {
                     Stack(align: bottom_leading) {
                         Image(source: app.still, width: 64, height: 36, corner: 10, fit: cover, label: app.title, hero: frame, hero_key: app.title)
-                        Rail {
-                            Canvas(from: 0, to: 1, height: 3) { Shape(kind: rect, fill: surface.canvas, opacity: 0.35) }
-                            Canvas(from: 0, to: app.progress, height: 3) { Shape(kind: rect, fill: accent) }
-                        }
+                        phone_mini_player_progress(app: app)
                     }
                     Column(gap: 0, padding_x: 4) {
                         Text(content: app.title, style: caption2, lines: 1, line_height: 19)
-                        Text(content: tr! { "zh-Hans" => "{subtitle} · {elapsed, duration, mm:ss}", "en" => "{subtitle} · {elapsed, duration, mm:ss}"; subtitle: app.subtitle, elapsed: app.elapsed }, style: caption, font_size: 11, emphasis: secondary, lines: 1, line_height: 16.25)
+                        phone_mini_player_elapsed(app: app)
                     }
                     Spacer
                 }

@@ -111,10 +111,19 @@ fn chapters(source: &[Chapter], duration: f64) -> Vec<MediaChapter> {
 impl ErikaEngine {
     pub(super) fn clear_chapters(&mut self) {
         self.timeline = Timeline::default();
-        self.state.player.chapters.clear();
-        self.state.player.has_chapters = false;
-        self.state.player.current_chapter = -1;
-        self.state.player.skip_kind = SkipKind::None;
+        if !self.state.player.chapters.is_empty() || self.state.player.chapters.capacity() > 0 {
+            self.state.player.chapters.clear();
+            self.state.player.chapters.shrink_to_fit();
+        }
+        if self.state.player.has_chapters {
+            self.state.player.has_chapters = false;
+        }
+        if self.state.player.current_chapter != -1 {
+            self.state.player.current_chapter = -1;
+        }
+        if self.state.player.skip_kind != SkipKind::None {
+            self.state.player.skip_kind = SkipKind::None;
+        }
     }
 
     pub(super) fn refresh_chapters(&mut self, source: &[Chapter]) {
@@ -122,8 +131,14 @@ impl ErikaEngine {
         if self.timeline.source == source && self.timeline.duration == duration {
             return;
         }
-        self.state.player.chapters = chapters(source, duration);
-        self.state.player.has_chapters = !self.state.player.chapters.is_empty();
+        let next = chapters(source, duration);
+        let has_chapters = !next.is_empty();
+        if self.state.player.chapters != next {
+            self.state.player.chapters = next;
+        }
+        if self.state.player.has_chapters != has_chapters {
+            self.state.player.has_chapters = has_chapters;
+        }
         self.timeline = Timeline {
             source: source.to_vec(),
             duration,
@@ -132,14 +147,20 @@ impl ErikaEngine {
 
     pub(super) fn update_chapter_position(&mut self) {
         let player = &mut self.state.player;
+        if player.chapters.is_empty()
+            && player.current_chapter == -1
+            && player.skip_kind == SkipKind::None
+        {
+            return;
+        }
         let position = self.state.elapsed;
         let chapter = player
             .chapters
             .iter()
             .rev()
             .find(|chapter| chapter.start <= position);
-        player.current_chapter = chapter.map_or(-1, |chapter| chapter.id);
-        player.skip_kind = if self.state.video && player.skip_intro {
+        let current_chapter = chapter.map_or(-1, |chapter| chapter.id);
+        let skip_kind = if self.state.video && player.skip_intro {
             chapter
                 .filter(|chapter| chapter.end > position && chapter.end > chapter.start)
                 // Like NipaPlay, stay 500 ms short of EOF; don't offer a
@@ -152,6 +173,12 @@ impl ErikaEngine {
         } else {
             SkipKind::None
         };
+        if player.current_chapter != current_chapter {
+            player.current_chapter = current_chapter;
+        }
+        if player.skip_kind != skip_kind {
+            player.skip_kind = skip_kind;
+        }
     }
 
     pub(super) fn jump_to_chapter(&mut self, id: i64) -> Result<(), CommandError> {

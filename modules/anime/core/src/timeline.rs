@@ -40,6 +40,17 @@ pub const FLOOR_WIDE: f64 = 1120.0;
 const SHARE_HOURS: f64 = 2.0;
 const SHARE_EDGE_HOURS: f64 = 1.0;
 
+/// Precomputed geometry needed to advance `now_at` on per-minute ticks
+/// without rebuilding `week`, `airing`, or `breaks`.
+#[derive(Clone, Debug, Default)]
+pub struct TimelineMeta {
+    pub group_hours: Vec<f64>,
+    pub has_left_over: bool,
+    pub leading_space: f64,
+    pub trailing_space: f64,
+    pub laid_out_hour: f64,
+}
+
 pub struct Timeline {
     pub groups: Vec<AiringGroup>,
     pub breaks: Vec<TimelineBreak>,
@@ -48,6 +59,7 @@ pub struct Timeline {
     /// The track's length in points, and on a wide window.
     pub width: f64,
     pub wide: f64,
+    pub meta: TimelineMeta,
 }
 
 /// One stretch of space on the track: its length, and its share of what is
@@ -98,6 +110,10 @@ pub fn lay_out(shows: &[(f64, &Broadcast)], now_hour: f64) -> Timeline {
             now_at: 0.0,
             width: FLOOR,
             wide: FLOOR_WIDE,
+            meta: TimelineMeta {
+                laid_out_hour: now_hour,
+                ..Default::default()
+            },
         };
     };
 
@@ -183,13 +199,94 @@ pub fn lay_out(shows: &[(f64, &Broadcast)], now_hour: f64) -> Timeline {
         }
         x += after.length;
     }
+    let meta = TimelineMeta {
+        group_hours: groups.iter().map(|(hour, _)| *hour).collect(),
+        has_left_over: left_over > 0.0,
+        leading_space: spaces[0].length,
+        trailing_space: spaces[groups.len()].length,
+        laid_out_hour: now_hour,
+    };
     Timeline {
         groups: groups.into_iter().map(|(_, group)| group).collect(),
         breaks,
         now_at: now.unwrap_or(0.0) / width,
         width,
         wide: width.max(FLOOR_WIDE),
+        meta,
     }
+}
+
+/// Recompute `now_at` at `now_hour` when the laid-out groups, breaks and aired
+/// flags remain invariant; returns `None` when a show's broadcast moment was
+/// crossed, the clock moved backwards, or edge-space sharing shifted layout.
+pub fn now_position(
+    groups: &[AiringGroup],
+    width: f64,
+    meta: &TimelineMeta,
+    now_hour: f64,
+) -> Option<f64> {
+    if now_hour < meta.laid_out_hour {
+        return None;
+    }
+    if groups.is_empty() {
+        return Some(0.0);
+    }
+    if groups.len() != meta.group_hours.len() || width <= 0.0 {
+        return None;
+    }
+    if meta
+        .group_hours
+        .iter()
+        .any(|&hour| meta.laid_out_hour < hour && hour <= now_hour)
+    {
+        return None;
+    }
+    let first = *meta.group_hours.first()?;
+    let last = *meta.group_hours.last()?;
+    if meta.has_left_over {
+        let edge_share = |h: f64| -> (f64, f64) {
+            let lead = if h < first {
+                (first - h).min(SHARE_EDGE_HOURS)
+            } else {
+                0.0
+            };
+            let trail = if h >= last {
+                (h - last).min(SHARE_EDGE_HOURS)
+            } else {
+                0.0
+            };
+            (lead, trail)
+        };
+        if edge_share(now_hour) != edge_share(meta.laid_out_hour) {
+            return None;
+        }
+    }
+    let now_px = if now_hour < first {
+        let room = (meta.leading_space - NOW_CLEARANCE - NOW_BAR).max(0.0);
+        room * (1.0 - (first - now_hour).min(SHARE_EDGE_HOURS) / SHARE_EDGE_HOURS)
+    } else if now_hour >= last {
+        let last_group = groups.last()?;
+        let x_end = last_group.at * width + last_group.width;
+        let room = (meta.trailing_space - NOW_AFTER).max(0.0);
+        x_end
+            + NOW_CLEARANCE
+            + room * (now_hour - last).min(SHARE_EDGE_HOURS) / SHARE_EDGE_HOURS
+    } else {
+        let mut found = None;
+        for index in 0..groups.len().saturating_sub(1) {
+            let hour = meta.group_hours[index];
+            let next = meta.group_hours[index + 1];
+            if now_hour >= hour && now_hour < next {
+                let x_end = groups[index].at * width + groups[index].width;
+                let after_length = groups[index + 1].at * width - x_end;
+                let room = (after_length - 2.0 * NOW_CLEARANCE - NOW_BAR).max(0.0);
+                found = Some(x_end + NOW_CLEARANCE + room * (now_hour - hour) / (next - hour));
+                break;
+            }
+        }
+        found?
+    };
+    Some(now_px / width)
 }
 
 #[cfg(test)]
@@ -296,5 +393,33 @@ mod tests {
         let now = late.now_at * late.width;
         assert!(now >= last.at * late.width + last.width + NOW_CLEARANCE - 1e-9);
         assert!(now + NOW_AFTER <= late.width + NOW_CLEARANCE + 1e-9);
+    }
+
+    #[test]
+    fn fast_now_position_matches_full_layout_and_rebuilds_across_airing_boundaries() {
+        let crowded = [
+            8.5, 15.48, 17.42, 21.0, 21.5, 22.0, 22.42, 22.5, 22.5, 22.75, 23.0, 23.5, 23.92, 24.0,
+            24.5,
+        ];
+        let base = lay(&crowded, 22.52);
+        // Same interval [22.5, 22.75): exact match without rebuilding.
+        let fast = now_position(&base.groups, base.width, &base.meta, 22.67).unwrap();
+        let full = lay(&crowded, 22.67).now_at;
+        assert!((fast - full).abs() < 1e-12, "fast={fast} full={full}");
+        // Crossing 22.75 must force a rebuild so `aired` flags update.
+        assert!(now_position(&base.groups, base.width, &base.meta, 22.75).is_none());
+        // Moving backwards must force a rebuild.
+        assert!(now_position(&base.groups, base.width, &base.meta, 22.50).is_none());
+
+        // Short day (has_left_over): within 1h before first show shifts edge share -> rebuild.
+        let quiet_early = lay(&[21.0, 22.0], 10.0);
+        let still_far = now_position(&quiet_early.groups, quiet_early.width, &quiet_early.meta, 19.5).unwrap();
+        assert!((still_far - lay(&[21.0, 22.0], 19.5).now_at).abs() < 1e-12);
+        assert!(now_position(&quiet_early.groups, quiet_early.width, &quiet_early.meta, 20.5).is_none());
+
+        // Between shows on a short day: fast path matches full layout exactly.
+        let quiet_mid = lay(&[21.0, 22.0], 21.1);
+        let mid_fast = now_position(&quiet_mid.groups, quiet_mid.width, &quiet_mid.meta, 21.6).unwrap();
+        assert!((mid_fast - lay(&[21.0, 22.0], 21.6).now_at).abs() < 1e-12);
     }
 }

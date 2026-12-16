@@ -71,6 +71,9 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Self::check_schema(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "cache_size", -1024)?;
+        conn.pragma_update(None, "journal_size_limit", 8_388_608)?;
         Self::ready(conn)
     }
 

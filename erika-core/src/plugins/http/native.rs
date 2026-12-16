@@ -1,14 +1,22 @@
 use super::*;
 use std::io::Read;
+use std::sync::LazyLock;
+
+/// Shared HTTP agent for plugin requests with bounded idle pooling so TLS and
+/// TCP sessions are reused instead of rebuilding an agent per call.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .max_idle_connections(8)
+        .max_idle_connections_per_host(2)
+        .max_idle_age(Duration::from_secs(15))
+        .build()
+        .into()
+});
 
 pub(super) fn execute(request: &Request, cancelled: &AtomicBool) -> Result<Value, String> {
-    let mut config = ureq::Agent::config_builder()
-        .timeout_global(Some(request.timeout))
-        .http_status_as_error(false);
-    if request.resolver {
-        config = config.max_redirects(0);
-    }
-    let agent: ureq::Agent = config.build().into();
     let mut outgoing = ureq::http::Request::builder()
         .method(request.method.as_str())
         .uri(&request.url);
@@ -18,10 +26,22 @@ pub(super) fn execute(request: &Request, cancelled: &AtomicBool) -> Result<Value
     let outgoing = outgoing
         .body(request.body.clone().unwrap_or_default())
         .map_err(|_| "插件请求格式不正确".to_string())?;
+    let mut configured = AGENT
+        .configure_request(outgoing)
+        .timeout_global(Some(request.timeout));
+    if request.resolver {
+        configured = configured.max_redirects(0);
+    }
+    let outgoing = configured.build();
     // Never return ureq's URL-bearing diagnostic to a plugin's public error UI.
-    let mut response = agent
+    let mut response = AGENT
         .run(outgoing)
         .map_err(|_| "插件网络请求失败或超时".to_string())?;
+    // Plugin HTTP is stateless across requests: do not keep Set-Cookie headers
+    // in the shared agent jar for unrelated plugin calls.
+    if response.headers().contains_key(ureq::http::header::SET_COOKIE) {
+        AGENT.cookie_jar_lock().clear();
+    }
     let status = response.status().as_u16();
     let headers = response
         .headers()

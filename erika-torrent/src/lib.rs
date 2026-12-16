@@ -121,7 +121,8 @@ pub fn is_magnet(link: &str) -> bool {
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "tvos")))]
 pub use engine::{
-    add, delete, files, forget, pause, preview_file, preview_link, resume, start, stream_url, tasks,
+    add, delete, files, forget, has_persisted_tasks, is_started, pause, preview_file, preview_link,
+    resume, start, stream_url, tasks,
 };
 
 /// Whether downloads run here.
@@ -139,6 +140,12 @@ mod unavailable {
 
     pub fn start(_session: &Path, _folder: &Path) -> Result<()> {
         none()
+    }
+    pub fn is_started() -> bool {
+        false
+    }
+    pub fn has_persisted_tasks(_session: &Path) -> bool {
+        false
     }
     pub fn preview_link(_link: &str) -> Result<Preview> {
         none()

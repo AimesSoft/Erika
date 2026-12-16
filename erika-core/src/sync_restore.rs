@@ -47,6 +47,9 @@ impl ErikaEngine {
         if history {
             self.show_recents();
         }
+        if library || history {
+            self.invalidate_plugin_library_cache();
+        }
         #[cfg(feature = "bern-module-library")]
         if library || history {
             erika_library_protocol::library::calls::history_changed();

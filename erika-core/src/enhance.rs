@@ -62,30 +62,52 @@ pub fn format_status(status: &KernelShaderStatus) -> EnhancementStatus {
         building: status.building,
         inactive: status.inactive,
         engine: status.engine.clone(),
-        reason: localize_reason(&status.reason),
+        reason: localize_reason(&status.reason).into(),
         gpu_ms,
         telemetry,
     }
 }
 
-fn localize_reason(reason: &str) -> String {
+/// Update `dst` from `status` only when the formatted status actually changed.
+/// Avoids heap allocations on steady-state 250 ms ticks when idle or unchanged.
+pub fn sync_status(dst: &mut EnhancementStatus, status: &KernelShaderStatus) {
+    let reason = localize_reason(&status.reason);
+    let has_gpu = status.gpu_ms.filter(|ms| ms.is_finite() && *ms > 0.0);
+    if dst.active == status.active
+        && dst.building == status.building
+        && dst.inactive == status.inactive
+        && dst.engine == status.engine
+        && dst.reason == reason
+        && has_gpu.is_none()
+        && dst.gpu_ms.is_empty()
+        && dst.telemetry == status.engine.trim()
+    {
+        return;
+    }
+    let next = format_status(status);
+    if *dst != next {
+        *dst = next;
+    }
+}
+
+fn localize_reason(reason: &str) -> &str {
     let trimmed = reason.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return "";
     }
     if trimmed.contains("not presented above its source size") {
-        return "画面未放大，当前按原分辨率呈现".into();
+        return "画面未放大，当前按原分辨率呈现";
     }
     if trimmed.contains("only process SDR video") {
-        return "仅支持 SDR 视频，HDR 画面已保持原生输出".into();
+        return "仅支持 SDR 视频，HDR 画面已保持原生输出";
     }
     if trimmed.contains("96x96 to 960x960") {
-        return "VideoToolbox 仅支持 960×960 以内的片源".into();
+        return "VideoToolbox 仅支持 960×960 以内的片源";
     }
     if trimmed.contains("no custom upscaler model") {
-        return "未加载自定义模型".into();
+        return "未加载自定义模型";
     }
-    trimmed.into()
+    trimmed
 }
 
 fn localize_group_name(group_id: &str, fallback: &str) -> String {

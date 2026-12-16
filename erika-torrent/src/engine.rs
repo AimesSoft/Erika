@@ -19,11 +19,15 @@ pub(crate) struct Engine {
     session: Mutex<Option<Arc<Session>>>,
 }
 
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+
 pub(crate) fn engine() -> &'static Engine {
-    static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| Engine {
         runtime: Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_keep_alive(std::time::Duration::from_secs(5))
+            .thread_stack_size(512 * 1024)
             .enable_all()
             .thread_name("erika-torrent")
             .build()
@@ -33,8 +37,33 @@ pub(crate) fn engine() -> &'static Engine {
     })
 }
 
+/// Whether the torrent session has been started in this process.
+pub fn is_started() -> bool {
+    ENGINE
+        .get()
+        .and_then(|engine| engine.api.lock().ok().map(|api| api.is_some()))
+        .unwrap_or(false)
+}
+
+/// Whether `session` holds persisted tasks from an earlier run.
+pub fn has_persisted_tasks(session: &Path) -> bool {
+    let path = session.join("session.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return true;
+    };
+    value
+        .get("torrents")
+        .and_then(|torrents| torrents.as_object())
+        .is_some_and(|torrents| !torrents.is_empty())
+}
+
 pub(crate) fn api() -> Result<Api> {
-    engine()
+    ENGINE
+        .get()
+        .ok_or_else(|| "downloads have not started".to_string())?
         .api
         .lock()
         .map_err(|_| "torrent API lock poisoned".to_string())?
@@ -43,7 +72,9 @@ pub(crate) fn api() -> Result<Api> {
 }
 
 fn session() -> Result<Arc<Session>> {
-    engine()
+    ENGINE
+        .get()
+        .ok_or_else(|| "downloads have not started".to_string())?
         .session
         .lock()
         .map_err(|_| "torrent session lock poisoned".to_string())?
@@ -241,31 +272,9 @@ pub fn add(preview: &Preview, folder: &Path, own_folder: bool) -> Result<usize> 
                 .await
         })
         .map_err(|error| format!("add the torrent: {}", chain(&error)))?;
-    let value = serde_json::to_value(&response).map_err(|error| error.to_string())?;
-    value
-        .get("id")
-        .and_then(|id| id.as_u64())
-        .map(|id| id as usize)
-        .ok_or_else(|| format!("librqbit answered no task: {value}"))
-}
-
-fn text(value: &serde_json::Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string()
-}
-
-fn number(value: &serde_json::Value, key: &str) -> u64 {
-    value.get(key).and_then(|value| value.as_u64()).unwrap_or(0)
-}
-
-fn speed(live: Option<&serde_json::Value>, key: &str) -> f64 {
-    live.and_then(|live| live.get(key))
-        .and_then(|speed| speed.get("mbps"))
-        .and_then(|mbps| mbps.as_f64())
-        .unwrap_or(0.0)
+    response
+        .id
+        .ok_or_else(|| "librqbit answered no task".to_string())
 }
 
 /// The tasks, in the order they were added.
@@ -274,44 +283,51 @@ pub fn tasks() -> Vec<Task> {
         return Vec::new();
     };
     let list = api.api_torrent_list_ext(librqbit::api::ApiTorrentListOpts { with_stats: true });
-    let Ok(value) = serde_json::to_value(&list) else {
-        return Vec::new();
-    };
-    let mut tasks: Vec<Task> = value
-        .get("torrents")
-        .and_then(|torrents| torrents.as_array())
+    let mut tasks: Vec<Task> = list
+        .torrents
         .into_iter()
-        .flatten()
         .map(|torrent| {
-            let empty = serde_json::Value::Null;
-            let stats = torrent.get("stats").unwrap_or(&empty);
-            let live = stats.get("live").filter(|live| !live.is_null());
+            let stats = torrent.stats;
             let error = stats
-                .get("error")
-                .and_then(|error| error.as_str())
+                .as_ref()
+                .and_then(|stats| stats.error.as_deref())
                 .filter(|error| !error.is_empty())
                 .map(str::to_string);
+            let state = match stats.as_ref().map(|stats| stats.state) {
+                Some(librqbit::TorrentStatsState::Live) => TaskState::Live,
+                Some(librqbit::TorrentStatsState::Paused) => TaskState::Paused,
+                Some(librqbit::TorrentStatsState::Error) => TaskState::Error,
+                _ if error.is_some() => TaskState::Error,
+                _ => TaskState::Initializing,
+            };
+            let (progress, total, uploaded, finished, down, up) = match stats {
+                Some(stats) => {
+                    let (down, up) = stats.live.map_or((0.0, 0.0), |live| {
+                        (live.download_speed.mbps, live.upload_speed.mbps)
+                    });
+                    (
+                        stats.progress_bytes,
+                        stats.total_bytes,
+                        stats.uploaded_bytes,
+                        stats.finished,
+                        down,
+                        up,
+                    )
+                }
+                None => (0, 0, 0, false, 0.0, 0.0),
+            };
             Task {
-                id: number(torrent, "id") as usize,
-                info_hash: text(torrent, "info_hash"),
-                name: text(torrent, "name"),
-                folder: PathBuf::from(text(torrent, "output_folder")),
-                state: match text(stats, "state").as_str() {
-                    "live" => TaskState::Live,
-                    "paused" => TaskState::Paused,
-                    "error" => TaskState::Error,
-                    _ if error.is_some() => TaskState::Error,
-                    _ => TaskState::Initializing,
-                },
-                progress: number(stats, "progress_bytes"),
-                total: number(stats, "total_bytes"),
-                uploaded: number(stats, "uploaded_bytes"),
-                finished: stats
-                    .get("finished")
-                    .and_then(|finished| finished.as_bool())
-                    .unwrap_or(false),
-                down: speed(live, "download_speed"),
-                up: speed(live, "upload_speed"),
+                id: torrent.id.unwrap_or(0),
+                info_hash: torrent.info_hash,
+                name: torrent.name.unwrap_or_default(),
+                folder: PathBuf::from(torrent.output_folder),
+                state,
+                progress,
+                total,
+                uploaded,
+                finished,
+                down,
+                up,
                 error,
             }
         })
@@ -328,38 +344,20 @@ pub fn files(id: usize) -> Vec<TaskFile> {
     }) else {
         return Vec::new();
     };
-    let Ok(value) = serde_json::to_value(&details) else {
-        return Vec::new();
-    };
-    value
-        .get("files")
-        .and_then(|files| files.as_array())
+    details
+        .files
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
         .enumerate()
-        .filter(|(_, file)| {
-            file.get("included").and_then(|included| included.as_bool()) != Some(false)
-        })
-        .map(|(index, file)| {
-            let parts: Vec<String> = file
-                .get("components")
-                .and_then(|components| components.as_array())
-                .map(|components| {
-                    components
-                        .iter()
-                        .filter_map(|part| part.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            TaskFile {
-                index,
-                path: if parts.is_empty() {
-                    text(file, "name")
-                } else {
-                    parts.join("/")
-                },
-                length: number(file, "length"),
-            }
+        .filter(|(_, file)| file.included)
+        .map(|(index, file)| TaskFile {
+            index,
+            path: if file.components.is_empty() {
+                file.name
+            } else {
+                file.components.join("/")
+            },
+            length: file.length,
         })
         .collect()
 }

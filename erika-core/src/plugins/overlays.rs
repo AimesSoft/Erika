@@ -95,10 +95,11 @@ pub(crate) fn density(times: &[f64], duration: f64) -> Vec<f64> {
         .collect()
 }
 
-/// The progress line's values: 1 up to `progress` (0–1) and 0 after it,
-/// `STRIP_STEPS + 1` of them across the width.
-pub(crate) fn strip(progress: f64) -> Vec<f64> {
-    let filled = (progress.clamp(0.0, 1.0) * STRIP_STEPS as f64).round() as usize;
+fn strip_filled(progress: f64) -> usize {
+    (progress.clamp(0.0, 1.0) * STRIP_STEPS as f64).round() as usize
+}
+
+fn strip_for_filled(filled: usize) -> Vec<f64> {
     (0..=STRIP_STEPS)
         .map(|step| {
             if filled > 0 && step <= filled {
@@ -108,6 +109,13 @@ pub(crate) fn strip(progress: f64) -> Vec<f64> {
             }
         })
         .collect()
+}
+
+/// The progress line's values: 1 up to `progress` (0–1) and 0 after it,
+/// `STRIP_STEPS + 1` of them across the width.
+#[cfg(test)]
+pub(crate) fn strip(progress: f64) -> Vec<f64> {
+    strip_for_filled(strip_filled(progress))
 }
 
 impl ErikaEngine {
@@ -187,29 +195,67 @@ impl ErikaEngine {
 
     /// The progress line as far as the video played, while a plugin shows it.
     pub(crate) fn refresh_progress_strip(&mut self) {
-        let shown = self.state.video && self.plugins.extensions().strip.is_some();
-        let values = if shown {
-            strip(self.state.progress)
-        } else {
-            Vec::new()
-        };
-        let player = &mut self.state.player;
-        player.progress_strip_shown = shown;
-        if player.progress_strip != values {
-            player.progress_strip = values;
+        let shown = self.state.video && self.plugins.has_progress_strip();
+        if !shown {
+            if !self.state.player.progress_strip_shown
+                && self.state.player.progress_strip.is_empty()
+                && self.progress_strip_filled.is_none()
+            {
+                return;
+            }
+            self.progress_strip_filled = None;
+            let player = &mut self.state.player;
+            player.progress_strip_shown = false;
+            if !player.progress_strip.is_empty() || player.progress_strip.capacity() > 0 {
+                player.progress_strip.clear();
+                player.progress_strip.shrink_to_fit();
+            }
+            return;
         }
+        let filled = strip_filled(self.state.progress);
+        let player = &mut self.state.player;
+        if player.progress_strip_shown
+            && self.progress_strip_filled == Some(filled)
+            && player.progress_strip.len() == STRIP_STEPS + 1
+        {
+            return;
+        }
+        if player.progress_strip.len() != STRIP_STEPS + 1 {
+            player.progress_strip = strip_for_filled(filled);
+        } else {
+            for (step, slot) in player.progress_strip.iter_mut().enumerate() {
+                *slot = if filled > 0 && step <= filled {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
+        }
+        player.progress_strip_shown = true;
+        self.progress_strip_filled = Some(filled);
     }
 
     /// The density of the comments shown, while a plugin shows it.
     pub(crate) fn refresh_danmaku_density(&mut self) {
-        let shown = self.state.video && self.plugins.extensions().density.is_some();
-        let values = if shown {
-            density(&hooks::shown_times(&self.plugins), self.state.duration)
-        } else {
-            Vec::new()
-        };
+        let shown = self.state.video && self.plugins.has_danmaku_density();
+        if !shown {
+            let player = &mut self.state.player;
+            if !player.danmaku_density_shown && player.danmaku_density.is_empty() {
+                return;
+            }
+            player.danmaku_density_shown = false;
+            if !player.danmaku_density.is_empty() || player.danmaku_density.capacity() > 0 {
+                player.danmaku_density.clear();
+                player.danmaku_density.shrink_to_fit();
+            }
+            return;
+        }
+        let values = density(&hooks::shown_times(&self.plugins), self.state.duration);
         let player = &mut self.state.player;
-        player.danmaku_density_shown = !values.is_empty();
+        let next_shown = !values.is_empty();
+        if player.danmaku_density_shown != next_shown {
+            player.danmaku_density_shown = next_shown;
+        }
         if player.danmaku_density != values {
             player.danmaku_density = values;
         }
@@ -325,5 +371,50 @@ mod tests {
         assert_eq!(shown_in(Some(&Value::Null)), None);
         assert_eq!(shown_in(None), None);
         assert_eq!(color_name(PluginColor::Green), "green");
+    }
+
+    #[test]
+    fn progress_strip_skips_when_disabled_and_only_updates_when_quantized_step_changes() {
+        use erika_protocol::erika::{Engine, field_index as F};
+
+        let mut e = ErikaEngine::default();
+        e.state.video = true;
+        e.state.progress = 0.25;
+        let _ = e.take_dirty_fields();
+
+        // No progress strip plugin enabled: no allocation and PLAYER stays clean.
+        e.refresh_progress_strip();
+        assert!(!e.state.player.progress_strip_shown);
+        assert!(e.state.player.progress_strip.is_empty());
+        assert_eq!(e.take_dirty_fields(), Some(Vec::new()));
+
+        // Enable a progress strip plugin.
+        e.plugins.extensions.insert(
+            "test.strip".into(),
+            crate::plugins::Extensions {
+                strip: Some(PluginColor::Accent),
+                ..Default::default()
+            },
+        );
+        e.refresh_progress_strip();
+        assert!(e.state.player.progress_strip_shown);
+        assert_eq!(e.state.player.progress_strip.len(), STRIP_STEPS + 1);
+        assert_eq!(e.take_dirty_fields(), Some(vec![F::PLAYER]));
+        let ptr = e.state.player.progress_strip.as_ptr();
+
+        // Small progress delta within the same quantized step: no mutation, PLAYER stays clean.
+        e.state.progress = 0.25 + 0.0001;
+        e.refresh_progress_strip();
+        assert_eq!(e.take_dirty_fields(), Some(vec![F::PROGRESS]));
+        assert_eq!(e.state.player.progress_strip.as_ptr(), ptr);
+
+        // Crossing into the next quantized step updates the buffer in place and dirties PLAYER.
+        e.state.progress = 0.5;
+        e.refresh_progress_strip();
+        let dirty = e.take_dirty_fields().unwrap();
+        assert!(dirty.contains(&F::PLAYER));
+        assert_eq!(e.state.player.progress_strip.as_ptr(), ptr);
+        assert_eq!(e.state.player.progress_strip[STRIP_STEPS / 2], 1.0);
+        assert_eq!(e.state.player.progress_strip[STRIP_STEPS / 2 + 1], 0.0);
     }
 }

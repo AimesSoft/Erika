@@ -157,6 +157,7 @@ impl ErikaEngine {
     }
 
     pub(super) fn catalogue_changed(&mut self) {
+        self.invalidate_plugin_library_cache();
         if let Some(file) = self.file
             && let Err(error) = self.show_catalog(file)
         {

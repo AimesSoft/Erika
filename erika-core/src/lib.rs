@@ -29,6 +29,7 @@ mod queue;
 #[cfg(feature = "bern-module-remote")]
 mod remote_control;
 mod search;
+mod state_sync;
 #[cfg(feature = "bern-module-sync")]
 mod sync_restore;
 
@@ -52,6 +53,8 @@ pub struct ErikaEngine {
     #[cfg(feature = "bern-agent")]
     pub(crate) peers: assistant::peers::PeerHost,
     pub(crate) state: State,
+    pub(crate) sync: state_sync::StateSync,
+    pub(crate) progress_strip_filled: Option<usize>,
     feedback_remaining: f64,
     pub(crate) plugins: plugins::Plugins,
     /// A rate a plugin set, in place of the speed preference's.
@@ -184,6 +187,88 @@ impl Default for ErikaEngine {
             std::process::id()
         };
         let run = format!("{}-{process}-", erika_store::now());
+        let state = State {
+            chat: assistant::initial(),
+            onboarding: onboarding::initial(),
+            preferences: settings::default_preferences(),
+            features: settings::feature_selection(
+                &settings::ALL_MODULES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>(),
+            ),
+            module_count: settings::ALL_MODULES.len() as i64,
+            feature_preview_revision: 0,
+            preset: OnboardingPreset::All,
+            notice: None,
+            has_notice: false,
+            notice_revision: 0,
+            settings_page: SettingsPage::General,
+            settings_open_revision: 0,
+            plugins: Vec::new(),
+            plugin_category: PluginCategory::All,
+            plugin_tab: PluginTab::Market,
+            installed_count: 0,
+            plugins_loading: false,
+            plugins_error: String::new(),
+            plugin_panel: plugins::closed_panel(),
+            plugin_info: plugins::closed_info(),
+            downloader_unlocked: false,
+            downloads_hidden: settings::downloader_hidden(),
+            plugins_starting: false,
+            link_choosing: false,
+            link_choice_title: String::new(),
+            link_choices: Vec::new(),
+            link_resolving: false,
+            speeds: Vec::new(),
+            download_quick_select: false,
+            download_suggestions: Vec::new(),
+            has_download_suggestions: false,
+            has_resource_search: false,
+            resource_search_sources: Vec::new(),
+            resource_search: plugins::closed_resource_search(),
+            peer_asking: None,
+
+            accent: Accent::Crimson,
+            appearance: Appearance::System,
+            app_icon: AppIcon::Default,
+            version: env!("CARGO_PKG_VERSION").into(),
+            player: player::initial(),
+            matching: matching::initial(),
+            danmaku_settings: danmaku::initial(),
+            playing: false,
+            expanded: false,
+            paused: false,
+            title: String::new(),
+            subtitle: PlayingNote::LocalFile,
+            still: still(),
+            video: false,
+            progress: 0.0,
+            elapsed: 0.0,
+            duration: LENGTH,
+            has_recents: !recents.is_empty(),
+            recents,
+            link_prompt: false,
+            link_invalid: false,
+            open_key: if cfg!(any(target_os = "macos", target_os = "ios")) {
+                "⌘O"
+            } else {
+                "Ctrl+O"
+            }
+            .into(),
+            user_name: "本地用户".into(),
+            user_account: ProfileAccount::Local,
+            user_avatar: None,
+            account_status: Account::default(),
+            bangumi: BangumiAccount::default(),
+            account_picker: false,
+            about_dialog: false,
+            help_dialog: false,
+            keys: keys::defaults(),
+            default_keys: keys::defaults(),
+            keys_changed: false,
+        };
+        let sync = state_sync::StateSync::new(&state);
         let mut engine = Self {
             db,
             file: None,
@@ -214,6 +299,7 @@ impl Default for ErikaEngine {
             preloaded_danmaku: None,
             preload_revision: 0,
             notice_at: None,
+            progress_strip_filled: None,
             feedback_remaining: 0.0,
             saved_modules: None,
             pending_modules: None,
@@ -236,87 +322,8 @@ impl Default for ErikaEngine {
             chat: assistant::Runtime::default(),
             #[cfg(feature = "bern-agent")]
             peers: assistant::peers::PeerHost::default(),
-            state: State {
-                chat: assistant::initial(),
-                onboarding: onboarding::initial(),
-                preferences: settings::default_preferences(),
-                features: settings::feature_selection(
-                    &settings::ALL_MODULES
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect::<Vec<_>>(),
-                ),
-                module_count: settings::ALL_MODULES.len() as i64,
-                feature_preview_revision: 0,
-                preset: OnboardingPreset::All,
-                notice: None,
-                has_notice: false,
-                notice_revision: 0,
-                settings_page: SettingsPage::General,
-                settings_open_revision: 0,
-                plugins: Vec::new(),
-                plugin_category: PluginCategory::All,
-                plugin_tab: PluginTab::Market,
-                installed_count: 0,
-                plugins_loading: false,
-                plugins_error: String::new(),
-                plugin_panel: plugins::closed_panel(),
-                plugin_info: plugins::closed_info(),
-                downloader_unlocked: false,
-                downloads_hidden: settings::downloader_hidden(),
-                plugins_starting: false,
-                link_choosing: false,
-                link_choice_title: String::new(),
-                link_choices: Vec::new(),
-                link_resolving: false,
-                speeds: Vec::new(),
-                download_quick_select: false,
-                download_suggestions: Vec::new(),
-                has_download_suggestions: false,
-                has_resource_search: false,
-                resource_search_sources: Vec::new(),
-                resource_search: plugins::closed_resource_search(),
-                peer_asking: None,
-
-                accent: Accent::Crimson,
-                appearance: Appearance::System,
-                app_icon: AppIcon::Default,
-                version: env!("CARGO_PKG_VERSION").into(),
-                player: player::initial(),
-                matching: matching::initial(),
-                danmaku_settings: danmaku::initial(),
-                playing: false,
-                expanded: false,
-                paused: false,
-                title: String::new(),
-                subtitle: PlayingNote::LocalFile,
-                still: still(),
-                video: false,
-                progress: 0.0,
-                elapsed: 0.0,
-                duration: LENGTH,
-                has_recents: !recents.is_empty(),
-                recents,
-                link_prompt: false,
-                link_invalid: false,
-                open_key: if cfg!(any(target_os = "macos", target_os = "ios")) {
-                    "⌘O"
-                } else {
-                    "Ctrl+O"
-                }
-                .into(),
-                user_name: "本地用户".into(),
-                user_account: ProfileAccount::Local,
-                user_avatar: None,
-                account_status: Account::default(),
-                bangumi: BangumiAccount::default(),
-                account_picker: false,
-                about_dialog: false,
-                help_dialog: false,
-                keys: keys::defaults(),
-                default_keys: keys::defaults(),
-                keys_changed: false,
-            },
+            sync,
+            state,
         };
         engine.restore_welcome_preferences();
         engine.restore_playback_preferences();
@@ -348,6 +355,7 @@ impl Default for ErikaEngine {
             engine.restore_account();
             engine.restore_bangumi();
         }
+        engine.sync = state_sync::StateSync::new(&engine.state);
         engine
     }
 }
@@ -1173,6 +1181,7 @@ impl erika::Commands for ErikaEngine {
 
     #[cfg(feature = "bern-module-downloads")]
     fn download_finished(&mut self, folder: MediaSource) -> Result<(), CommandError> {
+        self.invalidate_plugin_library_cache();
         // Downloads are anime until the user says otherwise in the sources.
         #[cfg(feature = "bern-module-library")]
         erika_library_protocol::library::calls::add_folder(
@@ -1202,6 +1211,7 @@ impl erika::Commands for ErikaEngine {
 
     #[cfg(feature = "bern-module-anime")]
     fn anime_catalog_changed(&mut self) -> Result<(), CommandError> {
+        self.invalidate_plugin_library_cache();
         #[cfg(feature = "bern-module-library")]
         erika_library_protocol::library::calls::history_changed();
         Ok(())
@@ -1209,6 +1219,7 @@ impl erika::Commands for ErikaEngine {
 
     #[cfg(feature = "bern-module-library")]
     fn library_files_changed(&mut self) -> Result<(), CommandError> {
+        self.invalidate_plugin_library_cache();
         #[cfg(feature = "bern-module-anime")]
         erika_anime_protocol::anime::calls::history_changed();
         Ok(())
@@ -1260,10 +1271,67 @@ impl erika::Commands for ErikaEngine {
         }
         self.state.playing = false;
         self.state.expanded = false;
+        self.state.paused = false;
         self.state.player.arriving = false;
+        self.state.player.panel = false;
+        self.state.player.feedback = false;
+        self.feedback_remaining = 0.0;
         self.cancel_pending_preload();
         self.preloaded_danmaku = None;
         self.unload();
+        self.plugins_new_video();
+        self.file = None;
+        self.still_path = None;
+        self.saved_at = 0.0;
+        self.episode_playing = None;
+        self.media_playing = None;
+        self.catalog_playback = Default::default();
+        self.danmaku_binding = None;
+        self.match_revision += 1;
+        self.search_revision += 1;
+        self.danmaku_sources.clear();
+        self.catalog_picker = Default::default();
+        self.match_details = None;
+        self.match_previews.clear();
+        self.match_preview_queue.clear();
+        self.match_preview_queue.shrink_to_fit();
+        self.match_previews_active = 0;
+        self.online_danmaku_count = 0;
+        self.queue.clear();
+        self.queue.shrink_to_fit();
+        self.state.matching = matching::initial();
+        self.progress_strip_filled = None;
+        let player = &mut self.state.player;
+        player.episode_list.clear();
+        player.episode_list.shrink_to_fit();
+        player.episodes = false;
+        player.has_previous = false;
+        player.has_next = false;
+        player.queue_index = 1;
+        player.subtitle_tracks.clear();
+        player.subtitle_tracks.shrink_to_fit();
+        player.audio_tracks.clear();
+        player.audio_tracks.shrink_to_fit();
+        player.subtitle_track = -1;
+        player.audio_track = -1;
+        player.subtitle_name.clear();
+        player.audio_name.clear();
+        player.video_info.clear();
+        player.subtitle_file.clear();
+        player.danmaku_source.clear();
+        player.danmaku_count = 0;
+        player.sending_danmaku = false;
+        player.chapters.clear();
+        player.chapters.shrink_to_fit();
+        player.has_chapters = false;
+        player.current_chapter = -1;
+        player.skip_kind = SkipKind::None;
+        player.progress_strip.clear();
+        player.progress_strip.shrink_to_fit();
+        player.progress_strip_shown = false;
+        player.danmaku_density.clear();
+        player.danmaku_density.shrink_to_fit();
+        player.danmaku_density_shown = false;
         Ok(())
     }
 
@@ -1711,6 +1779,15 @@ impl erika::Engine for ErikaEngine {
         self.take_found();
         #[cfg(feature = "bern-module-account")]
         self.renew_when_old();
+        self.sync.record_wake(&self.state);
+    }
+
+    fn take_dirty_fields(&mut self) -> Option<Vec<usize>> {
+        Some(self.sync.take_dirty(&self.state))
+    }
+
+    fn quiet(&self) -> bool {
+        self.sync.quiet()
     }
 
     fn initial_modules(&self) -> Option<Vec<String>> {
@@ -1825,5 +1902,73 @@ mod tests {
             .unwrap();
         assert_eq!(engine.state.title, "影.mkv");
         assert_eq!(engine.state.subtitle, PlayingNote::LocalFile);
+    }
+
+    #[test]
+    fn close_player_releases_transient_collections_while_minimize_keeps_playing() {
+        let mut engine = ErikaEngine::default();
+        engine
+            .play(
+                "葬送的芙莉莲".into(),
+                4,
+                still(),
+                0.35,
+                MediaSource::new("file:///Videos/frieren-04.mkv"),
+                false,
+            )
+            .unwrap();
+        engine.state.player.progress_strip = vec![1.0; 401];
+        engine.state.player.progress_strip_shown = true;
+        engine.state.player.danmaku_density = vec![2.0; 150];
+        engine.state.player.danmaku_density_shown = true;
+        engine.state.player.chapters.push(MediaChapter {
+            id: 0,
+            title: "OP".into(),
+            start: 0.0,
+            end: 90.0,
+            at: 0.0,
+            end_at: 0.1,
+            label_width: 80.0,
+            kind: SkipKind::Opening,
+        });
+        engine.state.matching.shows.push(MatchingShow {
+            id: "dandanplay:1".into(),
+            name: "葬送的芙莉莲".into(),
+            poster: no_picture(),
+            summary: String::new(),
+            kind: String::new(),
+            episode_count: 28,
+            loading: false,
+        });
+
+        // Minimizing into the mini-player must keep playback and transient state intact.
+        engine.minimize().unwrap();
+        assert!(engine.state.playing && !engine.state.expanded);
+        assert!(!engine.queue.is_empty());
+        assert!(!engine.state.player.progress_strip.is_empty());
+
+        // Closing the player frees transient collections and shrinks their capacities.
+        engine.close_player().unwrap();
+        assert!(!engine.state.playing);
+        assert!(engine.queue.is_empty() && engine.queue.capacity() == 0);
+        assert!(engine.state.matching.shows.is_empty());
+        assert!(
+            engine.state.player.chapters.is_empty() && engine.state.player.chapters.capacity() == 0
+        );
+        assert!(
+            engine.state.player.episode_list.is_empty()
+                && engine.state.player.episode_list.capacity() == 0
+        );
+        assert!(
+            engine.state.player.progress_strip.is_empty()
+                && engine.state.player.progress_strip.capacity() == 0
+        );
+        assert!(
+            engine.state.player.danmaku_density.is_empty()
+                && engine.state.player.danmaku_density.capacity() == 0
+        );
+        assert!(!engine.state.player.progress_strip_shown);
+        assert!(!engine.state.player.danmaku_density_shown);
+        assert!(engine.progress_strip_filled.is_none());
     }
 }

@@ -23,6 +23,19 @@ pub const BUILT_IN: &str = "http://43.142.85.190/erika/9005d209603c17568b60b622"
 static SERVER: RwLock<Option<String>> = RwLock::new(None);
 static DEVICE: RwLock<String> = RwLock::new(String::new());
 
+#[cfg(not(target_arch = "wasm32"))]
+static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        // The danmaku server searches the video sites for what it has
+        // not seen, which takes it half a minute and more.
+        .timeout_global(Some(std::time::Duration::from_secs(90)))
+        .http_status_as_error(false)
+        .max_idle_connections(4)
+        .max_idle_connections_per_host(2)
+        .build()
+        .into()
+});
+
 /// Use the server at `address`, or none.
 pub fn set_server(address: Option<String>) {
     *SERVER
@@ -61,13 +74,7 @@ fn request<T: serde::de::DeserializeOwned>(
     let address = server().ok_or_else(|| Error::new("电视剧和电影的识别服务器没有开"))?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            // The danmaku server searches the video sites for what it has
-            // not seen, which takes it half a minute and more.
-            .timeout_global(Some(std::time::Duration::from_secs(90)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let agent = &*AGENT;
         let url = format!("{address}/api/v2{path}{query}");
         let device = DEVICE
             .read()

@@ -311,3 +311,41 @@ fn actual_js_bridge_waits_for_storage_and_propagates_structured_errors() {
     assert_eq!(e.db.catalog_revision(f).unwrap(), 2);
     assert!(e.db.catalog_binding(f).unwrap().is_none());
 }
+
+#[test]
+fn plugin_library_snapshot_caches_until_catalog_invalidation() {
+    let mut e = engine(&["library.read"]);
+    let node = movie(71);
+    let f = file(&e);
+    e.db.catalog_apply(&[node.clone()], &[], &[binding(f, &node)], &[])
+        .unwrap();
+
+    // First snapshot populates the cache with empty shows.
+    assert_eq!(e.plugin_snapshot("test.catalogue")["library"], json!([]));
+
+    // A direct DB write without an invalidation event hits the cache on hot paths.
+    let link = ProviderLink {
+        media: node.id.clone(),
+        reference: ProviderRef {
+            provider: Provider::Dandanplay,
+            scope: String::new(),
+            kind: Kind::Subject,
+            id: "901".into(),
+        },
+        relation: Relation::Exact,
+        coverage: vec![],
+        confirmed: true,
+        manual: true,
+        evidence: "manual".into(),
+        revision: 0,
+    };
+    e.db.catalog_link(&link).unwrap();
+    assert_eq!(e.plugin_snapshot("test.catalogue")["library"], json!([]));
+
+    // Catalog/library invalidation refreshes the cached snapshot immediately.
+    e.catalogue_changed();
+    assert_eq!(
+        e.plugin_snapshot("test.catalogue")["library"][0]["id"],
+        901
+    );
+}

@@ -7,6 +7,8 @@
 //! its folder to the library; a video plays from its file once done and
 //! streams while it downloads.
 
+mod dirty;
+
 use bern::{CommandError, media::MediaSource};
 use erika_downloads_protocol::downloads::{
     self, AddProblem, AddSheet, DataSize, DownloadNotice, DownloadTab, DownloadTask, DownloadVideo,
@@ -46,8 +48,11 @@ pub struct DownloadsEngine {
     state: State,
     db: erika_store::Db,
     inbox: Arc<Mutex<Vec<Done>>>,
+    checked_persisted: bool,
     starting: bool,
     started: bool,
+    quiet: bool,
+    dirty: dirty::DirtyTracker,
     tasks: Vec<Task>,
     /// Each task's files, read once its torrent is known.
     files: HashMap<usize, Vec<TaskFile>>,
@@ -182,41 +187,46 @@ impl Default for DownloadsEngine {
             .unwrap_or_else(default_place);
         let own_folder = db.setting(OWN_FOLDER).is_none_or(|on| on == "1");
         let to_library = db.setting(TO_LIBRARY).is_none_or(|on| on == "1");
-        let mut engine = Self {
-            state: State {
-                tab: DownloadTab::Active,
-                active: Vec::new(),
-                completed: Vec::new(),
-                active_count: 0,
-                completed_count: 0,
-                running: false,
-                available: erika_torrent::available() && bern::storage::data_dir().is_some(),
-                adding: AddSheet {
-                    open: false,
-                    reading: false,
-                    read: false,
-                    name: String::new(),
-                    size: DataSize::Unknown,
-                    file_count: 0,
-                    files: Vec::new(),
-                    more_files: 0,
-                    folder_name: String::new(),
-                    place: String::new(),
-                    places: Vec::new(),
-                    has_places: false,
-                    own_folder,
-                    problem: None,
-                },
-                deleting: 0,
-                deleting_title: String::new(),
-                to_library,
-                notice: None,
-                notice_revision: 0,
+        let state = State {
+            tab: DownloadTab::Active,
+            active: Vec::new(),
+            completed: Vec::new(),
+            active_count: 0,
+            completed_count: 0,
+            running: false,
+            available: erika_torrent::available() && bern::storage::data_dir().is_some(),
+            adding: AddSheet {
+                open: false,
+                reading: false,
+                read: false,
+                name: String::new(),
+                size: DataSize::Unknown,
+                file_count: 0,
+                files: Vec::new(),
+                more_files: 0,
+                folder_name: String::new(),
+                place: String::new(),
+                places: Vec::new(),
+                has_places: false,
+                own_folder,
+                problem: None,
             },
+            deleting: 0,
+            deleting_title: String::new(),
+            to_library,
+            notice: None,
+            notice_revision: 0,
+        };
+        let dirty = dirty::DirtyTracker::new(&state);
+        let mut engine = Self {
+            state,
             db,
             inbox: Arc::default(),
+            checked_persisted: false,
             starting: false,
             started: false,
+            quiet: false,
+            dirty,
             tasks: Vec::new(),
             files: HashMap::new(),
             preview: None,
@@ -230,6 +240,7 @@ impl Default for DownloadsEngine {
             seen: false,
         };
         engine.refresh();
+        engine.dirty = dirty::DirtyTracker::new(&engine.state);
         engine
     }
 }
@@ -461,14 +472,41 @@ impl DownloadsEngine {
         }
     }
 
+    fn session_paths() -> Option<(PathBuf, PathBuf)> {
+        let data = bern::storage::data_dir()?;
+        Some((data.join("torrents"), data.join("downloads")))
+    }
+
+    /// Start the torrent session on demand when downloads are available and not
+    /// yet starting or running.
+    fn ensure_started(&mut self) -> bool {
+        if self.starting || self.started || !self.state.available {
+            return false;
+        }
+        let Some((session, fallback)) = Self::session_paths() else {
+            return false;
+        };
+        self.starting = true;
+        // Every task names its folder; the session's own stays in the app's
+        // data, so nothing appears in the user's folders before a download does.
+        in_background(&self.inbox, move || {
+            Done::Started(erika_torrent::start(&session, &fallback))
+        });
+        self.take_done();
+        true
+    }
+
     /// Take in what the other threads came back with.
-    fn take_done(&mut self) {
+    fn take_done(&mut self) -> bool {
         let done: Vec<Done> = std::mem::take(
             &mut *self
                 .inbox
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
+        if done.is_empty() {
+            return false;
+        }
         for done in done {
             match done {
                 Done::Started(Ok(())) => {
@@ -477,9 +515,15 @@ impl DownloadsEngine {
                 }
                 Done::Started(Err(error)) => {
                     eprintln!("erika: start downloads: {error}");
+                    self.starting = false;
                     self.state.available = false;
                 }
                 Done::Read(reading, from, result) if reading == self.reading => {
+                    if !self.started && erika_torrent::is_started() {
+                        self.started = true;
+                    } else if !self.started {
+                        self.starting = false;
+                    }
                     self.state.adding.reading = false;
                     match result {
                         Ok(preview) => {
@@ -491,8 +535,17 @@ impl DownloadsEngine {
                         }
                     }
                 }
-                Done::Read(..) => {}
+                Done::Read(..) => {
+                    if !self.started && erika_torrent::is_started() {
+                        self.started = true;
+                    }
+                }
                 Done::Added(key, result) => {
+                    if !self.started && erika_torrent::is_started() {
+                        self.started = true;
+                    } else if !self.started {
+                        self.starting = false;
+                    }
                     self.pending.retain(|pending| pending.key != key);
                     match result {
                         Ok(_) => self.notify(DownloadNotice::Added),
@@ -503,6 +556,7 @@ impl DownloadsEngine {
             }
         }
         self.refresh();
+        true
     }
 
     /// Start reading a torrent for the sheet; an older reading is dropped.
@@ -529,7 +583,9 @@ impl downloads::Commands for DownloadsEngine {
     fn open_add(&mut self) -> Result<(), CommandError> {
         self.state.adding.open = true;
         self.state.adding.problem = (!self.state.available).then_some(AddProblem::Unavailable);
+        self.ensure_started();
         self.refresh();
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
@@ -545,7 +601,7 @@ impl downloads::Commands for DownloadsEngine {
 
     fn read_link(&mut self, link: String) -> Result<(), CommandError> {
         let link = link.trim().to_string();
-        if !self.started {
+        if !self.state.available {
             self.state.adding.problem = Some(AddProblem::Unavailable);
         } else if link.is_empty() {
             self.state.adding.problem = Some(AddProblem::Empty);
@@ -553,16 +609,39 @@ impl downloads::Commands for DownloadsEngine {
             self.state.adding.problem = Some(AddProblem::NotMagnet);
         } else {
             let from = link.clone();
-            self.read(from, move || erika_torrent::preview_link(&link));
+            let paths = (!self.started).then(Self::session_paths).flatten();
+            if paths.is_some() {
+                self.starting = true;
+            }
+            self.read(from, move || {
+                if let Some((session, fallback)) = paths {
+                    erika_torrent::start(&session, &fallback)?;
+                }
+                erika_torrent::preview_link(&link)
+            });
         }
         self.refresh();
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
     fn read_file(&mut self, file: MediaSource) -> Result<(), CommandError> {
-        match bern::files::file_path(&file.url).filter(|_| self.started) {
-            Some(path) => self.read(file.url.clone(), move || erika_torrent::preview_file(&path)),
-            None if !self.started => self.state.adding.problem = Some(AddProblem::Unavailable),
+        match bern::files::file_path(&file.url).filter(|_| self.state.available) {
+            Some(path) => {
+                let paths = (!self.started).then(Self::session_paths).flatten();
+                if paths.is_some() {
+                    self.starting = true;
+                }
+                self.read(file.url.clone(), move || {
+                    if let Some((session, fallback)) = paths {
+                        erika_torrent::start(&session, &fallback)?;
+                    }
+                    erika_torrent::preview_file(&path)
+                });
+            }
+            None if !self.state.available => {
+                self.state.adding.problem = Some(AddProblem::Unavailable)
+            }
             None => self.state.adding.problem = Some(AddProblem::Unreadable { detail: file.url }),
         }
         self.refresh();
@@ -604,7 +683,7 @@ impl downloads::Commands for DownloadsEngine {
 
     fn add(&mut self, link: String) -> Result<(), CommandError> {
         let link = link.trim().to_string();
-        if !self.started {
+        if !self.state.available {
             self.state.adding.problem = Some(AddProblem::Unavailable);
             self.refresh();
             return Ok(());
@@ -636,7 +715,16 @@ impl downloads::Commands for DownloadsEngine {
         self.state.adding.open = false;
         self.state.adding.problem = None;
         self.state.tab = DownloadTab::Active;
+        let paths = (!self.started).then(Self::session_paths).flatten();
+        if paths.is_some() {
+            self.starting = true;
+        }
         in_background(&self.inbox, move || {
+            if let Some((session, fallback)) = paths
+                && let Err(error) = erika_torrent::start(&session, &fallback)
+            {
+                return Done::Added(key, Err(error));
+            }
             let preview = match read {
                 Some(preview) => Ok(preview),
                 None => erika_torrent::preview_link(&link),
@@ -647,6 +735,7 @@ impl downloads::Commands for DownloadsEngine {
             )
         });
         self.refresh();
+        self.dirty.sync(&self.state);
         Ok(())
     }
 
@@ -748,21 +837,32 @@ impl downloads::Engine for DownloadsEngine {
         &self.state
     }
 
-    /// Work comes back; as the app starts, the session starts on another
-    /// thread and resumes the tasks it kept.
+    fn take_dirty_fields(&mut self) -> Option<Vec<usize>> {
+        Some(self.dirty.take(&self.state))
+    }
+
+    fn quiet(&self) -> bool {
+        self.quiet
+    }
+
+    /// Work comes back; on startup, only start the torrent session immediately
+    /// when persisted tasks exist on disk. Otherwise defer session + DHT startup
+    /// until the user initiates a download operation.
     fn wake(&mut self) {
-        self.take_done();
-        if !self.starting && self.state.available {
-            self.starting = true;
-            // Every task names its folder; the session's own stays in the
-            // app's data, so nothing appears in the user's folders before
-            // a download does.
-            let data = bern::storage::data_dir().unwrap_or_default();
-            let (session, fallback) = (data.join("torrents"), data.join("downloads"));
-            in_background(&self.inbox, move || {
-                Done::Started(erika_torrent::start(&session, &fallback))
-            });
-            self.take_done();
+        let had_work = self.take_done();
+        let mut started_now = false;
+        if !self.checked_persisted {
+            self.checked_persisted = true;
+            if self.state.available
+                && Self::session_paths()
+                    .is_some_and(|(session, _)| erika_torrent::has_persisted_tasks(&session))
+            {
+                started_now = self.ensure_started();
+            }
+        }
+        self.quiet = !had_work && !started_now;
+        if !self.quiet {
+            self.dirty.sync(&self.state);
         }
     }
 }
@@ -825,5 +925,22 @@ mod tests {
         assert!(engine.state.adding.places[0].chosen && engine.state.adding.has_places);
         engine.forget_place(0).unwrap();
         assert!(engine.places.iter().all(|place| place != Path::new("/d/3")));
+    }
+
+    #[test]
+    fn dirty_tracker_reports_only_mutated_fields() {
+        use downloads::{Engine, field_index};
+        let mut engine = DownloadsEngine::default();
+        assert_eq!(engine.take_dirty_fields(), Some(Vec::new()));
+
+        engine.set_tab(DownloadTab::Completed).unwrap();
+        assert_eq!(engine.take_dirty_fields(), Some(vec![field_index::TAB]));
+        assert_eq!(engine.take_dirty_fields(), Some(Vec::new()));
+
+        engine.set_to_library(!engine.state.to_library).unwrap();
+        assert_eq!(
+            engine.take_dirty_fields(),
+            Some(vec![field_index::TO_LIBRARY])
+        );
     }
 }

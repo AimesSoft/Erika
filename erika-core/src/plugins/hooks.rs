@@ -163,8 +163,10 @@ impl ErikaEngine {
     /// A new video: the comments of the last one go.
     pub(crate) fn plugins_new_video(&mut self) {
         self.plugins.tracks.clear();
+        self.plugins.last_track.clear();
         self.plugins.chain = None;
         self.plugins.waiting_tracks.clear();
+        self.plugins.waiting_tracks.shrink_to_fit();
         self.refresh_danmaku_density();
     }
 

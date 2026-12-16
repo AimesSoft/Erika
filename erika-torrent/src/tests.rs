@@ -32,6 +32,23 @@ fn files_know_their_names_and_whether_they_play() {
     assert!(!is_magnet("https://x"));
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "tvos")))]
+#[test]
+fn persisted_task_detection_checks_session_json() {
+    let root = std::env::temp_dir().join(format!("erika-torrent-persisted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!has_persisted_tasks(&root));
+
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("session.json"), r#"{"torrents":{}}"#).unwrap();
+    assert!(!has_persisted_tasks(&root));
+
+    std::fs::write(root.join("session.json"), r#"{"torrents":{"0":{}}}"#).unwrap();
+    assert!(has_persisted_tasks(&root));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A whole download from a .torrent file, offline: the session starts,
 /// reads the torrent, adds it into a folder of its own, lists it and
 /// removes it. librqbit needs no peers for any of this.
