@@ -129,7 +129,20 @@ jobs:
 
       - name: Apple tools
         if: runner.os == 'macOS' && matrix.native
-        run: brew install meson nasm ninja pkg-config
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools-venv"
+          "$RUNNER_TEMP/tools-venv/bin/pip" install --quiet meson ninja
+          echo "$RUNNER_TEMP/tools-venv/bin" >> "$GITHUB_PATH"
+          pkgs=()
+          command -v nasm >/dev/null 2>&1 || pkgs+=(nasm)
+          command -v pkg-config >/dev/null 2>&1 || pkgs+=(pkg-config)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            brew install "${pkgs[@]}"
+          fi
 
       - name: MSYS2
         if: runner.os == 'Windows' && matrix.arch == 'x64'
