@@ -786,7 +786,6 @@ pub fn settings_player(app: erika::Client, #[session] draft: SettingsDraft) -> i
                     Picker(id: gpu_adapter, label: tr! { "zh-Hans" => "渲染显卡", "en" => "GPU adapter" }, items: app.preferences.gpu_adapters, key: id, item_label: name, selected: app.preferences.gpu_adapter, style: menu) => app.set_gpu_adapter(app.preferences.gpu_adapter)
                 }
                 Picker(id: hdr_output, label: tr! { "zh-Hans" => "HDR 输出", "en" => "HDR output" }, selected: app.preferences.hdr_output, style: menu) => app.set_hdr_output(app.preferences.hdr_output)
-                Switch(id: video_alpha_packed, label: tr! { "zh-Hans" => "透明视频（Alpha 打包）", "en" => "Packed alpha video" }, checked: app.preferences.video_alpha_packed, style: switch) => app.set_preference("video_alpha_packed", app.preferences.video_alpha_packed)
                 Switch(id: screenshot_with_danmaku, label: tr! { "zh-Hans" => "截图包含弹幕", "en" => "Include danmaku in screenshots" }, checked: app.preferences.screenshot_with_danmaku, style: switch) => app.set_preference("screenshot_with_danmaku", app.preferences.screenshot_with_danmaku)
             }
             if !app.preferences.is_web {

@@ -13,7 +13,6 @@ impl ErikaEngine {
             "load_danmaku_before_play",
             "reduce_motion",
             "merge_seasons",
-            "video_alpha_packed",
             "screenshot_with_danmaku",
         ] {
             if let Some(value) = self.db.setting(key).and_then(|v| v.parse().ok()) {

@@ -390,7 +390,6 @@ pub mod erika {
         pub hdr_output: HdrOutputMode,
         pub decode_backend: DecodeBackend,
         pub renderer_backend: RendererBackend,
-        pub video_alpha_packed: bool,
         pub screenshot_with_danmaku: bool,
         /// `"0"` for the system default adapter, or a decimal LUID.
         #[content]
@@ -466,8 +465,6 @@ pub mod erika {
         RendererBackend,
         #[label(tr! { "zh-Hans" => "渲染显卡", "en" => "GPU Adapter" })]
         GpuAdapter,
-        #[label(tr! { "zh-Hans" => "透明视频（Alpha 打包）", "en" => "Packed Alpha Video" })]
-        VideoAlphaPacked,
         #[label(tr! { "zh-Hans" => "截图包含弹幕", "en" => "Include Danmaku in Screenshots" })]
         ScreenshotWithDanmaku,
         #[label(tr! { "zh-Hans" => "HTTP 代理", "en" => "HTTP Proxy" })]

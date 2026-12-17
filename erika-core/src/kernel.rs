@@ -24,7 +24,6 @@ pub struct PlaybackEngineConfig {
     pub hdr_output: HdrOutputMode,
     pub decode_backend: DecodeBackend,
     pub renderer_backend: RendererBackend,
-    pub video_alpha_packed: bool,
     pub gpu_adapter_luid: u64,
     pub http_proxy: Option<String>,
     pub http_read_ahead_bytes: Option<u64>,

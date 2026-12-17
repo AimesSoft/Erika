@@ -1477,7 +1477,6 @@ impl ErikaEngine {
             hdr_output: prefs.hdr_output.clone(),
             decode_backend: prefs.decode_backend.clone(),
             renderer_backend: prefs.renderer_backend.clone(),
-            video_alpha_packed: prefs.video_alpha_packed,
             gpu_adapter_luid,
             http_proxy,
             http_read_ahead_bytes,
@@ -3961,7 +3960,6 @@ pub(crate) mod tests {
             "invalid_proxy"
         );
         e.set_http_buffers(4, 32).unwrap();
-        e.set_preference("video_alpha_packed".into(), true).unwrap();
         e.set_preference("screenshot_with_danmaku".into(), true)
             .unwrap();
 
@@ -3969,7 +3967,6 @@ pub(crate) mod tests {
         assert_eq!(cfg.hdr_output, HdrOutputMode::Sdr);
         assert_eq!(cfg.decode_backend, DecodeBackend::Cuda);
         assert_eq!(cfg.renderer_backend, RendererBackend::Wgpu);
-        assert!(cfg.video_alpha_packed);
         assert_eq!(cfg.gpu_adapter_luid, 123456);
         assert_eq!(cfg.http_proxy.as_deref(), Some("http://127.0.0.1:7890"));
         assert_eq!(cfg.http_read_ahead_bytes, Some(4 * 1024 * 1024));
@@ -4028,7 +4025,6 @@ pub(crate) mod tests {
         assert_eq!(e.state.preferences.http_proxy, "http://127.0.0.1:7890");
         assert_eq!(e.state.preferences.http_read_ahead_mb, 4);
         assert_eq!(e.state.preferences.http_back_buffer_mb, 32);
-        assert!(e.state.preferences.video_alpha_packed);
         assert!(e.state.preferences.screenshot_with_danmaku);
         assert!(e.state.player.muted);
         assert_eq!(e.state.player.gif_duration_seconds, 8);

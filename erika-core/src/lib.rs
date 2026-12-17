@@ -613,10 +613,6 @@ impl erika::Commands for ErikaEngine {
                     kernel.set_hardware_decode(value);
                 }
             }
-            "video_alpha_packed" => {
-                self.state.preferences.video_alpha_packed = value;
-                self.apply_engine_config();
-            }
             "screenshot_with_danmaku" => {
                 self.state.preferences.screenshot_with_danmaku = value;
             }

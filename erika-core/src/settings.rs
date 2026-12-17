@@ -181,7 +181,6 @@ pub fn default_preferences() -> Preferences {
         hdr_output: HdrOutputMode::Auto,
         decode_backend: DecodeBackend::Auto,
         renderer_backend: RendererBackend::Auto,
-        video_alpha_packed: false,
         screenshot_with_danmaku: false,
         gpu_adapter: "0".into(),
         gpu_adapters: Vec::new(),

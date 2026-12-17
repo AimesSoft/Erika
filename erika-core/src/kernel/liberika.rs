@@ -36,7 +36,6 @@ use liberika::export::{ExportError, GifExportOptions, GifExportQuality, export_g
 use liberika::ffmpeg::DecoderBackend;
 use liberika::playback::VideoDecodePreference;
 use liberika::presenter::{PresenterConfig, PresenterRuntime};
-use liberika::renderer::metal::VideoAlphaMode;
 use liberika::renderer::output::{ActiveOutputEncoding, OutputMode};
 use liberika::renderer::pipeline::{LumaUpscalerMode, UpscalerCapabilities};
 use liberika::renderer::post_process::{PostProcessRuntimeInfo, PostProcessStatus};
@@ -764,7 +763,6 @@ struct SessionConfig {
     video_decode: VideoDecodePreference,
     renderer_backend: RendererBackendPreference,
     output_mode: OutputMode,
-    video_alpha_mode: VideoAlphaMode,
     gpu_adapter_luid: u64,
 }
 
@@ -812,16 +810,10 @@ impl Settings {
             HdrOutputMode::Auto => OutputMode::auto(4.0),
             HdrOutputMode::Sdr => OutputMode::Sdr,
         };
-        let video_alpha_mode = if self.engine.video_alpha_packed {
-            VideoAlphaMode::PackedAlphaRight
-        } else {
-            VideoAlphaMode::Opaque
-        };
         SessionConfig {
             video_decode,
             renderer_backend,
             output_mode,
-            video_alpha_mode,
             gpu_adapter_luid: self.engine.gpu_adapter_luid,
         }
     }
@@ -1195,7 +1187,6 @@ impl Session {
         // work of a hardware decoder's seek preroll before a frame changes.
         config.renderer.compositor_handoff_timeout = Duration::from_secs(2);
         config.renderer.output_mode = session_config.output_mode;
-        config.renderer.video_alpha_mode = session_config.video_alpha_mode;
         config.player.playback.video_decode = session_config.video_decode;
         config.player.renderer = session_config.renderer_backend;
 

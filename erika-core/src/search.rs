@@ -130,13 +130,6 @@ pub(crate) fn settings(text: &str, features: &FeatureSelection) -> Vec<SettingRe
             cfg!(target_os = "windows"),
         ),
         (
-            I::VideoAlphaPacked,
-            P::Player,
-            "透明视频 alpha 打包 packed alpha video",
-            "alpha 透明 通道",
-            true,
-        ),
-        (
             I::ScreenshotWithDanmaku,
             P::Player,
             "截图包含弹幕 include danmaku in screenshots",
