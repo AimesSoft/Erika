@@ -20,7 +20,7 @@ codegen-units = 1
 ureq = { version = "3", features = ["win-system-proxy"] }
 # Bern, at the same immutable revision as the build tool
 # (docs/dependencies.md).
-bern = { git = "https://github.com/AimesSoft/Bern", rev = "abff436818cf902854e9e1ed402ba40c8288b1a9" }
+bern = { git = "https://github.com/AimesSoft/Bern", rev = "d0dd83931fce72b9ce43c80ec626c4636ddf8af5" }
 erika-protocol = { path = "erika-protocol", default-features = false }
 erika-store = { path = "erika-store" }
 erika-catalog = { path = "erika-catalog" }
