@@ -227,7 +227,9 @@ fn parse_welcome_preferences(text: &str) -> Option<WelcomePreferences> {
         modules.push("plugins".into());
     }
     // The assistant became a choice in v4; before, it was always enabled when built.
+    // Keep legacy pure-playback setups (empty saved list) in pure mode.
     if version != "erika-welcome-4"
+        && !saved.is_empty()
         && cfg!(feature = "bern-agent")
         && !modules.iter().any(|id| id == "assistant")
     {
@@ -283,20 +285,12 @@ mod persistence_tests {
 
     #[test]
     fn old_pure_mode_has_no_account_and_old_nonpure_retains_it() {
-        // Plugins always ran before v3, and the assistant before v4.
+        // Plugins always ran before v3, and non-pure setups enabled the
+        // assistant before v4. Legacy pure setups keep pure playback.
         let pure = parse_welcome_preferences("erika-welcome-1\n\nCrimson\nSystem\n").unwrap();
-        let mut expected_v1 = vec!["plugins"];
-        if cfg!(feature = "bern-agent") {
-            expected_v1.push("assistant");
-        }
-        assert_eq!(pure.modules, expected_v1);
+        assert_eq!(pure.modules, vec!["plugins"]);
         let pure_v3 = parse_welcome_preferences("erika-welcome-3\n\nCrimson\nSystem\n").unwrap();
-        let expected_v3: Vec<&str> = if cfg!(feature = "bern-agent") {
-            vec!["assistant"]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(pure_v3.modules, expected_v3);
+        assert!(pure_v3.modules.is_empty());
         let pure_v4 = parse_welcome_preferences("erika-welcome-4\n\nCrimson\nSystem\n").unwrap();
         assert!(pure_v4.modules.is_empty());
         let old = parse_welcome_preferences(
@@ -306,6 +300,10 @@ mod persistence_tests {
         assert_eq!(
             old.modules.iter().any(|id| id == "account"),
             cfg!(feature = "bern-module-account")
+        );
+        assert_eq!(
+            old.modules.iter().any(|id| id == "assistant"),
+            cfg!(feature = "bern-agent")
         );
         assert!(!old.modules.iter().any(|id| id == "dan m aku"));
         assert_eq!(old.accent, Accent::Neon);

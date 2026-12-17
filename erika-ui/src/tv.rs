@@ -7,6 +7,7 @@
 //! remote moves the focus; the system draws it. The scene fills the whole
 //! screen: the design's 64-point margins are the overscan's safe area.
 use crate::assistant::{assistant_chat, assistant_chat_props};
+use crate::home::{home_page, home_page_props};
 use crate::pure::{link_resolving, link_resolving_props, pure_link, pure_link_props};
 use crate::search::{search_results, search_results_props};
 use crate::{
@@ -49,10 +50,10 @@ pub fn tv_shell(
             Tab(value: MainPage::Search, label: tr! { "zh-Hans" => "搜索", "en" => "Search" }, icon: "magnifyingglass", display: icon) {
                             tv_scene(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows, page: MainPage::Search)
                         }
+                        Tab(value: MainPage::Home, label: tr! { "zh-Hans" => "首页", "en" => "Home" }, icon: "house") {
+                            tv_scene(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows, page: MainPage::Home)
+                        }
                         if (build.modules.anime && app.features.anime) {
-                            Tab(value: MainPage::Home, label: tr! { "zh-Hans" => "首页", "en" => "Home" }, icon: "house") {
-                                tv_scene(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows, page: MainPage::Home)
-                            }
                             Tab(value: MainPage::New, label: tr! { "zh-Hans" => "新番", "en" => "New" }, icon: "calendar") {
                                 tv_scene(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows, page: MainPage::New)
                             }
@@ -72,7 +73,7 @@ pub fn tv_shell(
             }
             // The remote's Back closes a show's details, as the design's
             // way back does (菜单 → 播放器 → 弹窗 → 详情 → 首页).
-            if build.modules.anime && anime.opened != "" && !app.playing {
+            if build.modules.anime && app.modules.anime && anime.opened != "" && !app.playing {
                 Shortcut(key: app.keys.back) => anime.close()
             }
             // 「打开链接」 in the television's scene.
@@ -112,14 +113,16 @@ pub fn tv_scene(
                 Stack(width: 1280, height: 720, align: top_leading) {
                     Positioned(x: 0, y: 80, width: 1280, height: 640) {
                         if page == MainPage::Search {
-                            if build.modules.anime && anime.opened != "" && anime.back == BackTo::Search {
+                            if build.modules.anime && app.modules.anime && anime.opened != "" && anime.back == BackTo::Search {
                                 Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
                                     details(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
                                 }
                             } else {
                                 tv_search(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
                             }
-                        } else if build.modules.library && build.modules.anime && page == MainPage::Library && anime.opened != "" && anime.back == BackTo::Library {
+                        } else if page == MainPage::Home {
+                            home_page(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
+                        } else if build.modules.library && build.modules.anime && app.modules.anime && page == MainPage::Library && anime.opened != "" && anime.back == BackTo::Library {
                             Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
                                 details(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
                             }

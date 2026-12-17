@@ -38,11 +38,13 @@ use onboarding::{onboarding, onboarding_props};
 mod feature_preview;
 mod help;
 use help::{info_dialogs, info_dialogs_props};
+mod home;
+use home::{home_page, home_page_props};
 mod settings;
 use settings::{settings, settings_props};
 mod plugin_info;
 mod pure;
-use pure::{PureDraft, pure_window, pure_window_props};
+use pure::{PureDraft, link_resolving, link_resolving_props, pure_link, pure_link_props, pure_window, pure_window_props};
 mod tv;
 use tv::{tv_shell, tv_shell_props};
 
@@ -702,6 +704,8 @@ style! {
 /// is the empty frame.
 #[bern::value(pages = "main")]
 pub enum MainPage {
+    #[label(tr! { "zh-Hans" => "首页", "en" => "Home" })]
+    Home,
     #[label(tr! { "zh-Hans" => "助手", "en" => "Assistant" })]
     Assistant,
     #[label(tr! { "zh-Hans" => "播放器", "en" => "Player" })]
@@ -715,27 +719,7 @@ pub enum MainPage {
 #[bern::session]
 pub struct ErikaDraft {
     /// The home page first; the empty frame when no module adds pages.
-    #[cfg_attr(feature = "bern-module-anime", initial(MainPage::Home))]
-    #[cfg_attr(
-        all(not(feature = "bern-module-anime"), feature = "bern-module-library"),
-        initial(MainPage::Library)
-    )]
-    #[cfg_attr(
-        all(
-            not(feature = "bern-module-anime"),
-            not(feature = "bern-module-library"),
-            feature = "bern-module-downloads"
-        ),
-        initial(MainPage::Downloads)
-    )]
-    #[cfg_attr(
-        not(any(
-            feature = "bern-module-anime",
-            feature = "bern-module-library",
-            feature = "bern-module-downloads"
-        )),
-        initial(MainPage::Idle)
-    )]
+    #[initial(MainPage::Home)]
     pub page: MainPage,
     pub sidebar_collapsed: bool,
     /// Empty while dismissed. Each window owns its presentation and draft.
@@ -868,7 +852,7 @@ pub fn main_window(
             if build.modules.account && app.features.account {
                 account_dialogs(app: app, settings_window: false)
             }
-            if build.modules.anime && anime.watch_history_open {
+            if build.modules.anime && app.modules.anime && anime.watch_history_open {
                 watch_history_modal(anime: anime)
             }
             if app.chat.enabled && !app.onboarding.visible && draft.assistant_context != "" {
@@ -961,8 +945,8 @@ pub fn main_shell(
                         }
                         }
                     }
+                    SidebarItem(value: MainPage::Home, label: tr! { "zh-Hans" => "首页", "en" => "Home" }, icon: "house")
                     if build.modules.anime && app.features.anime {
-                        SidebarItem(value: MainPage::Home, label: tr! { "zh-Hans" => "首页", "en" => "Home" }, icon: "house")
                         SidebarItem(value: MainPage::New, label: tr! { "zh-Hans" => "新番", "en" => "New Shows" }, icon: "calendar")
                     }
                     if build.modules.library && app.features.library {
@@ -1021,6 +1005,9 @@ pub fn main_shell(
                             }
                         }
                         match draft.page {
+                            MainPage::Home => {
+                                home_page(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
+                            }
                             MainPage::Assistant => {
                                 if app.chat.enabled && draft.assistant_context == "" {
                                     assistant_chat(app: app, context: draft.assistant_context, library: false, page: true)
@@ -1033,7 +1020,7 @@ pub fn main_shell(
                     }
                 }
             }
-            if build.modules.anime && anime.opened != "" && (anime.back == BackTo::Search || (draft.page == MainPage::Home && !anime.opened_from_schedule && anime.back == BackTo::Home) || (draft.page == MainPage::New && anime.opened_from_schedule) || (build.modules.library && draft.page == MainPage::Library && anime.back == BackTo::Library)) {
+            if build.modules.anime && app.modules.anime && anime.opened != "" && (anime.back == BackTo::Search || (draft.page == MainPage::Home && !anime.opened_from_schedule && anime.back == BackTo::Home) || (draft.page == MainPage::New && anime.opened_from_schedule) || (build.modules.library && draft.page == MainPage::Library && anime.back == BackTo::Library)) {
                 Stack(variant: media_detail_page, appearance: dark, tint: text.primary, align: top_leading, appear: detail_in, disappear: detail_out) {
                     if build.modules.anime && anime.detail_wash_ready {
                         detail_toolbar(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
@@ -1051,6 +1038,11 @@ pub fn main_shell(
                     }
                 }
             }
+            if app.link_prompt {
+                pure_link(app: app)
+            } else if app.link_resolving {
+                link_resolving(app: app)
+            }
             }
             }
             }
@@ -1062,7 +1054,7 @@ pub fn main_shell(
                 // steps back to: the picture fades in over it, then the
                 // controls (`plOpen` with `fromIdle`), and fades out on the
                 // way back.
-                if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) {
+                if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
                     Stack(appear: fade, disappear: fade) {
                         player(app: app, players: players, windows: windows)
                     }
@@ -1163,11 +1155,11 @@ pub fn fold_side(
 ) -> impl View {
     ui! {
         Stack(variant: phone_page, align: top_leading) {
-            if build.modules.anime && anime.opened != "" {
+            if build.modules.anime && app.modules.anime && anime.opened != "" {
                 Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
                     details(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
                 }
-            } else if build.modules.anime {
+            } else if build.modules.anime && app.modules.anime {
                 stage_column(anime: anime)
             }
         }

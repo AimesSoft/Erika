@@ -19,45 +19,26 @@ pub fn feature_preview_window(features: FeatureSelection, revision: i64, width: 
                             Shape(kind: rounded, corner: medium, fill: fill.subtle)
                         }
                         Column(gap: 8, padding_x: 7, padding_y: 22, reflow: smooth) {
-                            // `.ms i.on`: the first page is the one shown.
-                            if (build.modules.anime && features.anime) {
-                                Stack(align: leading, appear: feature_preview_item_in, disappear: fade) {
-                                    // `--tonal`: the accent at 26 % over the card.
-                                    Canvas { Shape(kind: rounded, corner: 5, fill: accent, opacity: 0.26) }
-                                    Row(gap: 0, padding_x: 5, height: 16) {
-                                        Label(title: tr! { "zh-Hans" => "首页", "en" => "Home" }, icon: "house", style: subheadline)
-                                        Spacer
-                                    }
+                            // `.ms i.on`: Home is always the first page when any
+                            // page-bearing feature is enabled.
+                            Stack(align: leading, appear: feature_preview_item_in, disappear: fade) {
+                                // `--tonal`: the accent at 26 % over the card.
+                                Canvas { Shape(kind: rounded, corner: 5, fill: accent, opacity: 0.26) }
+                                Row(gap: 0, padding_x: 5, height: 16) {
+                                    Label(title: tr! { "zh-Hans" => "首页", "en" => "Home" }, icon: "house", style: subheadline)
+                                    Spacer
                                 }
                             }
                             if (build.modules.anime && features.anime) {
                                 Label(title: tr! { "zh-Hans" => "新番", "en" => "New" }, icon: "calendar", style: subheadline, appear: feature_preview_item_in, disappear: fade)
                             }
-                            if (build.modules.library && features.library) && !(build.modules.anime && features.anime) {
-                                Stack(align: leading, appear: feature_preview_item_in, disappear: fade) {
-                                    // `--tonal`: the accent at 26 % over the card.
-                                    Canvas { Shape(kind: rounded, corner: 5, fill: accent, opacity: 0.26) }
-                                    Row(gap: 0, padding_x: 5, height: 16) {
-                                        Label(title: tr! { "zh-Hans" => "媒体库", "en" => "Library" }, icon: "film.stack", style: subheadline)
-                                        Spacer
-                                    }
-                                }
-                            } else if (build.modules.library && features.library) {
+                            if (build.modules.library && features.library) {
                                 Label(title: tr! { "zh-Hans" => "媒体库", "en" => "Library" }, icon: "film.stack", style: subheadline, appear: feature_preview_item_in, disappear: fade)
                             }
                             if (build.modules.downloads && features.downloads) {
                                 Label(title: tr! { "zh-Hans" => "下载", "en" => "Downloads" }, icon: "arrow.down.circle", style: subheadline, appear: feature_preview_item_in, disappear: fade)
                             }
-                            if features.assistant && !(build.modules.anime && features.anime) && !(build.modules.library && features.library) && !(build.modules.downloads && features.downloads) {
-                                Stack(align: leading, appear: feature_preview_item_in, disappear: fade) {
-                                    // `--tonal`: the accent at 26 % over the card.
-                                    Canvas { Shape(kind: rounded, corner: 5, fill: accent, opacity: 0.26) }
-                                    Row(gap: 0, padding_x: 5, height: 16) {
-                                        Label(title: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "erika-ui/assets/assistant.svg", style: subheadline)
-                                        Spacer
-                                    }
-                                }
-                            } else if features.assistant {
+                            if features.assistant {
                                 Label(title: tr! { "zh-Hans" => "助手", "en" => "Assistant" }, icon: "erika-ui/assets/assistant.svg", style: subheadline, appear: feature_preview_item_in, disappear: fade)
                             }
                         }

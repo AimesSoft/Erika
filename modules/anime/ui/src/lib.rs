@@ -3,7 +3,7 @@
 //! the design's desktop prototype (`design/app.html`, Apple, 1280 × 800).
 
 use bern::prelude::*;
-use erika_anime_protocol::anime::{self, BackTo, Score, WatchStatus};
+use erika_anime_protocol::anime::{self, Score, WatchStatus};
 use erika_protocol::erika;
 mod provider_editor;
 use provider_editor::*;
@@ -27,71 +27,6 @@ pub fn anime_clock(anime: anime::Client) -> impl View {
     ui! {
         Stack {
             Timer(interval: 10) => anime.tick()
-        }
-    }
-}
-
-/// The home page: the stage and today's timeline, or the details of the
-/// show opened from them.
-#[component]
-pub fn home_page(app: erika::Client, anime: anime::Client) -> impl View {
-    ui! {
-        // A foldable open flat shows the details in its right half; a
-        // window with a sidebar covers it with them, leaving this page as it
-        // is underneath.
-        if anime.opened != "" && !anime.opened_from_schedule && anime.back == BackTo::Home && !window.unfolded && (window.compact || window.tv) {
-            Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
-                details(app: app, anime: anime)
-            }
-        } else {
-            home(app: app, anime: anime)
-        }
-    }
-}
-
-#[component]
-pub fn home(app: erika::Client, anime: anime::Client) -> impl View {
-    ui! {
-        // By the window, as the shell chooses: beside a sidebar the page is
-        // the desktop's however little room the sidebar leaves it. The
-        // television shows the desktop's stage, larger (design 6.2 `TV`).
-        if window.compact {
-            phone_home(app: app, anime: anime)
-        } else {
-            desktop_home(app: app, anime: anime)
-        }
-    }
-}
-
-#[component]
-pub fn desktop_home(app: erika::Client, anime: anime::Client) -> impl View {
-    ui! {
-        ScrollView(appear: page_in) {
-            // A television's page keeps the overscan's 56 points (`.x-page`).
-            Column(gap: 0, padding_x: if window.tv { 56 } else if window.medium { 24 } else { 32 }, padding_y: 6) {
-                Row(gap: 14, align: baseline) {
-                    Text(content: tr! { "zh-Hans" => "首页", "en" => "Home" }, style: large_title)
-                    Text(content: tr! { "zh-Hans" => "{today, date, EEE · M 月 d 日}", "en" => "{today, date, EEE · MMM d}"; today: anime.today }, emphasis: secondary)
-                    Spacer
-                }
-                Canvas(height: 18)
-                Row(gap: 10, align: baseline) {
-                    Text(content: tr! { "zh-Hans" => "最近观看", "en" => "Recently watched" }, style: title3)
-                    Spacer
-                    Button(id: watch_history, label: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, prominence: plain, variant: more_link, anchor: watch_history) => anime.show_watch_history(true)
-                }
-                Canvas(height: 12)
-                if anime.has_stage {
-                    stage(anime: anime)
-                } else {
-                    stage_empty(height: if window.tv { 240.0 } else { 200.0 }, edge_height: if window.tv { 238.0 } else { 198.0 }, dash_height: if window.tv { 220.0 } else { 180.0 })
-                }
-                Canvas(height: 30)
-                timeline(app: app, anime: anime)
-                // The other modules' sections, as the library's recently added.
-                Slot(id: home_sections)
-                Canvas(height: 32)
-            }
         }
     }
 }
@@ -1390,109 +1325,6 @@ pub fn calendar_vertical_header(anime: anime::Client, day: anime::BroadcastDay) 
                         calendar_more(count: day.remaining)
                     }
                 }
-            }
-        }
-    }
-}
-
-/// The phone's home page, measured from the prototype at 390 × 844
-/// (`phHTML('home')`, next.css `.ph-stage`, `.ph-cards`, `.ph-tlw`): the
-/// stage across the width, what it is with the main button, the others
-/// being watched as cards, and today's timeline, each 16 from the edges.
-#[component]
-pub fn phone_home(app: erika::Client, anime: anime::Client) -> impl View {
-    ui! {
-        ScrollView(appear: page_in) {
-            Column(gap: 0) {
-                // The shell's header row scrolls with the page.
-                Slot(id: page_header)
-                Column(gap: 0, padding_x: 16) {
-                    Row(gap: 10, align: baseline) {
-                        Text(content: tr! { "zh-Hans" => "最近观看", "en" => "Recently watched" }, style: title3)
-                        Spacer
-                        Button(id: phone_watch_history, label: tr! { "zh-Hans" => "观看记录", "en" => "History" }, anchor: watch_history) {
-                            Text(content: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, font_size: 13, emphasis: secondary)
-                        } => anime.show_watch_history(true)
-                    }
-                    Canvas(height: 12)
-                }
-                if anime.has_stage {
-                Column(gap: 0, padding_x: 16) {
-                    phone_stage(anime: anime)
-                    Canvas(height: 14.5)
-                    Text(content: tr! { "zh-Hans" => "继续观看", "en" => "Continue watching" }, style: caption, emphasis: secondary)
-                    Canvas(height: 11)
-                    Text(content: anime.stage.title, style: title3, font_size: 20, lines: 1)
-                    Canvas(height: 4)
-                    Row(gap: 6, align: baseline) {
-                        if anime.stage.chapter != "" {
-                            Text(content: anime.stage.chapter, font_size: 13, mark: accent)
-                        }
-                        Text(content: tr! { "zh-Hans" => "剩 {left} 分钟", "en" => "{left} min left"; left: anime.stage.left }, font_size: 13, emphasis: secondary)
-                    }
-                    Canvas(height: 15.7)
-                    Button(id: phone_resume, label: tr! { "zh-Hans" => "继续播放", "en" => "Continue" }, icon: "play.fill", prominence: prominent, shape: capsule, height: 42, width: fill, variant: phone_main) => anime.resume(anime.stage.id)
-                    Canvas(height: 30)
-                    Row(gap: 10, align: baseline) {
-                        Text(content: tr! { "zh-Hans" => "也在看", "en" => "Also watching" }, style: title3)
-                        Text(content: tr! { "zh-Hans" => "点一下换上舞台", "en" => "Tap one to put it on the stage" }, style: caption, emphasis: secondary)
-                        Spacer
-                    }
-                    Canvas(height: 12)
-                }
-                // `.x-hrow`: 16 from the left edge, which it stops at, and
-                // running under the right one.
-                Row(gap: 0, align: top) {
-                    Canvas(width: 16)
-                    ScrollView(axis: horizontal, indicators: mouse) {
-                        Row(gap: 0, align: top) {
-                            Row(gap: 12, align: top) {
-                                ForEach(items: anime.also, key: id) |watching| {
-                                    phone_card(anime: anime, watching: watching)
-                                }
-                            }
-                            Canvas(width: 16)
-                        }
-                    }
-                }
-                } else {
-                Column(gap: 0, padding_x: 16) {
-                    stage_empty(height: 140.0, edge_height: 138.0, dash_height: 120.0)
-                }
-                }
-                Column(gap: 0, padding_x: 16) {
-                    Canvas(height: if anime.has_stage { 32.7 } else { 24.0 })
-                    Row(gap: 10, align: baseline) {
-                        Text(content: tr! { "zh-Hans" => "今日更新", "en" => "Airing today" }, style: title3)
-                        Spacer
-                        Button(id: phone_schedule, label: tr! { "zh-Hans" => "新番表", "en" => "Schedule" }) {
-                            Text(content: tr! { "zh-Hans" => "新番表 ›", "en" => "Schedule ›" }, font_size: 13, emphasis: secondary)
-                        } => pages.new.show()
-                    }
-                    Canvas(height: 12)
-                }
-                // The timeline, at least the design's 900 points, opens with
-                // "now" in the middle, or as near it as the track reaches.
-                if anime.has_airing {
-                Row(gap: 0, align: top) {
-                    Canvas(width: 16)
-                    ScrollView(axis: horizontal, indicators: mouse, open_center: anime.now_at) {
-                        Row(gap: 0) {
-                            Column(gap: 0, width: anime.track_width) {
-                                timeline_track(anime: anime)
-                            }
-                            Canvas(width: 16)
-                        }
-                    }
-                }
-                } else {
-                    Column(gap: 0, padding_x: 16) {
-                        season_note(app: app, anime: anime)
-                    }
-                }
-                // The other modules' sections, as the library's recently added.
-                Slot(id: home_sections)
-                Canvas(height: 24)
             }
         }
     }

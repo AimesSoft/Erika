@@ -127,7 +127,7 @@ pub fn player(
                                 id: ctx_minimize,
                                 label: tr! { "zh-Hans" => "收起播放器", "en" => "Minimize player" },
                                 icon: "chevron.down",
-                                enabled: (build.modules.anime && app.features.anime) || (build.modules.library && app.features.library) || (build.modules.downloads && app.features.downloads)
+                                enabled: (build.modules.anime && app.features.anime) || (build.modules.library && app.features.library) || (build.modules.downloads && app.features.downloads) || app.chat.enabled
                             ) => app.minimize()
                             MenuItem(id: ctx_close, label: tr! { "zh-Hans" => "停止播放", "en" => "Stop playback" }, icon: "xmark") => app.close_player()
                         }
@@ -507,7 +507,7 @@ pub fn player_tv_scene(
                 Shortcut(key: app.keys.back) => draft.enhancement_page.set("")
             } else if app.player.panel {
                 Shortcut(key: app.keys.back) => app.player_panel(false)
-            } else if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) {
+            } else if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
                 Shortcut(key: app.keys.back) => app.return_to_frame()
             } else {
                 Shortcut(key: app.keys.back) => app.minimize()
@@ -637,7 +637,7 @@ pub fn player_top_back_shortcut(app: erika::Client, #[session] draft: PlayerDraf
             Shortcut(key: app.keys.back) => draft.enhancement_page.set("")
         } else if app.player.panel {
             Shortcut(key: app.keys.back) => app.player_panel(false)
-        } else if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) {
+        } else if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
             Shortcut(key: app.keys.back) => app.return_to_frame()
         } else {
             Shortcut(key: app.keys.back) => app.minimize()
@@ -653,7 +653,7 @@ pub fn player_top_back_button(app: erika::Client, desktop: bool) -> impl View {
                 ControlGroup(height: 40) {
                     // With no sidebar to shrink into, the picture goes back into
                     // the empty frame (design 10.2).
-                    if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) {
+                    if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
                         IconButton(id: back_to_frame, icon: "chevron.left", font_size: 16, label: tr! { "zh-Hans" => "返回", "en" => "Back" }) => app.return_to_frame()
                     } else {
                         IconButton(id: back, icon: "chevron.left", font_size: 16, label: tr! { "zh-Hans" => "返回", "en" => "Back" }) => app.minimize()

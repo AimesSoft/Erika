@@ -1074,7 +1074,7 @@ pub fn settings_optional(app: erika::Client) -> impl View {
                     }
                     Column(gap: 1) {
                         Text(content: tr! { "zh-Hans" => "新番", "en" => "New Shows" }, style: body)
-                        Text(content: tr! { "zh-Hans" => "首页推荐、新番表", "en" => "Home and airing calendar" }, style: caption, emphasis: secondary)
+                        Text(content: tr! { "zh-Hans" => "今日更新、新番表", "en" => "Airing today and calendar" }, style: caption, emphasis: secondary)
                     }
                     Spacer
                     Switch(id: feature_anime, label: tr! { "zh-Hans" => "新番", "en" => "New Shows" }, checked: app.features.anime, style: switch, label_hidden: true) => app.set_module("anime", app.features.anime)

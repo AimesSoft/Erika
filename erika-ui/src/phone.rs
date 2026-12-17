@@ -4,7 +4,8 @@
 //! large title with grouped actions and settings, or the way back while
 //! a show's details are open.
 use crate::assistant::{assistant_chat, assistant_chat_props};
-use crate::pure::{phone_pure, phone_pure_props};
+use crate::home::{home_page, home_page_props};
+use crate::pure::{link_resolving, link_resolving_props, phone_pure, phone_pure_props, pure_link, pure_link_props};
 use crate::search::{search_results, search_results_props};
 use crate::settings::*;
 use crate::{AppWindows, ErikaDraft, MainPage, fold_side, fold_side_props};
@@ -99,10 +100,10 @@ pub fn phone_shell(
             phone_pure(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
         } else {
         Tabs(id: tabs, selection: draft.page) {
+            Tab(value: MainPage::Home, label: tr! { "zh-Hans" => "首页", "en" => "Home" }, icon: "house") {
+                phone_tab_content(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
+            }
             if (build.modules.anime && app.features.anime) {
-                Tab(value: MainPage::Home, label: tr! { "zh-Hans" => "首页", "en" => "Home" }, icon: "house") {
-                    phone_tab_content(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
-                }
                 Tab(value: MainPage::New, label: tr! { "zh-Hans" => "新番", "en" => "New" }, icon: "calendar") {
                     phone_tab_content(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
                 }
@@ -129,6 +130,11 @@ pub fn phone_shell(
             TabAccessory(shown: app.playing && !app.expanded) {
                 phone_mini_player(app: app)
             }
+        }
+        if app.link_prompt {
+            pure_link(app: app)
+        } else if app.link_resolving {
+            link_resolving(app: app)
         }
         }
         }
@@ -169,10 +175,12 @@ pub fn phone_tab_page(
 ) -> impl View {
     ui! {
         Stack(variant: phone_page, align: top_leading) {
-            if build.modules.anime && anime.opened != "" && !window.unfolded && ((build.modules.library && draft.page == MainPage::Library && anime.back == BackTo::Library) || (draft.page == MainPage::Search && anime.back == BackTo::Search)) {
+            if build.modules.anime && app.modules.anime && anime.opened != "" && !window.unfolded && ((build.modules.library && draft.page == MainPage::Library && anime.back == BackTo::Library) || (draft.page == MainPage::Search && anime.back == BackTo::Search)) {
                 Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
                     details(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
                 }
+            } else if draft.page == MainPage::Home {
+                home_page(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
             } else if draft.page == MainPage::Search {
                 phone_search(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
             } else {
@@ -309,7 +317,7 @@ pub fn phone_header(
     ui! {
         Column(gap: 0) {
         Canvas(height: 7)
-        if build.modules.anime && anime.opened != "" && !window.unfolded && ((draft.page == MainPage::Home && !anime.opened_from_schedule) || (draft.page == MainPage::New && anime.opened_from_schedule) || (build.modules.library && draft.page == MainPage::Library && anime.back == BackTo::Library) || (draft.page == MainPage::Search && anime.back == BackTo::Search)) {
+        if build.modules.anime && app.modules.anime && anime.opened != "" && !window.unfolded && ((draft.page == MainPage::Home && !anime.opened_from_schedule) || (draft.page == MainPage::New && anime.opened_from_schedule) || (build.modules.library && draft.page == MainPage::Library && anime.back == BackTo::Library) || (draft.page == MainPage::Search && anime.back == BackTo::Search)) {
             // The way back as iOS 26's own apps have it: the chevron on a
             // 44-point Liquid Glass circle, 16 from the edge, its label the
             // page it returns to.
@@ -324,7 +332,6 @@ pub fn phone_header(
         // The library draws its own header row, with its buttons.
         Row(gap: 10, padding_x: 16, height: 48, align: center) {
                 match draft.page {
-                    #[cfg(feature = "bern-module-anime")]
                     MainPage::Home => {
                         Text(content: tr! { "zh-Hans" => "首页", "en" => "Home" }, style: large_title)
                     }
@@ -347,7 +354,7 @@ pub fn phone_header(
                 }
                 Spacer
                 ControlGroup(label: tr! { "zh-Hans" => "页面操作", "en" => "Page actions" }, height: 44) {
-                    if build.modules.anime && draft.page == MainPage::Home {
+                    if draft.page == MainPage::Home {
                         IconButton(id: phone_open, icon: "plus", label: tr! { "zh-Hans" => "打开文件", "en" => "Open File" }, prominence: plain, pick: draft.file, files: "video") => app.open_file(draft.file)
                     }
                     phone_settings_button(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)

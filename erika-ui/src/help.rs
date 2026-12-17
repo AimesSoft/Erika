@@ -110,7 +110,7 @@ pub fn help_dialog(app: erika::Client) -> impl View {
                                 Row(gap: 0) {
                                     Column(gap: 3) {
                                         Text(content: tr! { "zh-Hans" => "新番", "en" => "New Shows" }, style: headline)
-                                        Text(content: tr! { "zh-Hans" => "首页列出最近在看的番剧，新番页按星期排出本季的放送。番剧详情里有简介、剧集与评论，可以标记看到第几集、打分。", "en" => "Home lists the shows you are watching, and New Shows lays out the season's broadcasts by weekday. A show's page has its story, episodes and comments, and lets you mark episodes and rate it." }, emphasis: secondary, lines: 4)
+                                        Text(content: tr! { "zh-Hans" => "首页展示今日更新，新番页按星期排出本季的放送。番剧详情里有简介、剧集与评论，可以标记看到第几集、打分。", "en" => "Home shows today's broadcasts, and New Shows lays out the season by weekday. A show's page has its story, episodes and comments, and lets you mark episodes and rate it." }, emphasis: secondary, lines: 4)
                                     }
                                     Spacer
                                 }

@@ -30,13 +30,6 @@ default = "zh-Hans"
 
 [[pages]]
 slot = "main"
-id = "home"
-label = { "zh-Hans" = "首页", "en" = "Home" }
-icon = "house"
-component = "home_page"
-
-[[pages]]
-slot = "main"
 id = "new"
 label = { "zh-Hans" = "新番", "en" = "New Shows" }
 icon = "calendar"
