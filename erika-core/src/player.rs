@@ -3,7 +3,115 @@
 //! episodes, and any media where no kernel runs, play on a simulated clock
 //! over their stills, without either.
 use super::*;
-use crate::kernel::{Playback, Track};
+use crate::kernel::{
+    KernelDanmakuTrack, Playback, PlaybackEngineConfig, SubtitleStylePayload, Track,
+};
+use std::io::Read;
+
+/// Maximum font file size read into memory for subtitle font fallback.
+const MAX_SUBTITLE_FONT_BYTES: u64 = 64 << 20;
+/// Maximum subtitle timing offset either way, in seconds.
+const SUBTITLE_DELAY_LIMIT: f64 = 600.0;
+
+pub(crate) enum ExportDone {
+    Gif(String, Result<(), String>),
+    Diagnostics(String, Result<String, String>),
+}
+
+/// Format a signed offset in seconds (`0.0s`, `+1.5s`, `-0.5s`).
+pub(crate) fn format_signed_seconds(seconds: f64) -> String {
+    let rounded = if seconds.is_finite() {
+        (seconds * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    if rounded.abs() < 0.05 {
+        "0.0s".into()
+    } else if rounded > 0.0 {
+        format!("+{rounded:.1}s")
+    } else {
+        format!("{rounded:.1}s")
+    }
+}
+
+fn valid_proxy_host(host: &str) -> bool {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+}
+
+/// Validate an explicit HTTP proxy setting matching `liberika::source::http::HttpProxy`:
+/// empty string clears the proxy; otherwise must be `http://host[:port]` with no
+/// credentials, path, query, or fragment. Error messages never echo the raw input.
+pub(crate) fn validate_http_proxy(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err("HTTP 代理格式无效：请以 http:// 开头，例如 http://127.0.0.1:7890".into());
+    };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return Err("仅支持 http:// 代理地址，例如 http://127.0.0.1:7890".into());
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.contains('@') {
+        return Err("HTTP 代理不支持携带用户名或密码认证".into());
+    }
+    if authority.contains(['/', '?', '#', '\\']) {
+        return Err("HTTP 代理地址不能包含路径、查询参数或片段".into());
+    }
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (inner, tail) = bracketed
+            .split_once(']')
+            .ok_or_else(|| "HTTP 代理主机地址无效".to_string())?;
+        let ip: std::net::Ipv6Addr = inner
+            .parse()
+            .map_err(|_| "HTTP 代理 IPv6 地址无效".to_string())?;
+        let port = match tail {
+            "" => None,
+            tail => Some(
+                tail.strip_prefix(':')
+                    .ok_or_else(|| "HTTP 代理主机地址无效".to_string())?,
+            ),
+        };
+        (format!("[{ip}]"), port)
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        if !valid_proxy_host(host) {
+            return Err("HTTP 代理主机名无效".into());
+        }
+        (host.to_ascii_lowercase(), port)
+    };
+    let port = match port {
+        None => 80u16,
+        Some(port)
+            if !port.is_empty()
+                && port.len() <= 5
+                && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            match port.parse::<u16>() {
+                Ok(port) if port > 0 => port,
+                _ => return Err("HTTP 代理端口号无效（需为 1–65535）".into()),
+            }
+        }
+        Some(_) => return Err("HTTP 代理端口号无效（需为 1–65535）".into()),
+    };
+    Ok(format!("http://{host}:{port}"))
+}
 
 /// How long pre-play danmaku loading waits before starting playback anyway.
 pub(super) const PRELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -51,10 +159,12 @@ fn sample_audio() -> Vec<MediaTrack> {
         MediaTrack {
             id: 1,
             name: "日本語 · FLAC 2.0".into(),
+            external: false,
         },
         MediaTrack {
             id: 2,
             name: "中文配音 · AAC 2.0".into(),
+            external: false,
         },
     ]
 }
@@ -123,6 +233,19 @@ pub fn initial() -> PlayerState {
         danmaku_density_shown: false,
         danmaku_density_color: PluginColor::Accent,
         loading: loading_initial(),
+        muted: false,
+        debug_hud: false,
+        subtitle_delay: 0.0,
+        subtitle_delay_text: "0.0s".into(),
+        subtitle_style: SubtitleStyleSettings::default(),
+        subtitle_now: String::new(),
+        container_info: String::new(),
+        diagnostics_summary: String::new(),
+        danmaku_tracks: Vec::new(),
+        has_danmaku_tracks: false,
+        exporting_gif: false,
+        gif_duration_seconds: 5,
+        gif_quality: GifQuality::Normal,
     };
     simulate_tracks(&mut player);
     player
@@ -144,6 +267,11 @@ fn clear_tracks(player: &mut PlayerState) {
     player.subtitle_track = -1;
     player.audio_track = -1;
     player.video_info.clear();
+    player.container_info.clear();
+    player.subtitle_now.clear();
+    player.diagnostics_summary.clear();
+    player.danmaku_tracks.clear();
+    player.has_danmaku_tracks = false;
     name_tracks(player);
 }
 
@@ -174,7 +302,7 @@ fn tracks_equal(current: &[MediaTrack], incoming: &[Track]) -> bool {
         && current
             .iter()
             .zip(incoming.iter())
-            .all(|(a, b)| a.id == b.id && a.name == b.name)
+            .all(|(a, b)| a.id == b.id && a.name == b.name && a.external == b.external)
 }
 
 fn media_tracks(tracks: &[Track]) -> Vec<MediaTrack> {
@@ -183,6 +311,34 @@ fn media_tracks(tracks: &[Track]) -> Vec<MediaTrack> {
         .map(|track| MediaTrack {
             id: track.id,
             name: track.name.clone(),
+            external: track.external,
+        })
+        .collect()
+}
+
+fn danmaku_tracks_equal(current: &[DanmakuTrackItem], incoming: &[KernelDanmakuTrack]) -> bool {
+    current.len() == incoming.len()
+        && current.iter().zip(incoming.iter()).all(|(a, b)| {
+            a.id == b.id
+                && a.name == b.name
+                && a.source == b.source
+                && a.enabled == b.enabled
+                && a.offset_seconds.to_bits() == b.offset_seconds.to_bits()
+                && a.count == b.count
+        })
+}
+
+fn danmaku_track_items(tracks: &[KernelDanmakuTrack]) -> Vec<DanmakuTrackItem> {
+    tracks
+        .iter()
+        .map(|track| DanmakuTrackItem {
+            id: track.id,
+            name: track.name.clone(),
+            source: track.source.clone(),
+            enabled: track.enabled,
+            offset_seconds: track.offset_seconds,
+            offset_text: format_signed_seconds(track.offset_seconds),
+            count: track.count,
         })
         .collect()
 }
@@ -555,6 +711,13 @@ impl ErikaEngine {
         self.state.player.panel = false;
         self.state.player.feedback = false;
         self.state.player.subtitle_file.clear();
+        self.state.player.subtitle_delay = 0.0;
+        self.state.player.subtitle_delay_text = "0.0s".into();
+        self.state.player.subtitle_now.clear();
+        self.state.player.container_info.clear();
+        self.state.player.diagnostics_summary.clear();
+        self.state.player.danmaku_tracks.clear();
+        self.state.player.has_danmaku_tracks = false;
         self.state.player.danmaku_source.clear();
         self.state.player.danmaku_count = 0;
         self.state.player.sending_danmaku = false;
@@ -654,13 +817,21 @@ impl ErikaEngine {
                 self.state.elapsed = start;
                 self.state.duration = 0.0;
                 clear_tracks(&mut self.state.player);
+                self.observed_kernel_muted = None;
+                self.observed_kernel_debug_hud = None;
                 kernel.set_hardware_decode(self.state.preferences.hardware_decode);
+                kernel.set_engine_config(&self.engine_config());
+                kernel.set_debug_hud(self.state.player.debug_hud);
+                kernel.set_muted(self.state.player.muted);
                 kernel.set_rate(self.rate());
                 kernel.set_subtitle_scale(subtitle_scale(self.state.player.subtitle_size));
                 kernel.set_subtitle_supersampling(self.state.player.subtitle_supersampling);
+                kernel.set_subtitle_delay(self.state.player.subtitle_delay);
+                kernel.set_subtitle_style(&self.subtitle_style_payload());
                 kernel.set_enhancement(self.resolve_upscaler_target());
                 kernel.set_filter(self.resolve_filter_target());
                 kernel.set_danmaku(&self.danmaku_config());
+                self.source_headers = headers.clone();
                 if let Err(reason) = kernel.open_with_headers(&source.url, start, headers) {
                     self.stop_transport();
                     self.state.paused = true;
@@ -756,10 +927,11 @@ impl ErikaEngine {
     /// and the time in it.
     pub(super) fn save_screenshot(&mut self) -> Result<(), CommandError> {
         let kernel = self.kernel().filter(|_| self.state.video);
+        let with_danmaku = self.state.preferences.screenshot_with_danmaku;
         if let Some(kernel) = &kernel
             && kernel.is_browser()
         {
-            kernel.capture(std::path::Path::new("Erika.png"), None);
+            kernel.capture_with_danmaku(std::path::Path::new("Erika.png"), None, with_danmaku);
             return Ok(());
         }
         let (Some(kernel), Some(home)) = (kernel, std::env::var_os("HOME")) else {
@@ -779,11 +951,12 @@ impl ErikaEngine {
             seconds / 60 % 60,
             seconds % 60
         );
-        kernel.capture(
+        kernel.capture_with_danmaku(
             &std::path::Path::new(&home)
                 .join("Pictures/Erika")
                 .join(&file),
             None,
+            with_danmaku,
         );
         Ok(())
     }
@@ -806,6 +979,9 @@ impl ErikaEngine {
         }
         self.state.video = false;
         self.source = None;
+        self.source_headers.clear();
+        self.observed_kernel_muted = None;
+        self.observed_kernel_debug_hud = None;
         self.state.player.enhancement_status = crate::enhance::default_status();
         self.state.player.filter_status = crate::enhance::default_status();
         self.refresh_progress_strip();
@@ -983,6 +1159,7 @@ impl ErikaEngine {
 
     pub(super) fn tick_player(&mut self) {
         self.take_kernel_results();
+        self.take_export_results();
         if self
             .pending_playback
             .as_ref()
@@ -1133,6 +1310,33 @@ impl ErikaEngine {
         if player.video_info != playback.video {
             player.video_info = playback.video;
         }
+        if player.container_info != playback.container {
+            player.container_info = playback.container;
+        }
+        if !playback.diagnostics_summary.is_empty()
+            && player.diagnostics_summary != playback.diagnostics_summary
+        {
+            player.diagnostics_summary = playback.diagnostics_summary;
+        }
+        if player.subtitle_now != playback.subtitle_now {
+            player.subtitle_now = playback.subtitle_now;
+        }
+        if !danmaku_tracks_equal(&player.danmaku_tracks, &playback.danmaku_tracks) {
+            player.danmaku_tracks = danmaku_track_items(&playback.danmaku_tracks);
+            player.has_danmaku_tracks = !player.danmaku_tracks.is_empty();
+        }
+        if let Some(prev) = self.observed_kernel_muted {
+            if prev != playback.muted && player.muted != playback.muted {
+                player.muted = playback.muted;
+            }
+        }
+        self.observed_kernel_muted = Some(playback.muted);
+        if let Some(prev) = self.observed_kernel_debug_hud {
+            if prev != playback.debug_hud && player.debug_hud != playback.debug_hud {
+                player.debug_hud = playback.debug_hud;
+            }
+        }
+        self.observed_kernel_debug_hud = Some(playback.debug_hud);
         crate::enhance::sync_status(&mut player.enhancement_status, &playback.upscaler_status);
         crate::enhance::sync_status(&mut player.filter_status, &playback.filter_status);
         if tracks_changed {
@@ -1259,6 +1463,497 @@ impl ErikaEngine {
             Some(&value.clamp(0.0, 1.0).to_string()),
         );
         Ok(())
+    }
+
+    pub(crate) fn engine_config(&self) -> PlaybackEngineConfig {
+        let prefs = &self.state.preferences;
+        let gpu_adapter_luid = prefs.gpu_adapter.trim().parse::<u64>().unwrap_or(0);
+        let http_proxy = (!prefs.http_proxy.trim().is_empty()).then(|| prefs.http_proxy.clone());
+        let http_read_ahead_bytes = (prefs.http_read_ahead_mb > 0)
+            .then(|| (prefs.http_read_ahead_mb as u64).saturating_mul(1024 * 1024));
+        let http_back_buffer_bytes = (prefs.http_back_buffer_mb > 0)
+            .then(|| (prefs.http_back_buffer_mb as u64).saturating_mul(1024 * 1024));
+        PlaybackEngineConfig {
+            hdr_output: prefs.hdr_output.clone(),
+            decode_backend: prefs.decode_backend.clone(),
+            renderer_backend: prefs.renderer_backend.clone(),
+            video_alpha_packed: prefs.video_alpha_packed,
+            gpu_adapter_luid,
+            http_proxy,
+            http_read_ahead_bytes,
+            http_back_buffer_bytes,
+        }
+    }
+
+    pub(crate) fn apply_engine_config(&self) {
+        if let Some(kernel) = self.kernel.as_ref() {
+            kernel.set_engine_config(&self.engine_config());
+        }
+    }
+
+    pub(crate) fn refresh_gpu_adapters(&mut self) {
+        let Some(kernel) = self.kernel.as_ref() else {
+            return;
+        };
+        let raw = kernel.gpu_adapters();
+        if raw.is_empty() {
+            self.state.preferences.gpu_adapters.clear();
+            self.state.preferences.has_gpu_adapters = false;
+            return;
+        }
+        let mut options = Vec::with_capacity(raw.len() + 1);
+        if !raw.iter().any(|(id, _)| id == "0") {
+            options.push(GpuAdapterOption {
+                id: "0".into(),
+                name: "系统默认".into(),
+            });
+        }
+        for (id, name) in raw {
+            options.push(GpuAdapterOption { id, name });
+        }
+        self.state.preferences.has_gpu_adapters = !options.is_empty();
+        self.state.preferences.gpu_adapters = options;
+    }
+
+    pub(crate) fn subtitle_style_payload(&self) -> SubtitleStylePayload {
+        let style = &self.state.player.subtitle_style;
+        SubtitleStylePayload {
+            color: style.color.clone(),
+            outline_width: style.outline_width,
+            shadow_depth: style.shadow_depth,
+            alignment: style.alignment.clone(),
+            margin_vertical: style.margin_vertical.round() as i64,
+            bold: style.bold,
+            font_family: style.font_family.clone(),
+            font_file: style.font_file.clone(),
+            override_ass: style.override_ass,
+            font_bytes: self.subtitle_font_bytes.clone(),
+        }
+    }
+
+    pub(crate) fn apply_subtitle_style(&self) {
+        if let Some(kernel) = self.kernel() {
+            kernel.set_subtitle_style(&self.subtitle_style_payload());
+        }
+    }
+
+    pub(super) fn set_muted_state(&mut self, muted: bool) {
+        self.state.player.muted = muted;
+        self.db.set_setting(
+            "player.muted",
+            Some(if muted { "true" } else { "false" }),
+        );
+        if self.state.video
+            && let Some(kernel) = self.kernel()
+        {
+            kernel.set_muted(muted);
+        }
+    }
+
+    pub(super) fn set_debug_hud_state(&mut self, enabled: bool) {
+        self.state.player.debug_hud = enabled;
+        if let Some(kernel) = self.kernel() {
+            kernel.set_debug_hud(enabled);
+        }
+    }
+
+    pub(super) fn set_hdr_output_mode(&mut self, mode: HdrOutputMode) {
+        self.db
+            .set_setting("playback.hdr_output", Some(&format!("{mode:?}")));
+        self.state.preferences.hdr_output = mode;
+        self.apply_engine_config();
+    }
+
+    pub(super) fn set_decode_backend_mode(&mut self, backend: DecodeBackend) {
+        self.db
+            .set_setting("playback.decode_backend", Some(&format!("{backend:?}")));
+        self.state.preferences.decode_backend = backend;
+        self.apply_engine_config();
+    }
+
+    pub(super) fn set_renderer_backend_mode(&mut self, backend: RendererBackend) {
+        self.db
+            .set_setting("playback.renderer_backend", Some(&format!("{backend:?}")));
+        self.state.preferences.renderer_backend = backend;
+        self.apply_engine_config();
+    }
+
+    pub(super) fn set_gpu_adapter_id(&mut self, adapter_id: String) -> Result<(), CommandError> {
+        let trimmed = adapter_id.trim();
+        let normalized = if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed
+                .parse::<u64>()
+                .map_err(|_| CommandError::new("invalid_adapter", "显卡标识格式无效"))?
+                .to_string()
+        };
+        self.state.preferences.gpu_adapter = normalized.clone();
+        self.db.set_setting(
+            "playback.gpu_adapter",
+            (normalized != "0").then_some(normalized.as_str()),
+        );
+        self.apply_engine_config();
+        Ok(())
+    }
+
+    pub(super) fn set_http_proxy_url(&mut self, proxy: String) -> Result<(), CommandError> {
+        let normalized = validate_http_proxy(&proxy)
+            .map_err(|message| CommandError::new("invalid_proxy", message))?;
+        self.state.preferences.http_proxy = normalized.clone();
+        self.db.set_setting(
+            "network.http_proxy",
+            (!normalized.is_empty()).then_some(normalized.as_str()),
+        );
+        self.apply_engine_config();
+        if normalized.is_empty() {
+            self.notify(Notice::HttpProxyCleared);
+        } else {
+            self.notify(Notice::HttpProxyUpdated);
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_http_buffer_sizes(&mut self, read_ahead_mb: i64, back_buffer_mb: i64) {
+        let read_ahead_mb = read_ahead_mb.clamp(0, 256);
+        let back_buffer_mb = back_buffer_mb.clamp(0, 512);
+        self.state.preferences.http_read_ahead_mb = read_ahead_mb;
+        self.state.preferences.http_back_buffer_mb = back_buffer_mb;
+        self.db.set_setting(
+            "network.http_read_ahead_mb",
+            (read_ahead_mb > 0).then_some(&read_ahead_mb.to_string()),
+        );
+        self.db.set_setting(
+            "network.http_back_buffer_mb",
+            (back_buffer_mb > 0).then_some(&back_buffer_mb.to_string()),
+        );
+        self.apply_engine_config();
+    }
+
+    pub(super) fn set_subtitle_delay_seconds(&mut self, seconds: f64) -> Result<(), CommandError> {
+        if !seconds.is_finite() {
+            return Err(CommandError::new("invalid_value", "value must be finite"));
+        }
+        let clamped = ((seconds * 10.0).round() / 10.0).clamp(-SUBTITLE_DELAY_LIMIT, SUBTITLE_DELAY_LIMIT);
+        self.state.player.subtitle_delay = clamped;
+        self.state.player.subtitle_delay_text = format_signed_seconds(clamped);
+        if self.state.video
+            && let Some(kernel) = self.kernel()
+        {
+            kernel.set_subtitle_delay(clamped);
+        }
+        Ok(())
+    }
+
+    pub(super) fn shift_subtitle_delay_seconds(&mut self, seconds: f64) -> Result<(), CommandError> {
+        if !seconds.is_finite() {
+            return Err(CommandError::new("invalid_value", "value must be finite"));
+        }
+        let next = self.state.player.subtitle_delay + seconds;
+        self.set_subtitle_delay_seconds(next)
+    }
+
+    pub(super) fn remove_external_subtitle(&mut self, id: i64) -> Result<(), CommandError> {
+        let track = self
+            .state
+            .player
+            .subtitle_tracks
+            .iter()
+            .find(|track| track.id == id)
+            .cloned()
+            .ok_or_else(|| {
+                CommandError::new("no_such_track", "the media has no such subtitle track")
+            })?;
+        if !track.external {
+            return Err(CommandError::new(
+                "cannot_remove_track",
+                "内封字幕轨无法移除",
+            ));
+        }
+        if self.state.video
+            && let Some(kernel) = self.kernel()
+        {
+            kernel
+                .remove_subtitle(id)
+                .map_err(|reason| CommandError::new("cannot_remove_track", reason))?;
+        }
+        self.state
+            .player
+            .subtitle_tracks
+            .retain(|track| track.id != id);
+        if self.state.player.subtitle_track == id {
+            self.state.player.subtitle_track = -1;
+        }
+        name_tracks(&mut self.state.player);
+        self.notify(Notice::SubtitleRemoved);
+        Ok(())
+    }
+
+    pub(super) fn set_subtitle_style_color(&mut self, color: SubtitleColor) {
+        self.db
+            .set_setting("subtitle.color", Some(&format!("{color:?}")));
+        self.state.player.subtitle_style.color = color;
+        self.apply_subtitle_style();
+    }
+
+    pub(super) fn set_subtitle_style_alignment(&mut self, alignment: SubtitleAlignment) {
+        self.db
+            .set_setting("subtitle.alignment", Some(&format!("{alignment:?}")));
+        self.state.player.subtitle_style.alignment = alignment;
+        self.apply_subtitle_style();
+    }
+
+    pub(super) fn subtitle_style_number(
+        &mut self,
+        key: &str,
+        value: f64,
+    ) -> Result<(), CommandError> {
+        if !value.is_finite() {
+            return Err(CommandError::new("invalid_value", "value must be finite"));
+        }
+        let style = &mut self.state.player.subtitle_style;
+        let persisted = match key {
+            "outline_width" => {
+                style.outline_width = value.clamp(0.0, 10.0);
+                style.outline_width.to_string()
+            }
+            "shadow_depth" => {
+                style.shadow_depth = value.clamp(0.0, 10.0);
+                style.shadow_depth.to_string()
+            }
+            "margin_vertical" => {
+                style.margin_vertical = value.round().clamp(0.0, 400.0);
+                (style.margin_vertical as i64).to_string()
+            }
+            _ => {
+                return Err(CommandError::new(
+                    "unknown_subtitle_option",
+                    "unknown subtitle option",
+                ));
+            }
+        };
+        self.db
+            .set_setting(&format!("subtitle.{key}"), Some(&persisted));
+        self.apply_subtitle_style();
+        Ok(())
+    }
+
+    pub(super) fn subtitle_style_switch(
+        &mut self,
+        key: &str,
+        value: bool,
+    ) -> Result<(), CommandError> {
+        let style = &mut self.state.player.subtitle_style;
+        match key {
+            "bold" => style.bold = value,
+            "override_ass" => style.override_ass = value,
+            _ => {
+                return Err(CommandError::new(
+                    "unknown_subtitle_option",
+                    "unknown subtitle option",
+                ));
+            }
+        }
+        self.db.set_setting(
+            &format!("subtitle.{key}"),
+            Some(if value { "true" } else { "false" }),
+        );
+        self.apply_subtitle_style();
+        Ok(())
+    }
+
+    pub(super) fn set_subtitle_font_family(&mut self, family: String) {
+        let family = family.trim().to_string();
+        self.state.player.subtitle_style.font_family = family.clone();
+        self.db.set_setting(
+            "subtitle.font_family",
+            (!family.is_empty()).then_some(family.as_str()),
+        );
+        self.apply_subtitle_style();
+    }
+
+    pub(super) fn attach_subtitle_font_file(
+        &mut self,
+        source: &MediaSource,
+    ) -> Result<(), CommandError> {
+        let file_name = self.source_name(source);
+        if let Some(path) = bern::files::file_path(&source.url) {
+            if let Some(kernel) = self.kernel() {
+                if let Err(reason) = kernel.register_subtitle_font_file(&path)
+                    && reason != "unsupported"
+                {
+                    return Err(CommandError::new("subtitle_font_failed", reason));
+                }
+            }
+            let path_str = path.to_string_lossy().into_owned();
+            self.subtitle_font_bytes = None;
+            self.state.player.subtitle_style.font_file = path_str.clone();
+            self.db
+                .set_setting("subtitle.font_file", Some(&path_str));
+        } else {
+            let file = source
+                .open()
+                .map_err(|error| CommandError::new("subtitle_font_failed", error.message))?;
+            let mut bytes = Vec::new();
+            file.take(MAX_SUBTITLE_FONT_BYTES)
+                .read_to_end(&mut bytes)
+                .map_err(|error| CommandError::new("subtitle_font_failed", error.to_string()))?;
+            if bytes.is_empty() {
+                return Err(CommandError::new("subtitle_font_failed", "字体文件为空"));
+            }
+            self.subtitle_font_bytes = Some(bytes);
+            self.state.player.subtitle_style.font_file = file_name.clone();
+            self.db
+                .set_setting("subtitle.font_file", Some(&file_name));
+        }
+        self.apply_subtitle_style();
+        self.notify(Notice::SubtitleFontLoaded { file: file_name });
+        Ok(())
+    }
+
+    pub(super) fn clear_subtitle_custom_font(&mut self) {
+        self.subtitle_font_bytes = None;
+        self.state.player.subtitle_style.font_family.clear();
+        self.state.player.subtitle_style.font_file.clear();
+        self.db.set_setting("subtitle.font_family", None);
+        self.db.set_setting("subtitle.font_file", None);
+        if let Some(kernel) = self.kernel() {
+            kernel.clear_subtitle_fonts();
+        }
+        self.apply_subtitle_style();
+        self.notify(Notice::SubtitleFontsCleared);
+    }
+
+    pub(super) fn set_gif_duration_seconds(&mut self, seconds: i64) {
+        let seconds = seconds.clamp(1, 30);
+        self.state.player.gif_duration_seconds = seconds;
+        self.db
+            .set_setting("player.gif_duration_seconds", Some(&seconds.to_string()));
+    }
+
+    pub(super) fn set_gif_quality_mode(&mut self, quality: GifQuality) {
+        self.state.player.gif_quality = quality.clone();
+        self.db
+            .set_setting("player.gif_quality", Some(&format!("{quality:?}")));
+    }
+
+    fn export_dir_and_title(&self) -> (std::path::PathBuf, String) {
+        let title: String = self
+            .state
+            .title
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let title = if title.trim().is_empty() {
+            "Erika".to_string()
+        } else {
+            title
+        };
+        let dir = std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join("Pictures/Erika"))
+            .or_else(|| bern::storage::cache_dir().map(|dir| dir.join("exports")))
+            .unwrap_or_else(std::env::temp_dir);
+        (dir, title)
+    }
+
+    pub(super) fn start_export_gif(&mut self) -> Result<(), CommandError> {
+        self.require_playing()?;
+        if self.state.player.exporting_gif {
+            return Err(CommandError::new("busy", "正在导出 GIF，请稍候"));
+        }
+        let Some(kernel) = self.kernel().filter(|_| self.state.video) else {
+            return Err(CommandError::new("no_video", "当前没有可导出的视频画面"));
+        };
+        let start = self.state.elapsed.max(0.0);
+        let span = self.state.player.gif_duration_seconds.clamp(1, 30) as f64;
+        let end = if self.state.duration > 0.0 {
+            (start + span).min(self.state.duration)
+        } else {
+            start + span
+        };
+        if end <= start + 0.1 {
+            return Err(CommandError::new(
+                "invalid_range",
+                "当前播放位置接近结尾，无法导出 GIF",
+            ));
+        }
+        let seconds = start as u64;
+        let (dir, title) = self.export_dir_and_title();
+        let file = format!(
+            "{title} {:02}-{:02}-{:02}.gif",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        );
+        let output_path = if kernel.is_browser() {
+            std::path::PathBuf::from(&file)
+        } else {
+            let _ = std::fs::create_dir_all(&dir);
+            dir.join(&file)
+        };
+        let high_quality = self.state.player.gif_quality == GifQuality::High;
+        self.state.player.exporting_gif = true;
+        self.notify(Notice::GifExportStarted);
+        in_background(&self.export_inbox, move || {
+            let result = kernel.export_gif(output_path, start, end, high_quality);
+            vec![ExportDone::Gif(file, result)]
+        });
+        Ok(())
+    }
+
+    pub(super) fn start_export_diagnostics(&mut self) -> Result<(), CommandError> {
+        let Some(kernel) = self.kernel().or_else(|| self.kernel.clone()) else {
+            return Err(CommandError::new("no_kernel", "播放内核不可用"));
+        };
+        let (dir, _) = self.export_dir_and_title();
+        let file = format!("erika-diagnostics-{}.json", erika_store::now());
+        let output_path = if kernel.is_browser() {
+            std::path::PathBuf::from(&file)
+        } else {
+            let _ = std::fs::create_dir_all(&dir);
+            dir.join(&file)
+        };
+        in_background(&self.export_inbox, move || {
+            let result = kernel.export_diagnostics(output_path);
+            vec![ExportDone::Diagnostics(file, result)]
+        });
+        Ok(())
+    }
+
+    pub(super) fn take_export_results(&mut self) {
+        let done: Vec<ExportDone> = {
+            let mut inbox = self
+                .export_inbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *inbox)
+        };
+        for item in done {
+            match item {
+                ExportDone::Gif(file, result) => {
+                    self.state.player.exporting_gif = false;
+                    match result {
+                        Ok(()) => self.notify(Notice::GifExported { file }),
+                        Err(reason) => self.notify(Notice::OperationFailed { reason }),
+                    }
+                }
+                ExportDone::Diagnostics(file, result) => match result {
+                    Ok(summary) => {
+                        if !summary.is_empty() {
+                            self.state.player.diagnostics_summary = summary;
+                        }
+                        self.notify(Notice::DiagnosticsExported { file });
+                    }
+                    Err(reason) => self.notify(Notice::OperationFailed { reason }),
+                },
+            }
+        }
     }
 }
 
@@ -1628,11 +2323,13 @@ pub(crate) mod tests {
             subtitle_tracks: vec![Track {
                 id: 3,
                 name: "简体中文 · ASS".into(),
+                external: false,
             }],
             subtitle_track: Some(3),
             audio_tracks: vec![Track {
                 id: 1,
                 name: "JPN · OPUS".into(),
+                external: false,
             }],
             audio_track: Some(1),
             video: "HEVC · 1080p".into(),
@@ -3170,11 +3867,13 @@ pub(crate) mod tests {
             subtitle_tracks: vec![Track {
                 id: 1,
                 name: "简中".into(),
+                external: false,
             }],
             subtitle_track: Some(1),
             audio_tracks: vec![Track {
                 id: 2,
                 name: "JPN".into(),
+                external: false,
             }],
             audio_track: Some(2),
             video: "HEVC · 1080p".into(),
@@ -3211,5 +3910,194 @@ pub(crate) mod tests {
         assert!(dirty.contains(&F::PLAYER));
         assert_eq!(e.state.player.subtitle_track, -1);
         assert_eq!(e.state.player.subtitle_name, "");
+    }
+
+    #[test]
+    fn http_proxy_validation_matches_liberika_rules_and_never_echoes_secrets() {
+        assert_eq!(validate_http_proxy("").unwrap(), "");
+        assert_eq!(validate_http_proxy("   ").unwrap(), "");
+        assert_eq!(
+            validate_http_proxy("  HTTP://Proxy.Local:7890/ ").unwrap(),
+            "http://proxy.local:7890"
+        );
+        assert_eq!(
+            validate_http_proxy("http://127.0.0.1").unwrap(),
+            "http://127.0.0.1:80"
+        );
+        assert_eq!(
+            validate_http_proxy("http://[::1]:8080").unwrap(),
+            "http://[::1]:8080"
+        );
+        for bad in [
+            "https://proxy.local:443",
+            "socks5://user:s3cret@127.0.0.1:1080",
+            "http://user:s3cret@proxy.local:8080",
+            "http://proxy.local:8080/path",
+            "http://proxy.local:8080?a=1",
+            "http://proxy.local:0",
+            "http://proxy.local:99999",
+            "proxy.local:8080",
+        ] {
+            let err = validate_http_proxy(bad).unwrap_err();
+            assert!(!err.contains("s3cret"), "error leaked secret: {err}");
+        }
+    }
+
+    #[test]
+    fn engine_subtitle_danmaku_and_export_commands_persist_and_validate() {
+        let (mut e, kernel) = with_kernel();
+        e.set_hdr_output(HdrOutputMode::Sdr).unwrap();
+        e.set_decode_backend(DecodeBackend::Cuda).unwrap();
+        e.set_renderer_backend(RendererBackend::Wgpu).unwrap();
+        e.set_gpu_adapter("123456".into()).unwrap();
+        assert!(e.set_gpu_adapter("not-a-luid".into()).is_err());
+        e.set_http_proxy("http://127.0.0.1:7890/".into()).unwrap();
+        assert_eq!(e.state.preferences.http_proxy, "http://127.0.0.1:7890");
+        assert_eq!(e.state.notice, Some(Notice::HttpProxyUpdated));
+        assert_eq!(
+            e.set_http_proxy("http://user:pw@127.0.0.1:7890".into())
+                .unwrap_err()
+                .code,
+            "invalid_proxy"
+        );
+        e.set_http_buffers(4, 32).unwrap();
+        e.set_preference("video_alpha_packed".into(), true).unwrap();
+        e.set_preference("screenshot_with_danmaku".into(), true)
+            .unwrap();
+
+        let cfg = e.engine_config();
+        assert_eq!(cfg.hdr_output, HdrOutputMode::Sdr);
+        assert_eq!(cfg.decode_backend, DecodeBackend::Cuda);
+        assert_eq!(cfg.renderer_backend, RendererBackend::Wgpu);
+        assert!(cfg.video_alpha_packed);
+        assert_eq!(cfg.gpu_adapter_luid, 123456);
+        assert_eq!(cfg.http_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(cfg.http_read_ahead_bytes, Some(4 * 1024 * 1024));
+        assert_eq!(cfg.http_back_buffer_bytes, Some(32 * 1024 * 1024));
+
+        e.toggle_mute().unwrap();
+        assert!(e.state.player.muted);
+        e.toggle_debug_hud().unwrap();
+        assert!(e.state.player.debug_hud);
+
+        e.set_subtitle_color(SubtitleColor::Yellow).unwrap();
+        e.set_subtitle_alignment(SubtitleAlignment::Top).unwrap();
+        e.set_subtitle_style_number("outline_width".into(), 3.5)
+            .unwrap();
+        e.set_subtitle_style_number("shadow_depth".into(), 1.5)
+            .unwrap();
+        e.set_subtitle_style_number("margin_vertical".into(), 80.0)
+            .unwrap();
+        e.set_subtitle_style_switch("bold".into(), true).unwrap();
+        e.set_subtitle_style_switch("override_ass".into(), true)
+            .unwrap();
+        e.set_subtitle_font("Noto Sans CJK SC".into()).unwrap();
+        e.shift_subtitle_delay(1.5).unwrap();
+        assert_eq!(e.state.player.subtitle_delay, 1.5);
+        assert_eq!(e.state.player.subtitle_delay_text, "+1.5s");
+
+        e.set_danmaku_shadow_style(DanmakuShadowStyle::Soft)
+            .unwrap();
+        e.set_danmaku_number("outline_width".into(), 2.5).unwrap();
+        e.set_danmaku_number("shadow_offset".into(), 2.0).unwrap();
+        e.set_danmaku_number("track_gap_ratio".into(), 0.25)
+            .unwrap();
+        e.set_danmaku_switch("allow_stacking".into(), true).unwrap();
+        e.set_danmaku_switch("allow_scroll_overwrite".into(), true)
+            .unwrap();
+        e.set_danmaku_limits(120, 8).unwrap();
+        e.set_danmaku_font("PingFang SC".into()).unwrap();
+        e.add_danmaku_block_word("剧透".into()).unwrap();
+        assert!(e.state.danmaku_settings.has_block_words);
+        assert_eq!(e.danmaku_config().max_quantity, Some(120));
+        assert_eq!(e.danmaku_config().max_lines_per_mode, Some(8));
+        assert!(e.danmaku_config().block_words.contains(&"剧透".to_string()));
+
+        e.set_gif_duration(8).unwrap();
+        e.set_gif_quality(GifQuality::High).unwrap();
+
+        // Reset in-memory state and verify persistence restores every new field.
+        e.state.preferences = settings::default_preferences();
+        e.state.danmaku_settings = danmaku::initial();
+        e.state.player = initial();
+        e.restore_playback_preferences();
+        assert_eq!(e.state.preferences.hdr_output, HdrOutputMode::Sdr);
+        assert_eq!(e.state.preferences.decode_backend, DecodeBackend::Cuda);
+        assert_eq!(e.state.preferences.renderer_backend, RendererBackend::Wgpu);
+        assert_eq!(e.state.preferences.gpu_adapter, "123456");
+        assert_eq!(e.state.preferences.http_proxy, "http://127.0.0.1:7890");
+        assert_eq!(e.state.preferences.http_read_ahead_mb, 4);
+        assert_eq!(e.state.preferences.http_back_buffer_mb, 32);
+        assert!(e.state.preferences.video_alpha_packed);
+        assert!(e.state.preferences.screenshot_with_danmaku);
+        assert!(e.state.player.muted);
+        assert_eq!(e.state.player.gif_duration_seconds, 8);
+        assert_eq!(e.state.player.gif_quality, GifQuality::High);
+        assert_eq!(e.state.player.subtitle_style.color, SubtitleColor::Yellow);
+        assert_eq!(
+            e.state.player.subtitle_style.alignment,
+            SubtitleAlignment::Top
+        );
+        assert_eq!(e.state.player.subtitle_style.outline_width, 3.5);
+        assert_eq!(e.state.player.subtitle_style.shadow_depth, 1.5);
+        assert_eq!(e.state.player.subtitle_style.margin_vertical, 80.0);
+        assert!(e.state.player.subtitle_style.bold);
+        assert!(e.state.player.subtitle_style.override_ass);
+        assert_eq!(e.state.player.subtitle_style.font_family, "Noto Sans CJK SC");
+        assert_eq!(
+            e.state.danmaku_settings.shadow_style,
+            DanmakuShadowStyle::Soft
+        );
+        assert_eq!(e.state.danmaku_settings.outline_width, 2.5);
+        assert_eq!(e.state.danmaku_settings.shadow_offset, 2.0);
+        assert_eq!(e.state.danmaku_settings.track_gap_ratio, 0.25);
+        assert!(e.state.danmaku_settings.allow_stacking);
+        assert!(e.state.danmaku_settings.allow_scroll_overwrite);
+        assert_eq!(e.state.danmaku_settings.max_quantity, 120);
+        assert_eq!(e.state.danmaku_settings.max_lines_per_mode, 8);
+        assert_eq!(e.state.danmaku_settings.font_family, "PingFang SC");
+        assert_eq!(
+            e.state
+                .danmaku_settings
+                .block_words
+                .iter()
+                .map(|w| w.word.as_str())
+                .collect::<Vec<_>>(),
+            vec!["剧透"]
+        );
+
+        // External subtitle removal guard: embedded tracks cannot be removed.
+        e.open_file(MediaSource::new("file:///Videos/sub.mkv"))
+            .unwrap();
+        *kernel.playback.lock().unwrap() = Playback {
+            loaded: true,
+            playing: true,
+            position: 10.0,
+            duration: Some(120.0),
+            subtitle_tracks: vec![
+                Track {
+                    id: 1,
+                    name: "内封".into(),
+                    external: false,
+                },
+                Track {
+                    id: 1000,
+                    name: "外挂.ass".into(),
+                    external: true,
+                },
+            ],
+            subtitle_track: Some(1000),
+            ..Playback::default()
+        };
+        e.player_tick().unwrap();
+        assert_eq!(
+            e.remove_subtitle_track(1).unwrap_err().code,
+            "cannot_remove_track"
+        );
+        // FakeKernel default remove_subtitle returns Err("unsupported")
+        assert_eq!(
+            e.remove_subtitle_track(1000).unwrap_err().code,
+            "cannot_remove_track"
+        );
     }
 }

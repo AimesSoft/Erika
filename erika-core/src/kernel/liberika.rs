@@ -8,8 +8,9 @@
 //! it, and reports what it sees to the hub and to the engine.
 
 use super::{
-    Chapter, DanmakuConfig, FilterTarget, Kernel, KernelShaderStatus, KernelUpscalerCapabilities,
-    KernelUpscalerDescriptor, Operation, OperationResult, PLAYER, Playback, Track, UpscalerTarget,
+    Chapter, DanmakuConfig, FilterTarget, Kernel, KernelDanmakuTrack, KernelShaderStatus,
+    KernelUpscalerCapabilities, KernelUpscalerDescriptor, Operation, OperationResult, PLAYER,
+    Playback, PlaybackEngineConfig, SubtitleStylePayload, Track, UpscalerTarget,
 };
 use bern::media::kernel::{
     self as bern_kernel, ExecOp, ExecRequest, FrameTiming, KernelHub, MediaCapabilities,
@@ -19,21 +20,37 @@ use bern::media::kernel::{
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use bern::media::kernel::{FrameSink, VideoFrame};
 use bern::{CommandError, Value};
+use erika_protocol::erika::{
+    DanmakuShadowStyle as ProtoDanmakuShadowStyle, DecodeBackend, HdrOutputMode, RendererBackend,
+    SubtitleAlignment, SubtitleColor,
+};
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 use liberika::MetalSurfaceHandle;
 use liberika::core::LumaUpscalerBackendStatus;
 use liberika::danmaku::{
-    DanmakuColor, DanmakuItem, DanmakuLayoutConfig, DanmakuMode, DanmakuTimeline,
-    DanmakuTrackSource,
+    DanmakuColor, DanmakuItem, DanmakuLayoutConfig, DanmakuMode, DanmakuShadowStyle,
+    DanmakuTimeline, DanmakuTrackSource,
 };
+use liberika::diagnostics::{DIAGNOSTICS_SCHEMA, LogQuery, export_logs};
+use liberika::export::{ExportError, GifExportOptions, GifExportQuality, export_gif};
+use liberika::ffmpeg::DecoderBackend;
+use liberika::playback::VideoDecodePreference;
 use liberika::presenter::{PresenterConfig, PresenterRuntime};
+use liberika::renderer::metal::VideoAlphaMode;
+use liberika::renderer::output::{ActiveOutputEncoding, OutputMode};
 use liberika::renderer::pipeline::{LumaUpscalerMode, UpscalerCapabilities};
 use liberika::renderer::post_process::{PostProcessRuntimeInfo, PostProcessStatus};
+use liberika::subtitle::{
+    DEFAULT_SUBTITLE_PRIMARY_COLOR_RGBA, SUBTITLE_OVERRIDE_ALIGNMENT, SUBTITLE_OVERRIDE_ATTRIBUTES,
+    SUBTITLE_OVERRIDE_BORDER, SUBTITLE_OVERRIDE_COLORS, SUBTITLE_OVERRIDE_FONT_NAME,
+    SUBTITLE_OVERRIDE_FONT_SIZE_FIELDS, SUBTITLE_OVERRIDE_MARGINS, SubtitleStyleConfig,
+};
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use liberika::{FlutterTextureHandle, FlutterTextureKind};
 use liberika::{
-    MediaRequest, PlatformSurface, PlayerError, PlayerEvent, PlayerState, TrackInfo, TrackKind,
-    TrackSelection,
+    ContainerInfo, MediaRequest, PlatformSurface, PlayerError, PlayerEvent, PlayerState,
+    RendererBackendPreference, TrackInfo, TrackKind, TrackSelection, TrackSource,
+    VideoDecoderEvent,
 };
 #[cfg(target_os = "windows")]
 use liberika::{SurfaceOutputCapabilities, WgpuSurfaceHandle, WgpuSurfaceKind};
@@ -48,6 +65,10 @@ use std::time::{Duration, Instant};
 
 /// How often a player reports its position while nothing else changes.
 const REPORT_EVERY: Duration = Duration::from_millis(100);
+/// How often runtime diagnostics summaries are refreshed.
+const DIAGNOSTICS_EVERY: Duration = Duration::from_millis(500);
+/// Maximum subtitle font file size read into memory.
+const MAX_SUBTITLE_FONT_BYTES: u64 = 64 << 20;
 /// How often a player no view shows pumps its audio.
 const AUDIO_EVERY: Duration = Duration::from_millis(10);
 /// Display frames after which a paused player whose picture stopped
@@ -162,23 +183,46 @@ enum Message {
     },
     Frame,
     Set(Setting),
+    RemoveSubtitle {
+        id: i64,
+        done: Sender<Result<(), String>>,
+    },
+    RegisterSubtitleFont {
+        bytes: Vec<u8>,
+        done: Sender<Result<(), String>>,
+    },
+    GifExportContext {
+        done: Sender<Option<(MediaRequest, (u32, u32))>>,
+    },
+    DiagnosticsSnapshot {
+        done: Sender<Option<(serde_json::Value, String)>>,
+    },
     Close,
     Detached,
 }
 
 enum Setting {
     Rate(f64),
+    Muted(bool),
+    DebugHud(bool),
     HardwareDecode(bool),
+    EngineConfig(PlaybackEngineConfig),
     AudioTrack(i64),
     SubtitleTrack(Option<i64>),
     AddSubtitle(String),
     SubtitleScale(f64),
     SubtitleSupersampling(bool),
+    SubtitleDelay(f64),
+    SubtitleStyle(SubtitleStylePayload),
+    ClearSubtitleFonts,
     Upscaler(UpscalerTarget),
     Filter(FilterTarget),
-    Capture(PathBuf, Option<u32>, Option<Sender<bool>>),
+    Capture(PathBuf, Option<u32>, bool, Option<Sender<bool>>),
     Danmaku(DanmakuConfig),
     AddDanmaku(String, DanmakuTimeline),
+    DanmakuTrackEnabled(i64, bool),
+    DanmakuTrackOffset(i64, f64),
+    RemoveDanmakuTrack(i64),
     SendDanmaku(String, u32),
 }
 
@@ -335,12 +379,61 @@ impl Kernel for Liberika {
         );
     }
 
+    fn set_muted(&self, muted: bool) {
+        self.send(Message::Set(Setting::Muted(muted)));
+    }
+
     fn set_rate(&self, rate: f64) {
         self.send(Message::Set(Setting::Rate(rate)));
     }
 
+    fn set_debug_hud(&self, enabled: bool) {
+        self.send(Message::Set(Setting::DebugHud(enabled)));
+    }
+
     fn set_hardware_decode(&self, enabled: bool) {
         self.send(Message::Set(Setting::HardwareDecode(enabled)));
+    }
+
+    fn set_engine_config(&self, config: &PlaybackEngineConfig) {
+        #[cfg(target_os = "windows")]
+        {
+            ::liberika::gpu_adapter::set_preferred_adapter_luid(config.gpu_adapter_luid);
+            *self.capabilities.lock().expect("capabilities lock") = None;
+        }
+        self.send(Message::Set(Setting::EngineConfig(config.clone())));
+    }
+
+    fn gpu_adapters(&self) -> Vec<(String, String)> {
+        #[cfg(target_os = "windows")]
+        {
+            ::liberika::gpu_adapter::adapters()
+                .into_iter()
+                .filter(|adapter| adapter.luid != 0)
+                .map(|adapter| {
+                    let mut tags = Vec::new();
+                    if adapter.high_performance {
+                        tags.push("高性能");
+                    }
+                    if adapter.system_default {
+                        tags.push("默认");
+                    }
+                    if adapter.software {
+                        tags.push("软件");
+                    }
+                    let label = if tags.is_empty() {
+                        adapter.name
+                    } else {
+                        format!("{} ({})", adapter.name, tags.join(" / "))
+                    };
+                    (adapter.luid.to_string(), label)
+                })
+                .collect()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Vec::new()
+        }
     }
 
     fn select_audio(&self, id: i64) {
@@ -355,12 +448,51 @@ impl Kernel for Liberika {
         self.send(Message::Set(Setting::AddSubtitle(url.into())));
     }
 
+    fn remove_subtitle(&self, id: i64) -> Result<(), String> {
+        let (done, ready) = channel();
+        self.send(Message::RemoveSubtitle { id, done });
+        ready
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| Err("播放内核未响应".into()))
+    }
+
     fn set_subtitle_scale(&self, scale: f64) {
         self.send(Message::Set(Setting::SubtitleScale(scale)));
     }
 
     fn set_subtitle_supersampling(&self, enabled: bool) {
         self.send(Message::Set(Setting::SubtitleSupersampling(enabled)));
+    }
+
+    fn set_subtitle_delay(&self, seconds: f64) {
+        self.send(Message::Set(Setting::SubtitleDelay(seconds)));
+    }
+
+    fn set_subtitle_style(&self, style: &SubtitleStylePayload) {
+        self.send(Message::Set(Setting::SubtitleStyle(style.clone())));
+    }
+
+    fn register_subtitle_font_file(&self, path: &Path) -> Result<(), String> {
+        let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+        if !metadata.is_file() {
+            return Err("所选字幕字体不是有效文件".into());
+        }
+        if metadata.len() == 0 {
+            return Err("字幕字体文件为空".into());
+        }
+        if metadata.len() > MAX_SUBTITLE_FONT_BYTES {
+            return Err("字幕字体文件过大（上限 64 MB）".into());
+        }
+        let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+        let (done, ready) = channel();
+        self.send(Message::RegisterSubtitleFont { bytes, done });
+        ready
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| Err("播放内核未响应".into()))
+    }
+
+    fn clear_subtitle_fonts(&self) {
+        self.send(Message::Set(Setting::ClearSubtitleFonts));
     }
 
     fn upscaler_capabilities(&self) -> KernelUpscalerCapabilities {
@@ -391,6 +523,18 @@ impl Kernel for Liberika {
         Ok(count)
     }
 
+    fn set_danmaku_track_enabled(&self, id: i64, enabled: bool) {
+        self.send(Message::Set(Setting::DanmakuTrackEnabled(id, enabled)));
+    }
+
+    fn set_danmaku_track_offset(&self, id: i64, seconds: f64) {
+        self.send(Message::Set(Setting::DanmakuTrackOffset(id, seconds)));
+    }
+
+    fn remove_danmaku_track(&self, id: i64) {
+        self.send(Message::Set(Setting::RemoveDanmakuTrack(id)));
+    }
+
     fn send_danmaku(&self, text: &str, rgb: u32) {
         self.send(Message::Set(Setting::SendDanmaku(text.into(), rgb)));
     }
@@ -399,6 +543,16 @@ impl Kernel for Liberika {
         self.send(Message::Set(Setting::Capture(
             path.to_path_buf(),
             width,
+            false,
+            None,
+        )));
+    }
+
+    fn capture_with_danmaku(&self, path: &Path, width: Option<u32>, with_danmaku: bool) {
+        self.send(Message::Set(Setting::Capture(
+            path.to_path_buf(),
+            width,
+            with_danmaku,
             None,
         )));
     }
@@ -408,9 +562,89 @@ impl Kernel for Liberika {
         self.send(Message::Set(Setting::Capture(
             path.to_path_buf(),
             width,
+            false,
             Some(done),
         )));
         ready.recv_timeout(timeout).unwrap_or(false)
+    }
+
+    fn export_gif(
+        &self,
+        output_path: PathBuf,
+        start: f64,
+        end: f64,
+        high_quality: bool,
+    ) -> Result<(), String> {
+        if !start.is_finite() || !end.is_finite() || end <= start {
+            return Err("GIF 导出时间范围无效".into());
+        }
+        let (done, ready) = channel();
+        self.send(Message::GifExportContext { done });
+        let Some((media, (video_width, video_height))) = ready
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "播放内核未响应".to_string())?
+        else {
+            return Err("当前没有可导出的视频来源".into());
+        };
+        if let Some(dir) = output_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(dir).map_err(|_| "无法创建 GIF 输出目录".to_string())?;
+        }
+        let target_width = if high_quality { 640 } else { 480 };
+        let width = ((video_width.min(target_width).max(2)) & !1).max(2);
+        let raw_height = ((u64::from(width) * u64::from(video_height))
+            / u64::from(video_width.max(1)))
+        .clamp(2, 8192) as u32;
+        let height = (raw_height & !1).max(2);
+
+        let mut options = GifExportOptions::new(
+            media.uri.clone(),
+            output_path,
+            Duration::from_secs_f64(start.max(0.0)),
+            Duration::from_secs_f64(end.max(0.0)),
+        );
+        options.input = media;
+        options.frames_per_second = if high_quality { 15 } else { 10 };
+        options.output_width = width;
+        options.output_height = height;
+        options.quality = if high_quality {
+            GifExportQuality::High
+        } else {
+            GifExportQuality::Normal
+        };
+        options.overwrite = true;
+
+        export_gif(&options)
+            .map(|_| ())
+            .map_err(|error| gif_export_error_message(&error).to_owned())
+    }
+
+    fn export_diagnostics(&self, output_path: PathBuf) -> Result<String, String> {
+        let (done, ready) = channel();
+        self.send(Message::DiagnosticsSnapshot { done });
+        let (presenter_snapshot, summary) = match ready.recv_timeout(Duration::from_secs(3)) {
+            Ok(Some((snapshot, summary))) => (Some(snapshot), summary),
+            _ => (None, String::new()),
+        };
+        let logs = export_logs(&LogQuery::default());
+        let payload = serde_json::json!({
+            "schema": DIAGNOSTICS_SCHEMA,
+            "presenter": presenter_snapshot,
+            "logs": logs,
+        });
+        if let Some(dir) = output_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(dir).map_err(|_| "无法创建诊断报告目录".to_string())?;
+        }
+        let bytes = serde_json::to_vec_pretty(&payload).map_err(|error| error.to_string())?;
+        let partial = output_path.with_extension("partial");
+        std::fs::write(&partial, &bytes).map_err(|error| error.to_string())?;
+        std::fs::rename(&partial, &output_path).map_err(|error| error.to_string())?;
+        Ok(summary)
     }
 
     fn close(&self) {
@@ -523,16 +757,81 @@ impl MediaKernel for Liberika {
     }
 }
 
+/// Presenter construction parameters whose change requires rebuilding the
+/// underlying `PresenterRuntime` on the next media open.
+#[derive(Clone, Debug, PartialEq)]
+struct SessionConfig {
+    video_decode: VideoDecodePreference,
+    renderer_backend: RendererBackendPreference,
+    output_mode: OutputMode,
+    video_alpha_mode: VideoAlphaMode,
+    gpu_adapter_luid: u64,
+}
+
 /// Erika's own settings of its player, kept for each media it opens.
 #[derive(Default)]
 struct Settings {
     rate: Option<f64>,
     hardware_decode: Option<bool>,
+    engine: PlaybackEngineConfig,
+    muted: bool,
+    debug_hud: bool,
     subtitle_scale: Option<f64>,
     subtitle_supersampling: bool,
+    subtitle_delay: f64,
+    subtitle_style: Option<SubtitleStylePayload>,
+    subtitle_font_bytes: Option<Vec<u8>>,
+    subtitle_font_gen: u64,
     upscaler: UpscalerTarget,
     filter: FilterTarget,
     danmaku: Option<DanmakuConfig>,
+}
+
+impl Settings {
+    fn session_config(&self) -> SessionConfig {
+        let video_decode = match self.engine.decode_backend {
+            DecodeBackend::Auto => {
+                if self.hardware_decode == Some(false) {
+                    VideoDecodePreference::Software
+                } else {
+                    VideoDecodePreference::default()
+                }
+            }
+            DecodeBackend::Software => VideoDecodePreference::Software,
+            DecodeBackend::Cuda => VideoDecodePreference::Cuda,
+            DecodeBackend::Vaapi => VideoDecodePreference::Vaapi,
+            DecodeBackend::MediaCodec => VideoDecodePreference::MediaCodec,
+            DecodeBackend::MediaCodecByteBuffer => VideoDecodePreference::MediaCodecByteBuffer,
+        };
+        let renderer_backend = match self.engine.renderer_backend {
+            RendererBackend::Auto => RendererBackendPreference::Auto,
+            RendererBackend::PlatformNative => RendererBackendPreference::PlatformNative,
+            RendererBackend::Wgpu => RendererBackendPreference::WgpuFallback,
+        };
+        let output_mode = match self.engine.hdr_output {
+            HdrOutputMode::Auto => OutputMode::auto(4.0),
+            HdrOutputMode::Sdr => OutputMode::Sdr,
+        };
+        let video_alpha_mode = if self.engine.video_alpha_packed {
+            VideoAlphaMode::PackedAlphaRight
+        } else {
+            VideoAlphaMode::Opaque
+        };
+        SessionConfig {
+            video_decode,
+            renderer_backend,
+            output_mode,
+            video_alpha_mode,
+            gpu_adapter_luid: self.engine.gpu_adapter_luid,
+        }
+    }
+
+    fn set_subtitle_font_bytes(&mut self, bytes: Option<Vec<u8>>) {
+        if self.subtitle_font_bytes != bytes {
+            self.subtitle_font_bytes = bytes;
+            self.subtitle_font_gen = self.subtitle_font_gen.wrapping_add(1);
+        }
+    }
 }
 
 fn convert_capabilities(caps: UpscalerCapabilities) -> KernelUpscalerCapabilities {
@@ -656,8 +955,79 @@ fn apply_filter_target(
     }
 }
 
+fn subtitle_primary_color_rgba(color: &SubtitleColor) -> u32 {
+    match color {
+        SubtitleColor::Default => DEFAULT_SUBTITLE_PRIMARY_COLOR_RGBA,
+        SubtitleColor::White => 0xFFFF_FFFF,
+        SubtitleColor::Yellow => 0xFFFF_00FF,
+        SubtitleColor::Cyan => 0x00FF_FFFF,
+        SubtitleColor::Green => 0x00FF_00FF,
+    }
+}
+
+fn subtitle_alignment_code(alignment: &SubtitleAlignment) -> i32 {
+    match alignment {
+        SubtitleAlignment::Default | SubtitleAlignment::Bottom => 2,
+        SubtitleAlignment::Top => 8,
+    }
+}
+
+fn subtitle_style_config(
+    style: &SubtitleStylePayload,
+    has_memory_font: bool,
+) -> SubtitleStyleConfig {
+    let font_family = style.font_family.trim().to_string();
+    let font_file_path = if style.font_bytes.is_none() {
+        let trimmed = style.font_file.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            trimmed.to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let mut override_mask = 0u32;
+    if style.override_ass {
+        override_mask |= SUBTITLE_OVERRIDE_COLORS
+            | SUBTITLE_OVERRIDE_BORDER
+            | SUBTITLE_OVERRIDE_ATTRIBUTES
+            | SUBTITLE_OVERRIDE_MARGINS
+            | SUBTITLE_OVERRIDE_FONT_SIZE_FIELDS;
+        if !matches!(style.alignment, SubtitleAlignment::Default) {
+            override_mask |= SUBTITLE_OVERRIDE_ALIGNMENT;
+        }
+        if !font_family.is_empty() || !font_file_path.is_empty() || has_memory_font {
+            override_mask |= SUBTITLE_OVERRIDE_FONT_NAME;
+        }
+    }
+    SubtitleStyleConfig {
+        font_family,
+        font_file_path,
+        primary_color_rgba: subtitle_primary_color_rgba(&style.color),
+        outline_width: style.outline_width,
+        bold: style.bold,
+        shadow_depth: style.shadow_depth,
+        alignment: subtitle_alignment_code(&style.alignment),
+        margin_vertical: style.margin_vertical.clamp(0, 10_000) as i32,
+        override_mask,
+        ..SubtitleStyleConfig::default()
+    }
+    .normalized()
+}
+
+fn danmaku_shadow_style(style: &ProtoDanmakuShadowStyle) -> DanmakuShadowStyle {
+    match style {
+        ProtoDanmakuShadowStyle::None => DanmakuShadowStyle::None,
+        ProtoDanmakuShadowStyle::Soft => DanmakuShadowStyle::Soft,
+        ProtoDanmakuShadowStyle::Medium => DanmakuShadowStyle::Medium,
+        ProtoDanmakuShadowStyle::Strong => DanmakuShadowStyle::Strong,
+    }
+}
+
 /// liberika's layout configuration for Erika's danmaku settings.
 fn danmaku_layout(config: &DanmakuConfig) -> DanmakuLayoutConfig {
+    let shadow_offset = config.shadow_offset as f32;
     DanmakuLayoutConfig {
         enabled: config.enabled,
         supersampling: config.supersampling,
@@ -665,12 +1035,85 @@ fn danmaku_layout(config: &DanmakuConfig) -> DanmakuLayoutConfig {
         font_size: config.font_size as f32,
         display_area: config.area.clamp(0.1, 1.0) as f32,
         scroll_duration_seconds: config.scroll_seconds as f32,
+        track_gap_ratio: config.track_gap_ratio as f32,
+        outline_width: config.outline_width as f32,
+        shadow_offset: [shadow_offset, shadow_offset],
+        shadow_style: danmaku_shadow_style(&config.shadow_style),
+        custom_font_family: config.font_family.clone(),
+        custom_font_file_path: config.font_file.clone(),
         merge_duplicates: config.merge,
+        allow_stacking: config.allow_stacking,
+        allow_scroll_overwrite: config.allow_scroll_overwrite,
+        max_quantity: config.max_quantity,
+        max_lines_per_mode: config.max_lines_per_mode,
         block_top: config.block_top,
         block_bottom: config.block_bottom,
         block_scroll: config.block_scroll,
+        block_words: config.block_words.clone(),
         random_colors: config.random_colors,
         ..DanmakuLayoutConfig::default()
+    }
+}
+
+fn format_container(info: &ContainerInfo) -> String {
+    let mut parts = Vec::new();
+    if let Some(raw) = info.format.as_deref() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let label = match trimmed {
+                "matroska,webm" | "matroska" => "MKV".to_string(),
+                "mov,mp4,m4a,3gp,3g2,mj2" => "MP4".to_string(),
+                "mpegts" => "MPEG-TS".to_string(),
+                "flv" => "FLV".to_string(),
+                "avi" => "AVI".to_string(),
+                "ogg" => "OGG".to_string(),
+                "hls" => "HLS".to_string(),
+                "webm" => "WebM".to_string(),
+                other => other
+                    .split(',')
+                    .next()
+                    .unwrap_or(other)
+                    .trim()
+                    .to_uppercase(),
+            };
+            if !label.is_empty() {
+                parts.push(label);
+            }
+        }
+    }
+    if let Some(bps) = info.bit_rate.filter(|bps| *bps > 0) {
+        if bps >= 1_000_000 {
+            parts.push(format!("{:.1} Mbps", bps as f64 / 1_000_000.0));
+        } else if bps >= 1_000 {
+            parts.push(format!("{} kbps", bps / 1_000));
+        } else {
+            parts.push(format!("{bps} bps"));
+        }
+    }
+    parts.join(" · ")
+}
+
+fn decoder_backend_label(backend: DecoderBackend) -> &'static str {
+    match backend {
+        DecoderBackend::Software => "软件解码",
+        DecoderBackend::Cuda => "CUDA",
+        DecoderBackend::Vaapi => "VA-API",
+        DecoderBackend::VideoToolbox => "VideoToolbox",
+        DecoderBackend::D3d11va => "D3D11VA",
+        DecoderBackend::MediaCodec => "MediaCodec",
+        DecoderBackend::AvCodec => "AVCodec",
+    }
+}
+
+fn gif_export_error_message(error: &ExportError) -> &'static str {
+    match error {
+        ExportError::InvalidOptions(_) | ExportError::InvalidFrameOptions(_) => "GIF 导出参数无效",
+        ExportError::OutputExists(_) => "目标 GIF 文件已存在",
+        ExportError::NoVideoTrack => "当前媒体不包含视频轨",
+        ExportError::Source(_) => "无法读取媒体来源",
+        ExportError::Ffmpeg(_) | ExportError::Png(_) => "GIF 编码失败",
+        ExportError::Io { .. } => "无法写入 GIF 文件",
+        ExportError::PastEnd { .. } | ExportError::NoPicture => "所选时间范围内没有可导出的视频帧",
     }
 }
 
@@ -687,12 +1130,13 @@ struct View {
 
 struct Session {
     presenter: PresenterRuntime,
-    hardware_decode: bool,
+    config: SessionConfig,
     events: crossbeam_channel::Receiver<PlayerEvent>,
     /// The hub's source version of what is open.
     version: u64,
     loaded: bool,
     source: Option<String>,
+    media_request: Option<MediaRequest>,
     chapters: Vec<Chapter>,
     /// The view the presenter draws into.
     view: Option<String>,
@@ -725,6 +1169,10 @@ struct Session {
     error: Option<String>,
     tracks: Vec<TrackInfo>,
     selection: TrackSelection,
+    decoder: Option<VideoDecoderEvent>,
+    diagnostics_summary: String,
+    diagnostics_updated: Option<Instant>,
+    applied_subtitle_font_gen: u64,
     /// Frames rendered when the media opened.
     rendered_at_open: u64,
     /// The picture captured last.
@@ -738,25 +1186,45 @@ struct Session {
 }
 
 impl Session {
-    fn new(hardware_decode: bool) -> Result<Self, CommandError> {
+    fn new(session_config: &SessionConfig) -> Result<Self, CommandError> {
+        #[cfg(target_os = "windows")]
+        ::liberika::gpu_adapter::set_preferred_adapter_luid(session_config.gpu_adapter_luid);
+
         let mut config = PresenterConfig::default();
         // This thread draws, not the interface's: it can wait out the GPU
         // work of a hardware decoder's seek preroll before a frame changes.
         config.renderer.compositor_handoff_timeout = Duration::from_secs(2);
-        if !hardware_decode {
-            config.player.playback.video_decode =
-                liberika::playback::VideoDecodePreference::Software;
-        }
-        let presenter = PresenterRuntime::new(config)
-            .map_err(|error| CommandError::new("kernel_failed", error_message(&error)))?;
+        config.renderer.output_mode = session_config.output_mode;
+        config.renderer.video_alpha_mode = session_config.video_alpha_mode;
+        config.player.playback.video_decode = session_config.video_decode;
+        config.player.renderer = session_config.renderer_backend;
+
+        let presenter = match PresenterRuntime::new(config.clone()) {
+            Ok(presenter) => presenter,
+            Err(PlayerError::Renderer(message))
+                if config.player.renderer == RendererBackendPreference::WgpuFallback
+                    && message.contains("wgpu") =>
+            {
+                eprintln!(
+                    "liberika: wgpu renderer unavailable ({message}), falling back to auto"
+                );
+                config.player.renderer = RendererBackendPreference::Auto;
+                PresenterRuntime::new(config)
+                    .map_err(|error| CommandError::new("kernel_failed", error_message(&error)))?
+            }
+            Err(error) => {
+                return Err(CommandError::new("kernel_failed", error_message(&error)));
+            }
+        };
         let events = presenter.player().subscribe();
         Ok(Self {
             presenter,
-            hardware_decode,
+            config: session_config.clone(),
             events,
             version: 0,
             loaded: false,
             source: None,
+            media_request: None,
             chapters: Vec::new(),
             view: None,
             #[cfg(target_os = "windows")]
@@ -779,6 +1247,10 @@ impl Session {
             error: None,
             tracks: Vec::new(),
             selection: TrackSelection::default(),
+            decoder: None,
+            diagnostics_summary: String::new(),
+            diagnostics_updated: None,
+            applied_subtitle_font_gen: 0,
             rendered_at_open: 0,
             still: None,
             own_danmaku: Vec::new(),
@@ -794,8 +1266,29 @@ impl Session {
     }
 
     fn apply_volume(&mut self) {
-        let volume = if self.muted { 0.0 } else { self.volume };
-        self.presenter.set_volume(volume);
+        self.presenter.set_volume(self.volume);
+        self.presenter.set_muted(self.muted);
+    }
+
+    fn sync_subtitle_memory_fonts(&mut self, settings: &Settings) -> Result<(), PlayerError> {
+        if self.applied_subtitle_font_gen == settings.subtitle_font_gen {
+            return Ok(());
+        }
+        self.presenter.clear_subtitle_memory_fonts();
+        if let Some(bytes) = &settings.subtitle_font_bytes {
+            let id = self.presenter.register_subtitle_font_bytes(bytes)?;
+            self.presenter.select_subtitle_memory_fonts(&[id])?;
+        }
+        self.applied_subtitle_font_gen = settings.subtitle_font_gen;
+        Ok(())
+    }
+
+    fn video_dimensions(&self) -> (u32, u32) {
+        self.tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Video && track.width > 0 && track.height > 0)
+            .map(|track| (track.width, track.height))
+            .unwrap_or((1920, 1080))
     }
 
     fn drain_events(&mut self) {
@@ -804,10 +1297,77 @@ impl Session {
                 PlayerEvent::TracksChanged(tracks) => self.tracks = tracks,
                 PlayerEvent::TrackSelectionChanged(selection) => self.selection = selection,
                 PlayerEvent::BufferingChanged(buffering) => self.buffering = buffering,
+                PlayerEvent::VideoDecoderChanged(decoder) => self.decoder = Some(decoder),
                 PlayerEvent::Error(error) => self.error = Some(error_message(&error).into()),
                 _ => {}
             }
         }
+    }
+
+    fn refresh_diagnostics(&mut self, force: bool) {
+        if !force
+            && self
+                .diagnostics_updated
+                .is_some_and(|at| at.elapsed() < DIAGNOSTICS_EVERY)
+        {
+            return;
+        }
+        let snapshot = self.presenter.runtime_snapshot();
+        let renderer = &snapshot.renderer;
+        let mut parts = Vec::new();
+        if let Some(decoder) = &self.decoder {
+            parts.push(decoder_backend_label(decoder.active_backend).to_string());
+        }
+        let output_label = match snapshot.output.active_encoding {
+            ActiveOutputEncoding::Hdr10Pq => "HDR10",
+            ActiveOutputEncoding::AppleEdr => "Apple EDR",
+            ActiveOutputEncoding::AndroidExtendedLinearScRgb
+            | ActiveOutputEncoding::LinuxExtendedLinearScRgb => "HDR scRGB",
+            ActiveOutputEncoding::SdrSrgb if renderer.sdr_tonemap_frames > 0 => "SDR 色调映射",
+            ActiveOutputEncoding::SdrSrgb => "SDR",
+        };
+        parts.push(output_label.to_string());
+        if renderer.hardware_video_frames > 0 || renderer.software_video_frames > 0 {
+            if renderer.zero_copy_video_frames > 0 {
+                parts.push(format!(
+                    "硬解 {}(零拷贝 {}) / 软解 {}",
+                    renderer.hardware_video_frames,
+                    renderer.zero_copy_video_frames,
+                    renderer.software_video_frames
+                ));
+            } else {
+                parts.push(format!(
+                    "硬解 {} / 软解 {}",
+                    renderer.hardware_video_frames, renderer.software_video_frames
+                ));
+            }
+        }
+        if renderer.upscaler_mode.is_enabled() {
+            let (_, engine) = self.presenter.upscaler_status_detail();
+            let upscaler_text = match renderer.upscaler_backend {
+                LumaUpscalerBackendStatus::Building => "超分 构建中".to_string(),
+                LumaUpscalerBackendStatus::Off | LumaUpscalerBackendStatus::Inactive => {
+                    "超分 未生效".to_string()
+                }
+                backend => {
+                    let name = engine_display_name(backend, engine);
+                    if name.is_empty() {
+                        "超分 已启用".to_string()
+                    } else {
+                        format!("超分 {name}")
+                    }
+                }
+            };
+            parts.push(upscaler_text);
+        }
+        if !renderer.last_gpu_duration.is_zero() {
+            parts.push(format!(
+                "GPU {:.1}ms",
+                renderer.last_gpu_duration.as_secs_f64() * 1000.0
+            ));
+        }
+        self.diagnostics_summary = parts.join(" · ");
+        self.diagnostics_updated = Some(Instant::now());
     }
 
     fn observation(&self) -> Observation {
@@ -841,7 +1401,7 @@ impl Session {
             duration_ms: duration.map(|duration| duration.as_millis() as i64),
             seekable: self.loaded && duration.is_some(),
             volume: self.volume,
-            muted: self.muted,
+            muted: self.presenter.muted(),
             error: self.error.clone(),
         }
     }
@@ -855,6 +1415,7 @@ impl Session {
                 .map(|(index, track)| Track {
                     id: track.id,
                     name: track_name(track, index),
+                    external: track.source == TrackSource::External || track.can_remove,
                 })
                 .collect()
         };
@@ -876,6 +1437,28 @@ impl Session {
                 }
             })
             .unwrap_or_default();
+        let container = format_container(&self.presenter.player().container());
+        let mut subtitle_lines: Vec<String> = Vec::new();
+        for cue in self.presenter.subtitle_text_now() {
+            let text = cue.text.trim();
+            if !text.is_empty() && !subtitle_lines.iter().any(|existing| existing == text) {
+                subtitle_lines.push(text.to_string());
+            }
+        }
+        let subtitle_now = subtitle_lines.join("\n");
+        let danmaku_tracks = self
+            .presenter
+            .danmaku_tracks()
+            .into_iter()
+            .map(|track| KernelDanmakuTrack {
+                id: track.id.min(i64::MAX as u64) as i64,
+                name: track.name,
+                source: track.source,
+                enabled: track.enabled,
+                offset_seconds: track.offset_micros as f64 / 1_000_000.0,
+                count: track.item_count.min(i64::MAX as usize) as i64,
+            })
+            .collect();
         Playback {
             source: self.source.clone(),
             loaded: self.loaded && observation.phase != Phase::Failed,
@@ -892,6 +1475,12 @@ impl Session {
             audio_track: self.selection.audio,
             subtitle_track: self.selection.subtitle,
             video,
+            muted: self.presenter.muted(),
+            debug_hud: self.presenter.debug_hud_enabled(),
+            container,
+            diagnostics_summary: self.diagnostics_summary.clone(),
+            subtitle_now,
+            danmaku_tracks,
             capabilities: Some(convert_capabilities(self.presenter.supported_upscalers())),
             upscaler_status: upscaler_status_from_presenter(&self.presenter),
             filter_status: filter_status_from_info(self.presenter.post_process_status()),
@@ -929,23 +1518,21 @@ impl Session {
             );
     }
 
-    /// Save the picture with its subtitles, `width` wide or as wide as the
-    /// video, as a PNG at `path`.
-    fn capture(&mut self, path: &Path, width: Option<u32>) -> Result<(), String> {
-        let (video_width, video_height) = self
-            .tracks
-            .iter()
-            .find(|track| track.kind == TrackKind::Video && track.width > 0 && track.height > 0)
-            .map(|track| (track.width, track.height))
-            .unwrap_or((1920, 1080));
+    /// Save the picture with its subtitles (and optionally danmaku), `width`
+    /// wide or as wide as the video, as a PNG at `path`.
+    fn capture(&mut self, path: &Path, width: Option<u32>, with_danmaku: bool) -> Result<(), String> {
+        let (video_width, video_height) = self.video_dimensions();
         let width = width.unwrap_or(video_width).clamp(1, 7680);
         let height = ((u64::from(width) * u64::from(video_height)) / u64::from(video_width))
             .clamp(1, 7680) as u32;
-        let rgba = self
-            .presenter
-            .capture_frame_rgba(width, height)
-            .map_err(|error| error_message(&error).to_owned())?
-            .ok_or("no picture yet")?;
+        let rgba = if with_danmaku {
+            self.presenter
+                .capture_frame_rgba_with_danmaku(width, height)
+        } else {
+            self.presenter.capture_frame_rgba(width, height)
+        }
+        .map_err(|error| error_message(&error).to_owned())?
+        .ok_or("no picture yet")?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         }
@@ -1402,6 +1989,78 @@ impl Worker {
             }
             Message::Frame => self.frame(),
             Message::Set(setting) => self.set(setting),
+            Message::RemoveSubtitle { id, done } => {
+                let result = if let Some(session) = self
+                    .players
+                    .get_mut(PLAYER)
+                    .filter(|session| session.loaded)
+                {
+                    let result = session
+                        .presenter
+                        .remove_subtitle_track(id)
+                        .map_err(|error| error_message(&error).to_owned());
+                    if result.is_ok() {
+                        session.tracks = session.presenter.tracks();
+                        session.selection = session.presenter.track_selection();
+                        self.report(true);
+                    }
+                    result
+                } else {
+                    Err("视频尚未加载完成".into())
+                };
+                let _ = done.send(result);
+            }
+            Message::RegisterSubtitleFont { bytes, done } => {
+                let prev_bytes = self.settings.subtitle_font_bytes.clone();
+                let prev_gen = self.settings.subtitle_font_gen;
+                self.settings.set_subtitle_font_bytes(Some(bytes));
+                let result = if let Some(session) = self.players.get_mut(PLAYER) {
+                    match session.sync_subtitle_memory_fonts(&self.settings) {
+                        Ok(()) => {
+                            if let Some(style) = &self.settings.subtitle_style {
+                                session.presenter.set_subtitle_style(subtitle_style_config(
+                                    style,
+                                    self.settings.subtitle_font_bytes.is_some(),
+                                ));
+                            }
+                            Ok(())
+                        }
+                        Err(error) => {
+                            self.settings.subtitle_font_bytes = prev_bytes;
+                            self.settings.subtitle_font_gen = prev_gen;
+                            let _ = session.sync_subtitle_memory_fonts(&self.settings);
+                            Err(error_message(&error).to_owned())
+                        }
+                    }
+                } else {
+                    Ok(())
+                };
+                let _ = done.send(result);
+            }
+            Message::GifExportContext { done } => {
+                let context = self
+                    .players
+                    .get(PLAYER)
+                    .filter(|session| session.loaded)
+                    .and_then(|session| {
+                        session
+                            .media_request
+                            .clone()
+                            .map(|media| (media, session.video_dimensions()))
+                    });
+                let _ = done.send(context);
+            }
+            Message::DiagnosticsSnapshot { done } => {
+                let snapshot = self.players.get_mut(PLAYER).map(|session| {
+                    session.drain_events();
+                    session.refresh_diagnostics(true);
+                    (
+                        session.presenter.diagnostics_snapshot(),
+                        session.diagnostics_summary.clone(),
+                    )
+                });
+                let _ = done.send(snapshot);
+            }
             Message::Close => {
                 if let Some(mut session) = self.players.remove(PLAYER) {
                     #[cfg(target_os = "windows")]
@@ -1421,10 +2080,9 @@ impl Worker {
     /// last view attached for it.
     fn session(&mut self, player: &str) -> Result<&mut Session, CommandError> {
         if !self.players.contains_key(player) {
-            self.players.insert(
-                player.to_string(),
-                Session::new(self.settings.hardware_decode.unwrap_or(true))?,
-            );
+            let config = self.settings.session_config();
+            self.players
+                .insert(player.to_string(), Session::new(&config)?);
             self.show(player)?;
         }
         Ok(self.players.get_mut(player).expect("session exists"))
@@ -1478,14 +2136,16 @@ impl Worker {
         match &request.op {
             ExecOp::Load { url } => {
                 let (start, headers) = opening.map(|o| (o.start, o.headers)).unwrap_or_default();
-                let hardware = self.settings.hardware_decode.unwrap_or(true);
+                let desired = self.settings.session_config();
                 if self
                     .players
                     .get(&request.player)
-                    .is_some_and(|s| s.hardware_decode != hardware)
+                    .is_some_and(|s| s.config != desired)
                 {
-                    let replacement = Session::new(hardware)?;
+                    let replacement = Session::new(&desired)?;
                     if let Some(mut old) = self.players.remove(&request.player) {
+                        #[cfg(target_os = "windows")]
+                        withdraw(&mut old, &self.views);
                         let _ = old.presenter.detach_surface();
                     }
                     self.players.insert(request.player.clone(), replacement);
@@ -1504,27 +2164,34 @@ impl Worker {
                 session.version = request.source_version;
                 session.loaded = false;
                 session.source = Some(url.clone());
+                session.media_request = None;
                 session.chapters.clear();
                 session.error = None;
                 session.buffering = false;
                 session.tracks.clear();
                 session.selection = TrackSelection::default();
+                session.decoder = None;
+                session.diagnostics_summary.clear();
+                session.diagnostics_updated = None;
                 session.reported = None;
                 session.still = None;
                 session.own_danmaku.clear();
                 session.own_track = None;
                 session.presenter.clear_danmaku();
                 session.rendered_at_open = session.presenter.stats().rendered_video_frames;
-                let media = MediaRequest {
-                    http_headers: headers,
-                    ..MediaRequest::new(url.clone())
-                };
+                let media = MediaRequest::new(url.clone())
+                    .with_http_headers(headers)
+                    .map_http_proxy(self.settings.engine.http_proxy.clone())
+                    .map_http_read_ahead_bytes(self.settings.engine.http_read_ahead_bytes)
+                    .map_http_back_buffer_bytes(self.settings.engine.http_back_buffer_bytes);
+                let saved_media = media.clone();
                 if let Err(error) = session.presenter.open(media) {
                     let message = error_message(&error);
                     session.error = Some(message.into());
                     return Err(CommandError::new("load_failed", message));
                 }
                 session.loaded = true;
+                session.media_request = Some(saved_media);
                 session.tracks = session.presenter.tracks();
                 session.chapters = session
                     .presenter
@@ -1557,6 +2224,7 @@ impl Worker {
                     }
                     session.version = request.source_version;
                     session.loaded = false;
+                    session.media_request = None;
                     session.presenter.stop().map_err(failed)?;
                 }
                 Ok(())
@@ -1598,6 +2266,9 @@ impl Worker {
                     ExecOp::SetMuted { muted } => {
                         session.muted = *muted;
                         session.apply_volume();
+                        if request.player == PLAYER {
+                            self.settings.muted = *muted;
+                        }
                         Ok(())
                     }
                     ExecOp::Load { .. } | ExecOp::Unload | ExecOp::Release => unreachable!(),
@@ -1614,14 +2285,29 @@ impl Worker {
         if let Some(rate) = self.settings.rate {
             let _ = session.presenter.set_playback_rate(rate);
         }
+        session.muted = self.settings.muted;
+        session.presenter.set_muted(self.settings.muted);
+        session
+            .presenter
+            .set_debug_hud_enabled(self.settings.debug_hud);
         if let Some(scale) = self.settings.subtitle_scale {
             session.presenter.set_subtitle_scale(scale);
         }
-        let _ = apply_upscaler_target(&mut session.presenter, &self.settings.upscaler);
-        let _ = apply_filter_target(&mut session.presenter, &self.settings.filter);
         session
             .presenter
             .set_subtitle_supersampling(self.settings.subtitle_supersampling);
+        session
+            .presenter
+            .set_subtitle_delay(micros(self.settings.subtitle_delay));
+        let _ = session.sync_subtitle_memory_fonts(&self.settings);
+        if let Some(style) = &self.settings.subtitle_style {
+            session.presenter.set_subtitle_style(subtitle_style_config(
+                style,
+                self.settings.subtitle_font_bytes.is_some(),
+            ));
+        }
+        let _ = apply_upscaler_target(&mut session.presenter, &self.settings.upscaler);
+        let _ = apply_filter_target(&mut session.presenter, &self.settings.filter);
         if let Some(danmaku) = &self.settings.danmaku {
             session
                 .presenter
@@ -1633,13 +2319,31 @@ impl Worker {
     }
 
     fn set(&mut self, setting: Setting) {
-        let visual_setting = matches!(&setting, Setting::Danmaku(_));
+        let visual_setting = matches!(&setting, Setting::Danmaku(_) | Setting::SubtitleStyle(_));
         match setting {
             Setting::Rate(rate) => self.settings.rate = Some(rate),
+            Setting::Muted(muted) => self.settings.muted = muted,
+            Setting::DebugHud(enabled) => self.settings.debug_hud = enabled,
             Setting::HardwareDecode(enabled) => self.settings.hardware_decode = Some(enabled),
+            Setting::EngineConfig(ref config) => self.settings.engine = config.clone(),
             Setting::SubtitleScale(scale) => self.settings.subtitle_scale = Some(scale),
             Setting::SubtitleSupersampling(enabled) => {
                 self.settings.subtitle_supersampling = enabled
+            }
+            Setting::SubtitleDelay(seconds) => self.settings.subtitle_delay = seconds,
+            Setting::SubtitleStyle(ref style) => {
+                if let Some(bytes) = &style.font_bytes {
+                    self.settings.set_subtitle_font_bytes(Some(bytes.clone()));
+                }
+                self.settings.subtitle_style = Some(style.clone());
+            }
+            Setting::ClearSubtitleFonts => {
+                self.settings.set_subtitle_font_bytes(None);
+                if let Some(style) = &mut self.settings.subtitle_style {
+                    style.font_bytes = None;
+                    style.font_file.clear();
+                    style.font_family.clear();
+                }
             }
             Setting::Upscaler(ref target) => self.settings.upscaler = target.clone(),
             Setting::Filter(ref target) => self.settings.filter = target.clone(),
@@ -1649,6 +2353,9 @@ impl Worker {
             | Setting::AddSubtitle(_)
             | Setting::Capture(..)
             | Setting::AddDanmaku(..)
+            | Setting::DanmakuTrackEnabled(..)
+            | Setting::DanmakuTrackOffset(..)
+            | Setting::RemoveDanmakuTrack(_)
             | Setting::SendDanmaku(..) => {}
         }
         let delay = self
@@ -1662,7 +2369,7 @@ impl Worker {
             .filter(|session| session.loaded)
         else {
             let operation = match setting {
-                Setting::Capture(path, None, _) => Some(Operation::Screenshot(path)),
+                Setting::Capture(path, None, _, _) => Some(Operation::Screenshot(path)),
                 Setting::AddSubtitle(url) => Some(Operation::Subtitle(url)),
                 _ => None,
             };
@@ -1676,11 +2383,41 @@ impl Worker {
             return;
         };
         let result = match setting {
-            Setting::HardwareDecode(_) => Ok(()),
+            Setting::HardwareDecode(_) | Setting::EngineConfig(_) => Ok(()),
             Setting::Rate(rate) => session.presenter.set_playback_rate(rate),
+            Setting::Muted(muted) => {
+                session.muted = muted;
+                session.presenter.set_muted(muted);
+                Ok(())
+            }
+            Setting::DebugHud(enabled) => {
+                session.presenter.set_debug_hud_enabled(enabled);
+                Ok(())
+            }
             Setting::SubtitleScale(scale) => {
                 session.presenter.set_subtitle_scale(scale);
                 Ok(())
+            }
+            Setting::SubtitleDelay(seconds) => {
+                session.presenter.set_subtitle_delay(micros(seconds));
+                Ok(())
+            }
+            Setting::SubtitleStyle(style) => {
+                let font_result = session.sync_subtitle_memory_fonts(&self.settings);
+                session.presenter.set_subtitle_style(subtitle_style_config(
+                    &style,
+                    self.settings.subtitle_font_bytes.is_some(),
+                ));
+                font_result
+            }
+            Setting::ClearSubtitleFonts => {
+                let font_result = session.sync_subtitle_memory_fonts(&self.settings);
+                if let Some(style) = &self.settings.subtitle_style {
+                    session
+                        .presenter
+                        .set_subtitle_style(subtitle_style_config(style, false));
+                }
+                font_result
             }
             Setting::Upscaler(target) => {
                 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -1715,8 +2452,8 @@ impl Worker {
                 });
                 Ok(())
             }
-            Setting::Capture(path, width, done) => {
-                let result = session.capture(&path, width);
+            Setting::Capture(path, width, with_danmaku, done) => {
+                let result = session.capture(&path, width, with_danmaku);
                 let ok = result.is_ok();
                 if width.is_none() {
                     self.results.lock().unwrap().push(OperationResult {
@@ -1752,6 +2489,33 @@ impl Worker {
                 session
                     .presenter
                     .add_danmaku_track(timeline, name, source, 0);
+                Ok(())
+            }
+            Setting::DanmakuTrackEnabled(id, enabled) => {
+                if id >= 0 {
+                    session
+                        .presenter
+                        .set_danmaku_track_enabled(id as u64, enabled);
+                }
+                Ok(())
+            }
+            Setting::DanmakuTrackOffset(id, seconds) => {
+                if id >= 0 {
+                    session
+                        .presenter
+                        .set_danmaku_track_offset(id as u64, micros(seconds));
+                }
+                Ok(())
+            }
+            Setting::RemoveDanmakuTrack(id) => {
+                if id >= 0 {
+                    let track_id = id as u64;
+                    session.presenter.remove_danmaku_track(track_id);
+                    if session.own_track == Some(track_id) {
+                        session.own_track = None;
+                        session.own_danmaku.clear();
+                    }
+                }
                 Ok(())
             }
             Setting::SendDanmaku(text, rgb) => {
@@ -1870,6 +2634,9 @@ impl Worker {
             }
             session.reported = Some((observation.phase, Instant::now()));
             if id == PLAYER {
+                if session.loaded {
+                    session.refresh_diagnostics(now);
+                }
                 let snap = session.playback(&observation);
                 if let Some(caps) = &snap.capabilities {
                     *self.capabilities.lock().expect("capabilities lock") = Some(caps.clone());

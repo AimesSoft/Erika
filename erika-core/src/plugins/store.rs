@@ -10,8 +10,26 @@
 
 use super::pack::{Pack, PackMedia};
 use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+
+fn short_digest_hex(bytes: &[u8]) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        digest[..16].to_string()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("{hash:016x}")
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 mod download;
@@ -196,8 +214,7 @@ pub(super) fn cached_local_file(path: &Path) -> Option<String> {
         .map(|dir| dir.join("plugin-local"))
         .or_else(|| folder().map(|dir| dir.join(".local-cache")))
         .unwrap_or_else(|| std::env::temp_dir().join("erika-plugin-local"));
-    let digest = format!("{:x}", Sha256::digest(&bytes));
-    let short = &digest[..16];
+    let short = short_digest_hex(&bytes);
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -365,8 +382,7 @@ fn local_listings() -> Vec<Listing> {
             }
             let image = pack.image.as_ref().and_then(|name| {
                 let bytes = read_entry(&mut archive, name).ok()?;
-                let digest = format!("{:x}", Sha256::digest(&bytes));
-                let short = &digest[..16];
+                let short = short_digest_hex(&bytes);
                 let path = folder()?.join(".icons").join(format!("{id}-{short}.png"));
                 std::fs::create_dir_all(path.parent()?).ok()?;
                 if std::fs::metadata(&path).ok().map(|m| m.len()) != Some(bytes.len() as u64) {
@@ -407,8 +423,7 @@ pub(super) fn cache_package_asset(id: &str, package: &[u8], relative: &str) -> O
         return None;
     }
     let bytes = package_file(package, relative).ok()?;
-    let digest = format!("{:x}", Sha256::digest(&bytes));
-    let short = &digest[..16];
+    let short = short_digest_hex(&bytes);
     let base = bern::storage::cache_dir()
         .map(|dir| dir.join("plugin-media"))
         .or_else(|| folder().map(|dir| dir.join(".media")))

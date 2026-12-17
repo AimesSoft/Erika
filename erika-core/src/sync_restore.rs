@@ -35,6 +35,8 @@ impl ErikaEngine {
             self.refresh_enhancements();
             self.apply_enhancement();
             self.apply_filter();
+            self.apply_engine_config();
+            self.apply_subtitle_style();
             self.apply_danmaku();
             self.plugins_restored();
         }

@@ -71,6 +71,11 @@ pub struct ErikaEngine {
     pub(crate) kernel_capabilities_inbox:
         Arc<std::sync::Mutex<Option<kernel::KernelUpscalerCapabilities>>>,
     source: Option<MediaSource>,
+    source_headers: Vec<(String, String)>,
+    subtitle_font_bytes: Option<Vec<u8>>,
+    observed_kernel_muted: Option<bool>,
+    observed_kernel_debug_hud: Option<bool>,
+    export_inbox: Arc<std::sync::Mutex<Vec<player::ExportDone>>>,
     /// The current transport has reported a loaded playback, not just accepted an open request.
     playback_observed: bool,
     /// Stable catalogue/history identity; transport credentials stay in `source`.
@@ -314,6 +319,11 @@ impl Default for ErikaEngine {
             kernel_capabilities_probing: false,
             kernel_capabilities_inbox: Arc::default(),
             source: None,
+            source_headers: Vec::new(),
+            subtitle_font_bytes: None,
+            observed_kernel_muted: None,
+            observed_kernel_debug_hud: None,
+            export_inbox: Arc::default(),
             playback_observed: false,
             logical_source: None,
             pause_wanted: None,
@@ -334,6 +344,7 @@ impl Default for ErikaEngine {
         };
         engine.restore_welcome_preferences();
         engine.restore_playback_preferences();
+        engine.refresh_gpu_adapters();
         engine.restore_shortcuts();
         engine.state.app_icon = match engine.db.setting("appearance.icon").as_deref() {
             Some("Skin") => AppIcon::Skin,
@@ -564,13 +575,51 @@ impl erika::Commands for ErikaEngine {
         self.apply_danmaku();
         Ok(())
     }
+    fn set_hdr_output(&mut self, mode: HdrOutputMode) -> Result<(), CommandError> {
+        self.set_hdr_output_mode(mode);
+        Ok(())
+    }
+    fn set_decode_backend(&mut self, backend: DecodeBackend) -> Result<(), CommandError> {
+        self.set_decode_backend_mode(backend);
+        Ok(())
+    }
+    fn set_renderer_backend(&mut self, backend: RendererBackend) -> Result<(), CommandError> {
+        self.set_renderer_backend_mode(backend);
+        Ok(())
+    }
+    fn set_gpu_adapter(&mut self, adapter_id: String) -> Result<(), CommandError> {
+        self.set_gpu_adapter_id(adapter_id)
+    }
+    fn set_http_proxy(&mut self, proxy: String) -> Result<(), CommandError> {
+        self.set_http_proxy_url(proxy)
+    }
+    fn set_http_buffers(
+        &mut self,
+        read_ahead_mb: i64,
+        back_buffer_mb: i64,
+    ) -> Result<(), CommandError> {
+        self.set_http_buffer_sizes(read_ahead_mb, back_buffer_mb);
+        Ok(())
+    }
     fn set_preference(&mut self, key: String, value: bool) -> Result<(), CommandError> {
         match key.as_str() {
             "auto_updates" => self.state.preferences.auto_updates = value,
             "reduce_motion" => self.state.preferences.reduce_motion = value,
             "remember_position" => self.state.preferences.remember_position = value,
             "autoplay" => self.state.preferences.autoplay = value,
-            "hardware_decode" => self.state.preferences.hardware_decode = value,
+            "hardware_decode" => {
+                self.state.preferences.hardware_decode = value;
+                if let Some(kernel) = self.kernel.as_ref() {
+                    kernel.set_hardware_decode(value);
+                }
+            }
+            "video_alpha_packed" => {
+                self.state.preferences.video_alpha_packed = value;
+                self.apply_engine_config();
+            }
+            "screenshot_with_danmaku" => {
+                self.state.preferences.screenshot_with_danmaku = value;
+            }
             "show_danmaku" => {
                 self.state.preferences.show_danmaku = value;
                 self.apply_danmaku();
@@ -1328,6 +1377,14 @@ impl erika::Commands for ErikaEngine {
         player.audio_name.clear();
         player.video_info.clear();
         player.subtitle_file.clear();
+        player.subtitle_delay = 0.0;
+        player.subtitle_delay_text = "0.0s".into();
+        player.subtitle_now.clear();
+        player.container_info.clear();
+        player.diagnostics_summary.clear();
+        player.danmaku_tracks.clear();
+        player.danmaku_tracks.shrink_to_fit();
+        player.has_danmaku_tracks = false;
         player.danmaku_source.clear();
         player.danmaku_count = 0;
         player.sending_danmaku = false;
@@ -1351,6 +1408,28 @@ impl erika::Commands for ErikaEngine {
         self.toggle();
         self.state.player.feedback = true;
         self.feedback_remaining = 0.5;
+        Ok(())
+    }
+
+    fn toggle_mute(&mut self) -> Result<(), CommandError> {
+        let next = !self.state.player.muted;
+        self.set_muted_state(next);
+        Ok(())
+    }
+
+    fn set_muted(&mut self, muted: bool) -> Result<(), CommandError> {
+        self.set_muted_state(muted);
+        Ok(())
+    }
+
+    fn set_debug_hud(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.set_debug_hud_state(enabled);
+        Ok(())
+    }
+
+    fn toggle_debug_hud(&mut self) -> Result<(), CommandError> {
+        let next = !self.state.player.debug_hud;
+        self.set_debug_hud_state(next);
         Ok(())
     }
 
@@ -1471,6 +1550,20 @@ impl erika::Commands for ErikaEngine {
         self.require_playing()?;
         self.save_screenshot()
     }
+    fn set_gif_duration(&mut self, seconds: i64) -> Result<(), CommandError> {
+        self.set_gif_duration_seconds(seconds);
+        Ok(())
+    }
+    fn set_gif_quality(&mut self, quality: GifQuality) -> Result<(), CommandError> {
+        self.set_gif_quality_mode(quality);
+        Ok(())
+    }
+    fn export_gif(&mut self) -> Result<(), CommandError> {
+        self.start_export_gif()
+    }
+    fn export_diagnostics(&mut self) -> Result<(), CommandError> {
+        self.start_export_diagnostics()
+    }
     fn show_matching(&mut self, open: bool) -> Result<(), CommandError> {
         self.require_playing()?;
         if open {
@@ -1542,6 +1635,49 @@ impl erika::Commands for ErikaEngine {
     fn set_danmaku_switch(&mut self, key: String, value: bool) -> Result<(), CommandError> {
         self.danmaku_switch(&key, value)
     }
+    fn set_danmaku_shadow_style(&mut self, style: DanmakuShadowStyle) -> Result<(), CommandError> {
+        self.set_danmaku_shadow(style);
+        Ok(())
+    }
+    fn set_danmaku_limits(
+        &mut self,
+        max_quantity: i64,
+        max_lines_per_mode: i64,
+    ) -> Result<(), CommandError> {
+        self.set_danmaku_density_limits(max_quantity, max_lines_per_mode);
+        Ok(())
+    }
+    fn set_danmaku_font(&mut self, family: String) -> Result<(), CommandError> {
+        self.set_danmaku_font_family(family);
+        Ok(())
+    }
+    fn attach_danmaku_font(&mut self, source: MediaSource) -> Result<(), CommandError> {
+        self.attach_danmaku_font_file(&source);
+        Ok(())
+    }
+    fn clear_danmaku_font(&mut self) -> Result<(), CommandError> {
+        self.clear_danmaku_custom_font();
+        Ok(())
+    }
+    fn add_danmaku_block_word(&mut self, word: String) -> Result<(), CommandError> {
+        self.add_block_word(word);
+        Ok(())
+    }
+    fn remove_danmaku_block_word(&mut self, word: String) -> Result<(), CommandError> {
+        self.remove_block_word(word);
+        Ok(())
+    }
+    fn set_danmaku_track_enabled(&mut self, id: i64, enabled: bool) -> Result<(), CommandError> {
+        self.danmaku_track_enabled(id, enabled);
+        Ok(())
+    }
+    fn shift_danmaku_track_offset(&mut self, id: i64, seconds: f64) -> Result<(), CommandError> {
+        self.danmaku_track_shift_offset(id, seconds)
+    }
+    fn remove_danmaku_track(&mut self, id: i64) -> Result<(), CommandError> {
+        self.danmaku_track_remove(id);
+        Ok(())
+    }
     fn mount_danmaku(&mut self, source: MediaSource) -> Result<(), CommandError> {
         self.mount_danmaku_file(&source);
         Ok(())
@@ -1564,6 +1700,40 @@ impl erika::Commands for ErikaEngine {
             return Err(CommandError::new("no_video", "请先打开视频"));
         }
         self.add_subtitle(&source);
+        Ok(())
+    }
+    fn set_subtitle_delay(&mut self, seconds: f64) -> Result<(), CommandError> {
+        self.set_subtitle_delay_seconds(seconds)
+    }
+    fn shift_subtitle_delay(&mut self, seconds: f64) -> Result<(), CommandError> {
+        self.shift_subtitle_delay_seconds(seconds)
+    }
+    fn remove_subtitle_track(&mut self, id: i64) -> Result<(), CommandError> {
+        self.remove_external_subtitle(id)
+    }
+    fn set_subtitle_color(&mut self, color: SubtitleColor) -> Result<(), CommandError> {
+        self.set_subtitle_style_color(color);
+        Ok(())
+    }
+    fn set_subtitle_alignment(&mut self, alignment: SubtitleAlignment) -> Result<(), CommandError> {
+        self.set_subtitle_style_alignment(alignment);
+        Ok(())
+    }
+    fn set_subtitle_style_number(&mut self, key: String, value: f64) -> Result<(), CommandError> {
+        self.subtitle_style_number(&key, value)
+    }
+    fn set_subtitle_style_switch(&mut self, key: String, value: bool) -> Result<(), CommandError> {
+        self.subtitle_style_switch(&key, value)
+    }
+    fn set_subtitle_font(&mut self, family: String) -> Result<(), CommandError> {
+        self.set_subtitle_font_family(family);
+        Ok(())
+    }
+    fn attach_subtitle_font(&mut self, source: MediaSource) -> Result<(), CommandError> {
+        self.attach_subtitle_font_file(&source)
+    }
+    fn clear_subtitle_font(&mut self) -> Result<(), CommandError> {
+        self.clear_subtitle_custom_font();
         Ok(())
     }
 
@@ -1735,6 +1905,7 @@ impl erika::Commands for ErikaEngine {
         match page {
             SettingsPage::Plugins => self.ensure_plugins_market(),
             SettingsPage::Enhance => self.ensure_enhancements_probed(),
+            SettingsPage::Player => self.refresh_gpu_adapters(),
             _ => {}
         }
         Ok(())
@@ -1788,6 +1959,7 @@ impl erika::Engine for ErikaEngine {
         }
         self.take_probed_capabilities();
         self.take_kernel_results();
+        self.take_export_results();
         self.plugins_wake();
         #[cfg(feature = "bern-module-account")]
         {

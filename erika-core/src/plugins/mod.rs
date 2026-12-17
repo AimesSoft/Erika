@@ -2533,13 +2533,20 @@ impl ErikaEngine {
         };
         self.plugins.opening_profiled_revision = self.match_revision;
         #[cfg(liberika_kernel)]
-        let revision = self.match_revision;
-        #[cfg(liberika_kernel)]
-        in_background(&self.plugins.inbox, move || {
-            let profile =
-                liberika::opening::opening_profile(&url, seconds, 4.0).map(|frames| json!(frames));
-            vec![Done::Opening(revision, profile)]
-        });
+        {
+            let revision = self.match_revision;
+            let config = self.engine_config();
+            let mut request = liberika::MediaRequest::new(url);
+            request.http_headers = self.source_headers.clone();
+            request.http_proxy = config.http_proxy;
+            request.http_read_ahead_bytes = config.http_read_ahead_bytes;
+            request.http_back_buffer_bytes = config.http_back_buffer_bytes;
+            in_background(&self.plugins.inbox, move || {
+                let profile = liberika::opening::opening_profile_with_request(&request, seconds, 4.0)
+                    .map(|frames| json!(frames));
+                vec![Done::Opening(revision, profile)]
+            });
+        }
         #[cfg(not(liberika_kernel))]
         let _ = (url, seconds);
     }

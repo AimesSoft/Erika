@@ -17,13 +17,14 @@ export default function setup(api) {
   document.head.append(stylesheet);
   const player = () => api.media.player('video');
   const encode = (value, out, capacity) => api.write(out, capacity, new TextEncoder().encode(JSON.stringify(value)));
+  const FATAL_OPS = new Set(['open', 'play', 'pause', 'seek']);
   const execute = async (message, current = () => true) => {
     const p = player();
     if (message.op === 'open') {
       p.startAt = message.start;
       await api.media.command('open', 'video', message.url);
       if (current()) await api.media.command('play', 'video');
-    } else if (['play', 'pause', 'seek', 'set_volume'].includes(message.op)) {
+    } else if (['play', 'pause', 'seek', 'set_volume', 'set_muted'].includes(message.op)) {
       await api.media.command(message.op, 'video', message.value);
     } else if (message.op === 'close') await api.media.stop('video');
     else p.setting(message);
@@ -47,7 +48,11 @@ export default function setup(api) {
         request: (ptr, len) => {
           const message = JSON.parse(api.text(ptr, len));
           api.defer(() => {
-            execute(message).catch(error => player().fail(error));
+            execute(message).catch(error => {
+              const p = player();
+              if (FATAL_OPS.has(message.op)) p.fail(error);
+              else p.operations.push({ source: p.source, op: 'setting', error: String(error?.message ?? error) });
+            });
           });
         },
         snapshot: (out, capacity) => encode(player().snapshot(), out, capacity),

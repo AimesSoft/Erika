@@ -246,6 +246,7 @@ impl ErikaEngine {
                 } else {
                     entry.label.clone()
                 },
+                external: false,
             })
             .collect();
     }

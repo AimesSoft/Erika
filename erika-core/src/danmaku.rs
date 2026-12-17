@@ -36,6 +36,18 @@ pub fn initial() -> DanmakuSettings {
         block_bottom: true,
         block_scroll: false,
         random_colors: false,
+        outline_width: 1.0,
+        shadow_style: DanmakuShadowStyle::Strong,
+        shadow_offset: 1.0,
+        track_gap_ratio: 0.15,
+        allow_stacking: false,
+        allow_scroll_overwrite: false,
+        max_quantity: 0,
+        max_lines_per_mode: 0,
+        font_family: String::new(),
+        font_file: String::new(),
+        block_words: Vec::new(),
+        has_block_words: false,
     };
     update_readouts(&mut settings);
     settings
@@ -110,6 +122,16 @@ impl ErikaEngine {
     /// across down to 6.
     pub(super) fn danmaku_config(&self) -> DanmakuConfig {
         let settings = &self.state.danmaku_settings;
+        let mut block_words: Vec<String> = settings
+            .block_words
+            .iter()
+            .map(|item| item.word.clone())
+            .collect();
+        for word in self.plugins.block_words() {
+            if !word.is_empty() && !block_words.iter().any(|existing| existing == &word) {
+                block_words.push(word);
+            }
+        }
         DanmakuConfig {
             enabled: self.state.features.danmaku && self.state.preferences.show_danmaku,
             supersampling: settings.supersampling,
@@ -127,6 +149,18 @@ impl ErikaEngine {
             block_bottom: settings.block_bottom,
             block_scroll: settings.block_scroll,
             random_colors: settings.random_colors,
+            outline_width: settings.outline_width,
+            shadow_style: settings.shadow_style.clone(),
+            shadow_offset: settings.shadow_offset,
+            track_gap_ratio: settings.track_gap_ratio,
+            font_family: settings.font_family.clone(),
+            font_file: settings.font_file.clone(),
+            allow_stacking: settings.allow_stacking,
+            allow_scroll_overwrite: settings.allow_scroll_overwrite,
+            max_quantity: (settings.max_quantity > 0).then(|| settings.max_quantity as u32),
+            max_lines_per_mode: (settings.max_lines_per_mode > 0)
+                .then(|| settings.max_lines_per_mode as u32),
+            block_words,
         }
     }
 
@@ -202,20 +236,44 @@ impl ErikaEngine {
             }
         }
         let settings = &mut self.state.danmaku_settings;
-        match key {
-            "opacity" => settings.opacity = value.clamp(0.0, 1.0),
-            "font_size" => settings.font_size = value.clamp(0.0, 1.0),
-            "speed" => settings.speed = value.clamp(0.0, 1.0),
-            "delay" => settings.delay = value.clamp(-OFFSET_LIMIT, OFFSET_LIMIT),
+        let persisted = match key {
+            "opacity" => {
+                settings.opacity = value.clamp(0.0, 1.0);
+                value
+            }
+            "font_size" => {
+                settings.font_size = value.clamp(0.0, 1.0);
+                value
+            }
+            "speed" => {
+                settings.speed = value.clamp(0.0, 1.0);
+                value
+            }
+            "delay" => {
+                settings.delay = value.clamp(-OFFSET_LIMIT, OFFSET_LIMIT);
+                value
+            }
+            "outline_width" => {
+                settings.outline_width = value.clamp(0.0, 6.0);
+                settings.outline_width
+            }
+            "shadow_offset" => {
+                settings.shadow_offset = value.clamp(0.0, 6.0);
+                settings.shadow_offset
+            }
+            "track_gap_ratio" => {
+                settings.track_gap_ratio = value.clamp(0.0, 1.0);
+                settings.track_gap_ratio
+            }
             _ => {
                 return Err(CommandError::new(
                     "unknown_danmaku_option",
                     "unknown danmaku option",
                 ));
             }
-        }
+        };
         self.db
-            .set_setting(&format!("danmaku.{key}"), Some(&value.to_string()));
+            .set_setting(&format!("danmaku.{key}"), Some(&persisted.to_string()));
         update_readouts(settings);
         self.apply_danmaku();
         Ok(())
@@ -236,6 +294,8 @@ impl ErikaEngine {
             "block_bottom" => settings.block_bottom = value,
             "block_scroll" => settings.block_scroll = value,
             "random_colors" => settings.random_colors = value,
+            "allow_stacking" => settings.allow_stacking = value,
+            "allow_scroll_overwrite" => settings.allow_scroll_overwrite = value,
             _ => {
                 return Err(CommandError::new(
                     "unknown_danmaku_option",
@@ -249,6 +309,160 @@ impl ErikaEngine {
         );
         self.apply_danmaku();
         Ok(())
+    }
+
+    pub(super) fn set_danmaku_shadow(&mut self, style: DanmakuShadowStyle) {
+        self.db
+            .set_setting("danmaku.shadow_style", Some(&format!("{style:?}")));
+        self.state.danmaku_settings.shadow_style = style;
+        self.apply_danmaku();
+    }
+
+    pub(super) fn set_danmaku_density_limits(
+        &mut self,
+        max_quantity: i64,
+        max_lines_per_mode: i64,
+    ) {
+        let max_quantity = max_quantity.clamp(0, 1000);
+        let max_lines_per_mode = max_lines_per_mode.clamp(0, 100);
+        self.state.danmaku_settings.max_quantity = max_quantity;
+        self.state.danmaku_settings.max_lines_per_mode = max_lines_per_mode;
+        self.db
+            .set_setting("danmaku.max_quantity", Some(&max_quantity.to_string()));
+        self.db.set_setting(
+            "danmaku.max_lines_per_mode",
+            Some(&max_lines_per_mode.to_string()),
+        );
+        self.apply_danmaku();
+    }
+
+    pub(super) fn set_danmaku_font_family(&mut self, family: String) {
+        let family = family.trim().to_string();
+        self.state.danmaku_settings.font_family = family.clone();
+        self.db.set_setting(
+            "danmaku.font_family",
+            (!family.is_empty()).then_some(family.as_str()),
+        );
+        self.apply_danmaku();
+    }
+
+    pub(super) fn attach_danmaku_font_file(&mut self, source: &MediaSource) {
+        let file_name = self.source_name(source);
+        let path_str = bern::files::file_path(&source.url)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source.url.trim().to_string());
+        self.state.danmaku_settings.font_file = path_str.clone();
+        self.db.set_setting(
+            "danmaku.font_file",
+            (!path_str.is_empty()).then_some(path_str.as_str()),
+        );
+        self.apply_danmaku();
+        self.notify(Notice::DanmakuFontLoaded { file: file_name });
+    }
+
+    pub(super) fn clear_danmaku_custom_font(&mut self) {
+        self.state.danmaku_settings.font_family.clear();
+        self.state.danmaku_settings.font_file.clear();
+        self.db.set_setting("danmaku.font_family", None);
+        self.db.set_setting("danmaku.font_file", None);
+        self.apply_danmaku();
+        self.notify(Notice::DanmakuFontCleared);
+    }
+
+    pub(super) fn add_block_word(&mut self, word: String) {
+        let word = word.trim().to_string();
+        if word.is_empty() {
+            return;
+        }
+        let words = &mut self.state.danmaku_settings.block_words;
+        if !words.iter().any(|existing| existing.word == word) {
+            words.push(DanmakuBlockWord { word });
+            self.state.danmaku_settings.has_block_words = !words.is_empty();
+            self.save_block_words();
+            self.apply_danmaku();
+        }
+    }
+
+    pub(super) fn remove_block_word(&mut self, word: String) {
+        let word = word.trim();
+        let words = &mut self.state.danmaku_settings.block_words;
+        let before = words.len();
+        words.retain(|existing| existing.word != word);
+        if words.len() != before {
+            self.state.danmaku_settings.has_block_words = !words.is_empty();
+            self.save_block_words();
+            self.apply_danmaku();
+        }
+    }
+
+    fn save_block_words(&self) {
+        let words: Vec<&str> = self
+            .state
+            .danmaku_settings
+            .block_words
+            .iter()
+            .map(|item| item.word.as_str())
+            .collect();
+        if words.is_empty() {
+            self.db.set_setting("danmaku.block_words", None);
+        } else if let Ok(json) = serde_json::to_string(&words) {
+            self.db.set_setting("danmaku.block_words", Some(&json));
+        }
+    }
+
+    pub(super) fn danmaku_track_enabled(&mut self, id: i64, enabled: bool) {
+        if let Some(track) = self
+            .state
+            .player
+            .danmaku_tracks
+            .iter_mut()
+            .find(|track| track.id == id)
+        {
+            track.enabled = enabled;
+        }
+        if let Some(kernel) = self.kernel() {
+            kernel.set_danmaku_track_enabled(id, enabled);
+        }
+    }
+
+    pub(super) fn danmaku_track_shift_offset(
+        &mut self,
+        id: i64,
+        seconds: f64,
+    ) -> Result<(), CommandError> {
+        if !seconds.is_finite() {
+            return Err(CommandError::new("invalid_value", "value must be finite"));
+        }
+        let next = if let Some(track) = self
+            .state
+            .player
+            .danmaku_tracks
+            .iter_mut()
+            .find(|track| track.id == id)
+        {
+            let next = ((track.offset_seconds + seconds) * 10.0).round() / 10.0;
+            let next = next.clamp(-OFFSET_LIMIT, OFFSET_LIMIT);
+            track.offset_seconds = next;
+            track.offset_text = crate::player::format_signed_seconds(next);
+            next
+        } else {
+            ((seconds) * 10.0).round() / 10.0
+        };
+        if let Some(kernel) = self.kernel() {
+            kernel.set_danmaku_track_offset(id, next);
+        }
+        Ok(())
+    }
+
+    pub(super) fn danmaku_track_remove(&mut self, id: i64) {
+        self.state
+            .player
+            .danmaku_tracks
+            .retain(|track| track.id != id);
+        self.state.player.has_danmaku_tracks = !self.state.player.danmaku_tracks.is_empty();
+        if let Some(kernel) = self.kernel() {
+            kernel.remove_danmaku_track(id);
+        }
     }
 
     /// Show danmaku `seconds` later than their own time; negative is earlier.

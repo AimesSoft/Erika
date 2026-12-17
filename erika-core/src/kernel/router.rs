@@ -7,9 +7,9 @@
 
 use super::{
     DanmakuConfig, FilterTarget, Kernel, KernelUpscalerCapabilities, OperationResult, Playback,
-    UpscalerTarget,
+    PlaybackEngineConfig, SubtitleStylePayload, UpscalerTarget,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -134,11 +134,23 @@ impl Kernel for Router {
     fn set_volume(&self, volume: f64) {
         self.active().set_volume(volume);
     }
+    fn set_muted(&self, muted: bool) {
+        self.active().set_muted(muted);
+    }
     fn set_rate(&self, rate: f64) {
         self.active().set_rate(rate);
     }
+    fn set_debug_hud(&self, enabled: bool) {
+        self.active().set_debug_hud(enabled);
+    }
     fn set_hardware_decode(&self, enabled: bool) {
         self.active().set_hardware_decode(enabled);
+    }
+    fn set_engine_config(&self, config: &PlaybackEngineConfig) {
+        self.active().set_engine_config(config);
+    }
+    fn gpu_adapters(&self) -> Vec<(String, String)> {
+        self.active().gpu_adapters()
     }
     fn select_audio(&self, id: i64) {
         self.active().select_audio(id);
@@ -149,11 +161,26 @@ impl Kernel for Router {
     fn add_subtitle(&self, url: &str) {
         self.active().add_subtitle(url);
     }
+    fn remove_subtitle(&self, id: i64) -> Result<(), String> {
+        self.active().remove_subtitle(id)
+    }
     fn set_subtitle_scale(&self, scale: f64) {
         self.active().set_subtitle_scale(scale);
     }
     fn set_subtitle_supersampling(&self, enabled: bool) {
         self.active().set_subtitle_supersampling(enabled);
+    }
+    fn set_subtitle_delay(&self, seconds: f64) {
+        self.active().set_subtitle_delay(seconds);
+    }
+    fn set_subtitle_style(&self, style: &SubtitleStylePayload) {
+        self.active().set_subtitle_style(style);
+    }
+    fn register_subtitle_font_file(&self, path: &Path) -> Result<(), String> {
+        self.active().register_subtitle_font_file(path)
+    }
+    fn clear_subtitle_fonts(&self) {
+        self.active().clear_subtitle_fonts();
     }
     fn upscaler_capabilities(&self) -> KernelUpscalerCapabilities {
         self.active().upscaler_capabilities()
@@ -170,6 +197,15 @@ impl Kernel for Router {
     fn add_danmaku(&self, name: &str, contents: &str) -> Result<usize, String> {
         self.active().add_danmaku(name, contents)
     }
+    fn set_danmaku_track_enabled(&self, id: i64, enabled: bool) {
+        self.active().set_danmaku_track_enabled(id, enabled);
+    }
+    fn set_danmaku_track_offset(&self, id: i64, seconds: f64) {
+        self.active().set_danmaku_track_offset(id, seconds);
+    }
+    fn remove_danmaku_track(&self, id: i64) {
+        self.active().remove_danmaku_track(id);
+    }
     fn send_danmaku(&self, text: &str, rgb: u32) {
         self.active().send_danmaku(text, rgb);
     }
@@ -185,8 +221,25 @@ impl Kernel for Router {
     fn capture(&self, path: &Path, width: Option<u32>) {
         self.active().capture(path, width);
     }
+    fn capture_with_danmaku(&self, path: &Path, width: Option<u32>, with_danmaku: bool) {
+        self.active()
+            .capture_with_danmaku(path, width, with_danmaku);
+    }
     fn capture_now(&self, path: &Path, width: Option<u32>, timeout: Duration) -> bool {
         self.active().capture_now(path, width, timeout)
+    }
+    fn export_gif(
+        &self,
+        output_path: PathBuf,
+        start: f64,
+        end: f64,
+        high_quality: bool,
+    ) -> Result<(), String> {
+        self.active()
+            .export_gif(output_path, start, end, high_quality)
+    }
+    fn export_diagnostics(&self, output_path: PathBuf) -> Result<String, String> {
+        self.active().export_diagnostics(output_path)
     }
     fn close(&self) {
         self.active().close();

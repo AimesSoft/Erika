@@ -107,6 +107,7 @@ fn sync_player(dst: &mut PlayerState, src: &PlayerState, dirty: &mut Vec<usize>)
         shrink_if_empty(&mut dst.chapters);
         shrink_if_empty(&mut dst.progress_strip);
         shrink_if_empty(&mut dst.danmaku_density);
+        shrink_if_empty(&mut dst.danmaku_tracks);
         push_dirty(dirty, F::PLAYER);
     }
 }

@@ -27,7 +27,10 @@ pub struct PlayerDraft {
     /// The television's danmaku field, in place of the seek bar.
     pub saying: bool,
     pub subtitle_file: MediaSource,
+    pub subtitle_font_file: MediaSource,
+    pub subtitle_font_family: String,
     pub danmaku_file: MediaSource,
+    pub quick_block_word: String,
     /// The composer's hexadecimal color, when a plugin shows the field.
     pub color_hex: String,
 }
@@ -110,6 +113,8 @@ pub fn player(
                                 shortcut: app.keys.toggle_danmaku
                             ) => app.set_preference("show_danmaku", !app.preferences.show_danmaku)
                             MenuItem(id: ctx_screenshot, label: tr! { "zh-Hans" => "截图", "en" => "Screenshot" }, icon: "camera", shortcut: app.keys.screenshot) => app.screenshot()
+                            MenuItem(id: ctx_mute, label: tr! { "zh-Hans" => "静音 / 取消静音", "en" => "Toggle mute" }, icon: "speaker.slash.fill", shortcut: app.keys.mute) => app.toggle_mute()
+                            MenuItem(id: ctx_debug_hud, label: tr! { "zh-Hans" => "调试信息", "en" => "Debug HUD" }, icon: "info.circle", shortcut: app.keys.toggle_debug_hud) => app.toggle_debug_hud()
                             MenuItem(
                                 id: ctx_fullscreen,
                                 label: tr! { "zh-Hans" => "切换全屏", "en" => "Toggle full screen" },
@@ -130,6 +135,8 @@ pub fn player(
                     player_desktop_hud(app: app, windows: windows)
                 }
             }
+            Shortcut(key: app.keys.mute) => app.toggle_mute()
+            Shortcut(key: app.keys.toggle_debug_hud) => app.toggle_debug_hud()
             player_notice_toast(app: app)
         }
     }
@@ -677,14 +684,28 @@ pub fn player_top_tools(
                             }
                         }
                     }
+                    if app.player.muted {
+                        IconButton(id: top_unmute, icon: "speaker.slash.fill", font_size: 16, label: tr! { "zh-Hans" => "取消静音", "en" => "Unmute" }) => app.toggle_mute()
+                    }
                     PopoverButton(id: volume, icon: "speaker.wave.2", font_size: 16, label: tr! { "zh-Hans" => "音量", "en" => "Volume" }, presented: draft.volume_open) {
                         Stack(appearance: dark, tint: text.primary) {
                             Column(gap: 12, width: 240, padding: 8) {
                                 Row(align: center) {
                                     Text(content: tr! { "zh-Hans" => "音量", "en" => "Volume" }) Spacer
-                                    Text(content: tr! { "zh-Hans" => "{value}%", "en" => "{value}%"; value: app.player.volume_percent })
+                                    if app.player.muted {
+                                        Text(content: tr! { "zh-Hans" => "已静音", "en" => "Muted" })
+                                    } else {
+                                        Text(content: tr! { "zh-Hans" => "{value}%", "en" => "{value}%"; value: app.player.volume_percent })
+                                    }
                                 }
-                                Slider(id: volume_level, label: tr! { "zh-Hans" => "音量", "en" => "Volume" }, label_hidden: true, current: app.player.volume, continuous: true, min: 0, max: 1) => app.set_player_number("volume", app.player.volume)
+                                Row(gap: 8, align: center) {
+                                    if app.player.muted {
+                                        IconButton(id: volume_unmute, icon: "speaker.slash.fill", label: tr! { "zh-Hans" => "取消静音", "en" => "Unmute" }, prominence: plain) => app.toggle_mute()
+                                    } else {
+                                        IconButton(id: volume_mute, icon: "speaker.wave.2", label: tr! { "zh-Hans" => "静音", "en" => "Mute" }, prominence: plain) => app.toggle_mute()
+                                    }
+                                    Slider(id: volume_level, label: tr! { "zh-Hans" => "音量", "en" => "Volume" }, label_hidden: true, current: app.player.volume, continuous: true, min: 0, max: 1) => app.set_player_number("volume", app.player.volume)
+                                }
                             }
                         }
                     }
@@ -1403,7 +1424,7 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                 }
             }
             Canvas(height: 4)
-            Stack(height: if window.short || window.compact || window.medium { 180 } else if app.player.tab == PlayerTab::Playback { 256 } else { 360 }) {
+            Stack(height: if window.short || window.compact || window.medium { 180 } else { 360 }) {
                 ScrollView {
                     match app.player.tab {
                         PlayerTab::Danmaku => { Column(gap: 0, appear: settings_page_in) {
@@ -1424,6 +1445,18 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                                 Row(gap: 12, height: 46, padding_x: 4, align: center) { Text(content: tr! { "zh-Hans" => "随机染色", "en" => "Random colors" }) Spacer Switch(id: random_colors, label: tr! { "zh-Hans" => "随机染色", "en" => "Random colors" }, label_hidden: true, style: switch, checked: app.danmaku_settings.random_colors) => app.set_danmaku_switch("random_colors", app.danmaku_settings.random_colors) }
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(gap: 12, height: 46, padding_x: 4, align: center) {
+                                    Text(content: tr! { "zh-Hans" => "阴影样式", "en" => "Shadow style" })
+                                    Spacer
+                                    Picker(id: panel_danmaku_shadow, label: tr! { "zh-Hans" => "阴影样式", "en" => "Shadow style" }, label_hidden: true, selected: app.danmaku_settings.shadow_style) => app.set_danmaku_shadow_style(app.danmaku_settings.shadow_style)
+                                }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(gap: 12, padding_x: 4, padding_y: 8, align: center) {
+                                    Text(content: tr! { "zh-Hans" => "描边宽度", "en" => "Outline width" })
+                                    Spacer
+                                    NumberInput(id: panel_danmaku_outline, label: tr! { "zh-Hans" => "描边宽度", "en" => "Outline width" }, label_hidden: true, current: app.danmaku_settings.outline_width, min: 0, max: 6, step: 0.5, precision: 1) => app.set_danmaku_number("outline_width", app.danmaku_settings.outline_width)
+                                }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                                 Column(gap: 4, padding_x: 4, padding_y: 8) {
                                     Row(align: center) {
                                         Text(content: tr! { "zh-Hans" => "弹幕偏移", "en" => "Danmaku delay" }) Spacer
@@ -1432,19 +1465,68 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                     Slider(id: danmaku_delay, label: tr! { "zh-Hans" => "弹幕偏移", "en" => "Danmaku delay" }, label_hidden: true, current: app.danmaku_settings.delay, continuous: true, min: -10, max: 10) => app.set_danmaku_number("delay", app.danmaku_settings.delay)
                                 }
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
-                                Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "来源", "en" => "Sources" }, style: caption) } Spacer }
-                                // The files liberika shows, by name, with the comments they hold.
-                                if app.player.danmaku_count > 0 {
-                                    Row(gap: 12, height: 46, padding_x: 4, align: center) { Text(content: app.player.danmaku_source, lines: 1) Spacer Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "{count} 条", "en" => "{count}"; count: app.player.danmaku_count }, style: body) } }
-                                } else {
-                                    Row(gap: 12, height: 46, padding_x: 4, align: center) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "没有弹幕", "en" => "No danmaku" }) } Spacer }
+                                Row(gap: 6, padding_x: 4, padding_y: 8, align: center) {
+                                    TextInput(id: panel_block_word, label: tr! { "zh-Hans" => "屏蔽词", "en" => "Block word" }, label_hidden: true, value: draft.quick_block_word, prompt: tr! { "zh-Hans" => "添加屏蔽词", "en" => "Add block word" }, submit: clear) => app.add_danmaku_block_word(draft.quick_block_word)
+                                    Button(id: panel_block_word_add, label: tr! { "zh-Hans" => "添加", "en" => "Add" }, shape: capsule, height: 28, clears: draft.quick_block_word) => app.add_danmaku_block_word(draft.quick_block_word)
                                 }
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "来源", "en" => "Sources" }, style: caption) } Spacer }
+                                if app.player.has_danmaku_tracks {
+                                    ForEach(items: app.player.danmaku_tracks, key: id) |track| {
+                                        Column(gap: 6, padding_x: 4, padding_y: 8) {
+                                            Row(gap: 8, align: center) {
+                                                Column(gap: 1) {
+                                                    Text(content: track.name, lines: 1)
+                                                    Stack(variant: panel_secondary) {
+                                                        Text(content: tr! { "zh-Hans" => "{count} 条", "en" => "{count}"; count: track.count }, style: caption)
+                                                    }
+                                                }
+                                                Spacer
+                                                Switch(id: danmaku_track_enabled, label: track.name, label_hidden: true, style: switch, checked: track.enabled) => app.set_danmaku_track_enabled(track.id, track.enabled)
+                                                IconButton(id: remove_danmaku_track, icon: "trash", label: tr! { "zh-Hans" => "移除", "en" => "Remove" }, prominence: plain) => app.remove_danmaku_track(track.id)
+                                            }
+                                            Row(gap: 6, align: center) {
+                                                Button(id: danmaku_track_earlier, label: tr! { "zh-Hans" => "-0.5s", "en" => "-0.5s" }, shape: capsule, height: 26) => app.shift_danmaku_track_offset(track.id, -0.5)
+                                                Stack(variant: panel_secondary) { Text(content: track.offset_text, style: caption) }
+                                                Button(id: danmaku_track_later, label: tr! { "zh-Hans" => "+0.5s", "en" => "+0.5s" }, shape: capsule, height: 26) => app.shift_danmaku_track_offset(track.id, 0.5)
+                                                Spacer
+                                            }
+                                        }
+                                        Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                    }
+                                } else if app.player.danmaku_count > 0 {
+                                    Row(gap: 12, height: 46, padding_x: 4, align: center) { Text(content: app.player.danmaku_source, lines: 1) Spacer Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "{count} 条", "en" => "{count}"; count: app.player.danmaku_count }, style: body) } }
+                                    Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                } else {
+                                    Row(gap: 12, height: 46, padding_x: 4, align: center) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "没有弹幕", "en" => "No danmaku" }) } Spacer }
+                                    Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                }
                                 // A television has no files to mount.
                                 if !window.tv { Row(gap: 12, height: 46, padding_x: 4, align: center) { Text(content: tr! { "zh-Hans" => "挂载本地弹幕", "en" => "Local danmaku" }) Spacer Button(id: local_danmaku, label: tr! { "zh-Hans" => "xml / json", "en" => "xml / json" }, prominence: plain, pick: draft.danmaku_file, files: ".xml .json") => app.mount_danmaku(draft.danmaku_file) } }
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                             } }
                         PlayerTab::Subtitles => { Column(gap: 0, appear: settings_page_in) {
+                                Watch(value: app.player.subtitle_style.font_family) => draft.subtitle_font_family.set(app.player.subtitle_style.font_family)
+                                if app.player.subtitle_now != "" {
+                                    Column(gap: 0, padding_x: 4, padding_y: 6) {
+                                        Stack(variant: document_block, align: leading) {
+                                            Row(padding: 8) {
+                                                Text(content: app.player.subtitle_now, style: caption, lines: 3)
+                                                Spacer
+                                            }
+                                        }
+                                    }
+                                    Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                }
+                                Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "延迟", "en" => "Timing" }, style: caption) } Spacer }
+                                Row(gap: 6, height: 44, padding_x: 4, align: center) {
+                                    Text(content: tr! { "zh-Hans" => "字幕延迟", "en" => "Delay" })
+                                    Spacer
+                                    Button(id: subtitle_delay_earlier, label: tr! { "zh-Hans" => "-0.5s", "en" => "-0.5s" }, shape: capsule, height: 28) => app.shift_subtitle_delay(-0.5)
+                                    Button(id: subtitle_delay_reset, label: app.player.subtitle_delay_text, shape: capsule, height: 28, enabled: app.player.subtitle_delay < -0.05 || app.player.subtitle_delay > 0.05) => app.set_subtitle_delay(0.0)
+                                    Button(id: subtitle_delay_later, label: tr! { "zh-Hans" => "+0.5s", "en" => "+0.5s" }, shape: capsule, height: 28) => app.shift_subtitle_delay(0.5)
+                                }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                                 Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "样式", "en" => "Style" }, style: caption) } Spacer }
                                 Column(gap: 4, padding_x: 4, padding_y: 8) {
                                     Row(align: center) {
@@ -1457,15 +1539,75 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                 Row(gap: 12, height: 46, padding_x: 4, align: center) { Text(content: tr! { "zh-Hans" => "高清字幕", "en" => "High-resolution subtitles" }) Spacer Switch(id: subtitle_supersampling, label: tr! { "zh-Hans" => "高清字幕", "en" => "High-resolution subtitles" }, label_hidden: true, style: switch, checked: app.player.subtitle_supersampling) => app.set_subtitle_supersampling(app.player.subtitle_supersampling) }
                                 Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "文字更清晰，大小不变；性能不足时自动降低精度。", "en" => "Sharper text at the same size; adjusts automatically for performance." }, style: caption) }
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(gap: 12, padding_x: 4, padding_y: 8, align: center) {
+                                    Text(content: tr! { "zh-Hans" => "颜色", "en" => "Color" })
+                                    Spacer
+                                    Picker(id: subtitle_color, label: tr! { "zh-Hans" => "颜色", "en" => "Color" }, label_hidden: true, selected: app.player.subtitle_style.color, style: menu) => app.set_subtitle_color(app.player.subtitle_style.color)
+                                }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(gap: 12, padding_x: 4, padding_y: 8, align: center) {
+                                    Text(content: tr! { "zh-Hans" => "描边宽度", "en" => "Outline width" })
+                                    Spacer
+                                    NumberInput(id: subtitle_outline_width, label: tr! { "zh-Hans" => "描边宽度", "en" => "Outline width" }, label_hidden: true, current: app.player.subtitle_style.outline_width, min: 0, max: 10, step: 0.5, precision: 1) => app.set_subtitle_style_number("outline_width", app.player.subtitle_style.outline_width)
+                                }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(gap: 12, padding_x: 4, padding_y: 8, align: center) {
+                                    Text(content: tr! { "zh-Hans" => "阴影深度", "en" => "Shadow depth" })
+                                    Spacer
+                                    NumberInput(id: subtitle_shadow_depth, label: tr! { "zh-Hans" => "阴影深度", "en" => "Shadow depth" }, label_hidden: true, current: app.player.subtitle_style.shadow_depth, min: 0, max: 10, step: 0.5, precision: 1) => app.set_subtitle_style_number("shadow_depth", app.player.subtitle_style.shadow_depth)
+                                }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Column(gap: 6, padding_x: 4, padding_y: 8) {
+                                    Text(content: tr! { "zh-Hans" => "对齐", "en" => "Alignment" })
+                                    Picker(id: subtitle_alignment, label: tr! { "zh-Hans" => "对齐", "en" => "Alignment" }, label_hidden: true, selected: app.player.subtitle_style.alignment, style: segmented) => app.set_subtitle_alignment(app.player.subtitle_style.alignment)
+                                }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(gap: 12, padding_x: 4, padding_y: 8, align: center) {
+                                    Text(content: tr! { "zh-Hans" => "垂直边距", "en" => "Vertical margin" })
+                                    Spacer
+                                    NumberInput(id: subtitle_margin_vertical, label: tr! { "zh-Hans" => "垂直边距", "en" => "Vertical margin" }, label_hidden: true, current: app.player.subtitle_style.margin_vertical, min: 0, max: 400, step: 10, precision: 0) => app.set_subtitle_style_number("margin_vertical", app.player.subtitle_style.margin_vertical)
+                                }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(gap: 12, height: 46, padding_x: 4, align: center) { Text(content: tr! { "zh-Hans" => "粗体", "en" => "Bold" }) Spacer Switch(id: subtitle_bold, label: tr! { "zh-Hans" => "粗体", "en" => "Bold" }, label_hidden: true, style: switch, checked: app.player.subtitle_style.bold) => app.set_subtitle_style_switch("bold", app.player.subtitle_style.bold) }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(gap: 12, height: 46, padding_x: 4, align: center) { Text(content: tr! { "zh-Hans" => "覆盖 ASS 样式", "en" => "Override ASS style" }) Spacer Switch(id: subtitle_override_ass, label: tr! { "zh-Hans" => "覆盖 ASS 样式", "en" => "Override ASS style" }, label_hidden: true, style: switch, checked: app.player.subtitle_style.override_ass) => app.set_subtitle_style_switch("override_ass", app.player.subtitle_style.override_ass) }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "字体", "en" => "Font" }, style: caption) } Spacer }
+                                Column(gap: 8, padding_x: 4, padding_y: 6) {
+                                    Row(gap: 6, align: center) {
+                                        TextInput(id: subtitle_font_family, label: tr! { "zh-Hans" => "字体名称", "en" => "Font family" }, label_hidden: true, value: draft.subtitle_font_family, prompt: tr! { "zh-Hans" => "Noto Sans CJK SC", "en" => "Noto Sans CJK SC" }) => app.set_subtitle_font(draft.subtitle_font_family)
+                                        Button(id: subtitle_font_apply, label: tr! { "zh-Hans" => "应用", "en" => "Apply" }, shape: capsule, height: 28) => app.set_subtitle_font(draft.subtitle_font_family)
+                                    }
+                                    if app.player.subtitle_style.font_file != "" {
+                                        Stack(variant: panel_secondary) {
+                                            Text(content: app.player.subtitle_style.font_file, style: caption, lines: 1)
+                                        }
+                                    }
+                                    Row(gap: 8, align: center) {
+                                        if !window.tv {
+                                            Button(id: subtitle_font_file, label: tr! { "zh-Hans" => "字体文件…", "en" => "Font file…" }, shape: capsule, height: 28, pick: draft.subtitle_font_file, files: ".ttf .otf .ttc") => app.attach_subtitle_font(draft.subtitle_font_file)
+                                        }
+                                        if app.player.subtitle_style.font_family != "" || app.player.subtitle_style.font_file != "" {
+                                            Button(id: subtitle_font_clear, label: tr! { "zh-Hans" => "清除", "en" => "Clear" }, prominence: plain) => app.clear_subtitle_font()
+                                        }
+                                        Spacer
+                                    }
+                                }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                                 Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "轨道", "en" => "Tracks" }, style: caption) } Spacer }
                                 // The media's own tracks, as the file names them.
                                 ForEach(items: app.player.subtitle_tracks, key: id) |track| {
-                                    Button(id: subtitle_track, label: track.name, variant: player_picture) {
-                                        Row(gap: 12, height: 46, padding_x: 4, align: center) {
-                                            Text(content: track.name, lines: 1) Spacer
-                                            if app.player.subtitle_track == track.id { Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) } }
+                                    Row(gap: 6, height: 46, padding_x: 4, align: center) {
+                                        Button(id: subtitle_track, label: track.name, variant: player_picture, width: fill) {
+                                            Row(gap: 12, height: 46, align: center) {
+                                                Text(content: track.name, lines: 1) Spacer
+                                                if app.player.subtitle_track == track.id { Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) } }
+                                            }
+                                        } => app.select_subtitle_track(track.id)
+                                        if track.external {
+                                            IconButton(id: remove_subtitle_track, icon: "trash", label: tr! { "zh-Hans" => "移除", "en" => "Remove" }, prominence: plain) => app.remove_subtitle_track(track.id)
                                         }
-                                    } => app.select_subtitle_track(track.id)
+                                    }
                                     Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                                 }
                                 Button(id: subtitles_off, label: tr! { "zh-Hans" => "关闭字幕", "en" => "Subtitles off" }, variant: player_picture) {
@@ -1487,9 +1629,20 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                 Column(gap: 4, padding_x: 4, padding_y: 8) {
                                     Row(align: center) {
                                         Text(content: tr! { "zh-Hans" => "音量", "en" => "Volume" }) Spacer
-                                        Text(content: tr! { "zh-Hans" => "{value}%", "en" => "{value}%"; value: app.player.volume_percent })
+                                        if app.player.muted {
+                                            Text(content: tr! { "zh-Hans" => "已静音", "en" => "Muted" })
+                                        } else {
+                                            Text(content: tr! { "zh-Hans" => "{value}%", "en" => "{value}%"; value: app.player.volume_percent })
+                                        }
                                     }
-                                    Slider(id: volume, label: tr! { "zh-Hans" => "音量", "en" => "Volume" }, label_hidden: true, current: app.player.volume, continuous: true, min: 0, max: 1) => app.set_player_number("volume", app.player.volume)
+                                    Row(gap: 8, align: center) {
+                                        if app.player.muted {
+                                            IconButton(id: audio_unmute, icon: "speaker.slash.fill", label: tr! { "zh-Hans" => "取消静音", "en" => "Unmute" }, prominence: plain) => app.toggle_mute()
+                                        } else {
+                                            IconButton(id: audio_mute, icon: "speaker.wave.2", label: tr! { "zh-Hans" => "静音", "en" => "Mute" }, prominence: plain) => app.toggle_mute()
+                                        }
+                                        Slider(id: volume, label: tr! { "zh-Hans" => "音量", "en" => "Volume" }, label_hidden: true, current: app.player.volume, continuous: true, min: 0, max: 1) => app.set_player_number("volume", app.player.volume)
+                                    }
                                 }
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                                 Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "音轨", "en" => "Audio tracks" }, style: caption) } Spacer }
@@ -1530,10 +1683,62 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                     player_plugin_settings(app: app)
                                     Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                                 }
-                                Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "信息", "en" => "Information" }, style: caption) } Spacer }
+                                Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "导出", "en" => "Export" }, style: caption) } Spacer }
+                                Column(gap: 8, padding_x: 4, padding_y: 8) {
+                                    Row(gap: 8, align: center) {
+                                        Text(content: tr! { "zh-Hans" => "GIF 时长", "en" => "GIF duration" })
+                                        Spacer
+                                        Switch(id: gif_3s, label: tr! { "zh-Hans" => "3s", "en" => "3s" }, checked: app.player.gif_duration_seconds == 3, style: button, shape: capsule, height: 28) => app.set_gif_duration(3)
+                                        Switch(id: gif_5s, label: tr! { "zh-Hans" => "5s", "en" => "5s" }, checked: app.player.gif_duration_seconds == 5, style: button, shape: capsule, height: 28) => app.set_gif_duration(5)
+                                        Switch(id: gif_8s, label: tr! { "zh-Hans" => "8s", "en" => "8s" }, checked: app.player.gif_duration_seconds == 8, style: button, shape: capsule, height: 28) => app.set_gif_duration(8)
+                                    }
+                                    Row(gap: 8, align: center) {
+                                        Text(content: tr! { "zh-Hans" => "画质", "en" => "Quality" })
+                                        Spacer
+                                        Picker(id: gif_quality, label: tr! { "zh-Hans" => "画质", "en" => "Quality" }, label_hidden: true, selected: app.player.gif_quality) => app.set_gif_quality(app.player.gif_quality)
+                                    }
+                                    Row(gap: 8, align: center) {
+                                        if app.player.exporting_gif {
+                                            Button(id: exporting_gif, label: tr! { "zh-Hans" => "导出中…", "en" => "Exporting…" }, shape: capsule, height: 30, enabled: false) => app.export_gif()
+                                        } else {
+                                            Button(id: export_gif, icon: "film", label: tr! { "zh-Hans" => "导出 GIF", "en" => "Export GIF" }, shape: capsule, height: 30, enabled: app.video) => app.export_gif()
+                                        }
+                                        Button(id: panel_screenshot, icon: "camera", label: tr! { "zh-Hans" => "截图", "en" => "Screenshot" }, shape: capsule, height: 30) => app.screenshot()
+                                        Spacer
+                                    }
+                                }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "信息与诊断", "en" => "Info and Diagnostics" }, style: caption) } Spacer }
                                 Row(gap: 12, height: 46, padding_x: 4, align: center) { Text(content: tr! { "zh-Hans" => "播放内核", "en" => "Playback engine" }) Spacer Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "liberika", "en" => "liberika" }, style: body) } }
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                                 Row(gap: 12, height: 46, padding_x: 4, align: center) { Text(content: tr! { "zh-Hans" => "视频", "en" => "Video" }) Spacer Stack(variant: panel_secondary) { Text(content: app.player.video_info, style: body) } }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                if app.player.container_info != "" {
+                                    Row(gap: 12, padding_x: 4, padding_y: 10, align: center) {
+                                        Text(content: tr! { "zh-Hans" => "封装", "en" => "Container" })
+                                        Spacer
+                                        Stack(variant: panel_secondary) { Text(content: app.player.container_info, style: body, lines: 2) }
+                                    }
+                                    Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                }
+                                if app.player.diagnostics_summary != "" {
+                                    Column(gap: 0, padding_x: 4, padding_y: 8) {
+                                        Stack(variant: document_block, align: leading) {
+                                            Row(padding: 8) {
+                                                Text(content: app.player.diagnostics_summary, style: code, lines: 6)
+                                                Spacer
+                                            }
+                                        }
+                                    }
+                                    Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                }
+                                Row(gap: 12, height: 46, padding_x: 4, align: center) { Text(content: tr! { "zh-Hans" => "调试信息", "en" => "Debug HUD" }) Spacer Switch(id: debug_hud, label: tr! { "zh-Hans" => "调试信息", "en" => "Debug HUD" }, label_hidden: true, style: switch, checked: app.player.debug_hud) => app.set_debug_hud(app.player.debug_hud) }
+                                Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
+                                Row(gap: 12, height: 46, padding_x: 4, align: center) {
+                                    Text(content: tr! { "zh-Hans" => "诊断日志", "en" => "Diagnostics" })
+                                    Spacer
+                                    Button(id: panel_export_diagnostics, label: tr! { "zh-Hans" => "导出", "en" => "Export" }, shape: capsule, height: 28) => app.export_diagnostics()
+                                }
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                             } }
                     }
@@ -1594,12 +1799,17 @@ pub fn player_subtitle_menu(app: erika::Client, #[session] draft: PlayerDraft) -
                                                 }
                                             } => app.select_subtitle_track(-1)
                                             ForEach(items: app.player.subtitle_tracks, key: id) |track| {
-                                                Button(id: quick_subtitle_track, label: track.name, variant: row) {
-                                                    Row(gap: 10, height: 32, padding_x: 4, align: center) {
-                                                        Text(content: track.name, lines: 1) Spacer
-                                                        if app.player.subtitle_track == track.id { Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) } }
+                                                Row(gap: 4, align: center) {
+                                                    Button(id: quick_subtitle_track, label: track.name, variant: row, width: fill) {
+                                                        Row(gap: 10, height: 32, padding_x: 4, align: center) {
+                                                            Text(content: track.name, lines: 1) Spacer
+                                                            if app.player.subtitle_track == track.id { Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) } }
+                                                        }
+                                                    } => app.select_subtitle_track(track.id)
+                                                    if track.external {
+                                                        IconButton(id: quick_remove_subtitle, icon: "trash", label: tr! { "zh-Hans" => "移除", "en" => "Remove" }, prominence: plain) => app.remove_subtitle_track(track.id)
                                                     }
-                                                } => app.select_subtitle_track(track.id)
+                                                }
                                             }
                                         }
                                     }

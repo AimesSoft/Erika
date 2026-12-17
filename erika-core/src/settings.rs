@@ -178,15 +178,28 @@ pub fn default_preferences() -> Preferences {
         update_channel: UpdateChannel::Stable,
         speed: PlaybackSpeed::Normal,
         danmaku_area: DanmakuArea::Half,
+        hdr_output: HdrOutputMode::Auto,
+        decode_backend: DecodeBackend::Auto,
+        renderer_backend: RendererBackend::Auto,
+        video_alpha_packed: false,
+        screenshot_with_danmaku: false,
+        gpu_adapter: "0".into(),
+        gpu_adapters: Vec::new(),
+        has_gpu_adapters: false,
+        http_proxy: String::new(),
+        http_read_ahead_mb: 0,
+        http_back_buffer_mb: 0,
+        is_windows: cfg!(target_os = "windows"),
+        is_linux: cfg!(all(target_os = "linux", not(target_env = "ohos"))),
+        is_android: cfg!(target_os = "android"),
+        is_web: cfg!(target_arch = "wasm32"),
     }
 }
 pub fn feature_selection(enabled: &[String]) -> FeatureSelection {
     FeatureSelection {
         account: cfg!(feature = "bern-module-account") && enabled.iter().any(|id| id == "account"),
         danmaku: cfg!(feature = "bern-module-danmaku") && enabled.iter().any(|id| id == "danmaku"),
-        enhance: cfg!(feature = "bern-module-enhance")
-            && !cfg!(target_arch = "wasm32")
-            && enabled.iter().any(|id| id == "enhance"),
+        enhance: cfg!(feature = "bern-module-enhance") && enabled.iter().any(|id| id == "enhance"),
         library: cfg!(feature = "bern-module-library") && enabled.iter().any(|id| id == "library"),
         anime: cfg!(feature = "bern-module-anime") && enabled.iter().any(|id| id == "anime"),
         sync: cfg!(feature = "bern-module-sync") && enabled.iter().any(|id| id == "sync"),

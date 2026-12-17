@@ -225,6 +225,120 @@ pub mod erika {
     }
 
     #[value]
+    pub enum HdrOutputMode {
+        #[label(tr! { "zh-Hans" => "自动（HDR 直通）", "en" => "Auto (HDR Passthrough)" })]
+        Auto,
+        #[label(tr! { "zh-Hans" => "SDR 色调映射", "en" => "SDR Tone Mapping" })]
+        Sdr,
+    }
+
+    #[value]
+    pub enum DecodeBackend {
+        #[label(tr! { "zh-Hans" => "自动", "en" => "Auto" })]
+        Auto,
+        #[label(tr! { "zh-Hans" => "软件解码", "en" => "Software" })]
+        Software,
+        #[label(tr! { "zh-Hans" => "CUDA / NVDEC", "en" => "CUDA / NVDEC" })]
+        Cuda,
+        #[label(tr! { "zh-Hans" => "VA-API", "en" => "VA-API" })]
+        Vaapi,
+        #[label(tr! { "zh-Hans" => "MediaCodec（Surface 直通）", "en" => "MediaCodec (Surface)" })]
+        MediaCodec,
+        #[label(tr! { "zh-Hans" => "MediaCodec（ByteBuffer）", "en" => "MediaCodec (ByteBuffer)" })]
+        MediaCodecByteBuffer,
+    }
+
+    #[value]
+    pub enum RendererBackend {
+        #[label(tr! { "zh-Hans" => "自动", "en" => "Auto" })]
+        Auto,
+        #[label(tr! { "zh-Hans" => "平台原生", "en" => "Platform Native" })]
+        PlatformNative,
+        #[label(tr! { "zh-Hans" => "wgpu", "en" => "wgpu" })]
+        Wgpu,
+    }
+
+    #[value]
+    pub enum DanmakuShadowStyle {
+        #[label(tr! { "zh-Hans" => "无", "en" => "None" })]
+        None,
+        #[label(tr! { "zh-Hans" => "柔和", "en" => "Soft" })]
+        Soft,
+        #[label(tr! { "zh-Hans" => "中等", "en" => "Medium" })]
+        Medium,
+        #[label(tr! { "zh-Hans" => "强烈", "en" => "Strong" })]
+        Strong,
+    }
+
+    #[value]
+    pub enum SubtitleColor {
+        #[label(tr! { "zh-Hans" => "默认", "en" => "Default" })]
+        Default,
+        #[label(tr! { "zh-Hans" => "白色", "en" => "White" })]
+        White,
+        #[label(tr! { "zh-Hans" => "黄色", "en" => "Yellow" })]
+        Yellow,
+        #[label(tr! { "zh-Hans" => "青色", "en" => "Cyan" })]
+        Cyan,
+        #[label(tr! { "zh-Hans" => "绿色", "en" => "Green" })]
+        Green,
+    }
+
+    #[value]
+    pub enum SubtitleAlignment {
+        #[label(tr! { "zh-Hans" => "默认", "en" => "Default" })]
+        Default,
+        #[label(tr! { "zh-Hans" => "底部居中", "en" => "Bottom" })]
+        Bottom,
+        #[label(tr! { "zh-Hans" => "顶部居中", "en" => "Top" })]
+        Top,
+    }
+
+    #[value]
+    pub enum GifQuality {
+        #[label(tr! { "zh-Hans" => "标准", "en" => "Normal" })]
+        Normal,
+        #[label(tr! { "zh-Hans" => "高质量", "en" => "High" })]
+        High,
+    }
+
+    #[value]
+    pub struct GpuAdapterOption {
+        pub id: String,
+        #[content]
+        pub name: String,
+    }
+
+    #[value]
+    pub struct DanmakuTrackItem {
+        pub id: i64,
+        #[content]
+        pub name: String,
+        #[content]
+        pub source: String,
+        pub enabled: bool,
+        pub offset_seconds: f64,
+        #[content]
+        pub offset_text: String,
+        pub count: i64,
+    }
+
+    #[value]
+    pub struct SubtitleStyleSettings {
+        pub color: SubtitleColor,
+        pub outline_width: f64,
+        pub shadow_depth: f64,
+        pub alignment: SubtitleAlignment,
+        pub margin_vertical: f64,
+        pub bold: bool,
+        #[content]
+        pub font_family: String,
+        #[content]
+        pub font_file: String,
+        pub override_ass: bool,
+    }
+
+    #[value]
     pub enum FeaturePreset {
         #[label(tr! { "zh-Hans" => "纯粹播放", "en" => "Pure playback" })]
         Pure,
@@ -273,6 +387,26 @@ pub mod erika {
         pub update_channel: UpdateChannel,
         pub speed: PlaybackSpeed,
         pub danmaku_area: DanmakuArea,
+        pub hdr_output: HdrOutputMode,
+        pub decode_backend: DecodeBackend,
+        pub renderer_backend: RendererBackend,
+        pub video_alpha_packed: bool,
+        pub screenshot_with_danmaku: bool,
+        /// `"0"` for the system default adapter, or a decimal LUID.
+        #[content]
+        pub gpu_adapter: String,
+        pub gpu_adapters: Vec<GpuAdapterOption>,
+        pub has_gpu_adapters: bool,
+        #[content]
+        pub http_proxy: String,
+        /// `0` uses the engine default (2 MiB).
+        pub http_read_ahead_mb: i64,
+        /// `0` uses the engine default (16 MiB).
+        pub http_back_buffer_mb: i64,
+        pub is_windows: bool,
+        pub is_linux: bool,
+        pub is_android: bool,
+        pub is_web: bool,
     }
     #[value]
     pub struct FeatureSelection {
@@ -324,6 +458,22 @@ pub mod erika {
         FrameCorners,
         #[label(tr! { "zh-Hans" => "硬件解码", "en" => "Hardware Decoding" })]
         HardwareDecode,
+        #[label(tr! { "zh-Hans" => "HDR 输出", "en" => "HDR Output" })]
+        HdrOutput,
+        #[label(tr! { "zh-Hans" => "解码后端", "en" => "Decode Backend" })]
+        DecodeBackend,
+        #[label(tr! { "zh-Hans" => "渲染后端", "en" => "Renderer Backend" })]
+        RendererBackend,
+        #[label(tr! { "zh-Hans" => "渲染显卡", "en" => "GPU Adapter" })]
+        GpuAdapter,
+        #[label(tr! { "zh-Hans" => "透明视频（Alpha 打包）", "en" => "Packed Alpha Video" })]
+        VideoAlphaPacked,
+        #[label(tr! { "zh-Hans" => "截图包含弹幕", "en" => "Include Danmaku in Screenshots" })]
+        ScreenshotWithDanmaku,
+        #[label(tr! { "zh-Hans" => "HTTP 代理", "en" => "HTTP Proxy" })]
+        HttpProxy,
+        #[label(tr! { "zh-Hans" => "网络缓冲", "en" => "HTTP Buffers" })]
+        HttpBuffers,
         #[label(tr! { "zh-Hans" => "显示弹幕", "en" => "Show Danmaku" })]
         ShowDanmaku,
         #[label(tr! { "zh-Hans" => "弹幕不透明度", "en" => "Danmaku Opacity" })]
@@ -332,6 +482,14 @@ pub mod erika {
         DanmakuFontSize,
         #[label(tr! { "zh-Hans" => "弹幕显示区域", "en" => "Danmaku Display Area" })]
         DanmakuArea,
+        #[label(tr! { "zh-Hans" => "弹幕描边与阴影", "en" => "Danmaku Outline and Shadow" })]
+        DanmakuAppearance,
+        #[label(tr! { "zh-Hans" => "弹幕数量与堆叠限制", "en" => "Danmaku Limits and Stacking" })]
+        DanmakuDensityLimits,
+        #[label(tr! { "zh-Hans" => "弹幕字体", "en" => "Danmaku Font" })]
+        DanmakuFont,
+        #[label(tr! { "zh-Hans" => "弹幕屏蔽词", "en" => "Danmaku Block Words" })]
+        DanmakuBlockWords,
         #[label(tr! { "zh-Hans" => "弹弹play 自动匹配", "en" => "Automatically Match with Dandanplay" })]
         AutoMatch,
         #[label(tr! { "zh-Hans" => "播放前加载弹幕", "en" => "Load Danmaku Before Playback" })]
@@ -788,6 +946,38 @@ pub mod erika {
         },
         #[label(tr! { "zh-Hans" => "快捷键已全部恢复默认", "en" => "Every shortcut is back to its default" })]
         ShortcutsReset,
+        #[label(tr! { "zh-Hans" => "正在导出 GIF 动图…", "en" => "Exporting GIF…" })]
+        GifExportStarted,
+        #[label(tr! { "zh-Hans" => "已导出 GIF：图片 › Erika › {file}", "en" => "GIF exported: Pictures › Erika › {file}" })]
+        GifExported {
+            #[content]
+            file: String,
+        },
+        #[label(tr! { "zh-Hans" => "已导出播放诊断：{file}", "en" => "Diagnostics exported: {file}" })]
+        DiagnosticsExported {
+            #[content]
+            file: String,
+        },
+        #[label(tr! { "zh-Hans" => "HTTP 代理已更新，将于下次打开网络视频时生效", "en" => "HTTP proxy updated; applies to the next network video" })]
+        HttpProxyUpdated,
+        #[label(tr! { "zh-Hans" => "已清除 HTTP 代理，将使用系统默认设置", "en" => "HTTP proxy cleared; using system defaults" })]
+        HttpProxyCleared,
+        #[label(tr! { "zh-Hans" => "已移除外挂字幕轨", "en" => "External subtitle track removed" })]
+        SubtitleRemoved,
+        #[label(tr! { "zh-Hans" => "已加载字幕字体：{file}", "en" => "Subtitle font loaded: {file}" })]
+        SubtitleFontLoaded {
+            #[content]
+            file: String,
+        },
+        #[label(tr! { "zh-Hans" => "已清除自定义字幕字体", "en" => "Custom subtitle fonts cleared" })]
+        SubtitleFontsCleared,
+        #[label(tr! { "zh-Hans" => "已加载弹幕字体：{file}", "en" => "Danmaku font loaded: {file}" })]
+        DanmakuFontLoaded {
+            #[content]
+            file: String,
+        },
+        #[label(tr! { "zh-Hans" => "已清除自定义弹幕字体", "en" => "Custom danmaku font cleared" })]
+        DanmakuFontCleared,
     }
 
     /// The line under the title of what plays.
@@ -854,6 +1044,7 @@ pub mod erika {
         pub id: i64,
         #[content]
         pub name: String,
+        pub external: bool,
     }
 
     /// One selectable upscaler or post-processing filter option discovered
@@ -943,6 +1134,29 @@ pub mod erika {
         /// Ignore the comments' own colors and give each a stable one from
         /// the colorful sending palette, as NipaPlay's 随机染色 does.
         pub random_colors: bool,
+        pub outline_width: f64,
+        pub shadow_style: DanmakuShadowStyle,
+        pub shadow_offset: f64,
+        pub track_gap_ratio: f64,
+        pub allow_stacking: bool,
+        pub allow_scroll_overwrite: bool,
+        /// `0` means unlimited.
+        pub max_quantity: i64,
+        /// `0` means unlimited.
+        pub max_lines_per_mode: i64,
+        #[content]
+        pub font_family: String,
+        #[content]
+        pub font_file: String,
+        pub block_words: Vec<DanmakuBlockWord>,
+        pub has_block_words: bool,
+    }
+
+    /// A built-in danmaku block word entry.
+    #[value]
+    pub struct DanmakuBlockWord {
+        #[content]
+        pub word: String,
     }
 
     /// A color the danmaku composer offers.
@@ -1148,6 +1362,23 @@ pub mod erika {
         pub danmaku_density_color: PluginColor,
         /// Pre-playback loading overlay while recognition and danmaku load before play.
         pub loading: PlayerLoading,
+        pub muted: bool,
+        pub debug_hud: bool,
+        pub subtitle_delay: f64,
+        #[content]
+        pub subtitle_delay_text: String,
+        pub subtitle_style: SubtitleStyleSettings,
+        #[content]
+        pub subtitle_now: String,
+        #[content]
+        pub container_info: String,
+        #[content]
+        pub diagnostics_summary: String,
+        pub danmaku_tracks: Vec<DanmakuTrackItem>,
+        pub has_danmaku_tracks: bool,
+        pub exporting_gif: bool,
+        pub gif_duration_seconds: i64,
+        pub gif_quality: GifQuality,
     }
 
     /// An action with a keyboard shortcut, as 「设置 › 快捷键」 lists it.
@@ -1166,6 +1397,10 @@ pub mod erika {
         ToggleDanmaku,
         #[label(tr! { "zh-Hans" => "截图", "en" => "Screenshot" })]
         Screenshot,
+        #[label(tr! { "zh-Hans" => "静音", "en" => "Mute" })]
+        Mute,
+        #[label(tr! { "zh-Hans" => "调试信息", "en" => "Debug HUD" })]
+        ToggleDebugHud,
         #[label(tr! { "zh-Hans" => "返回 / 关闭", "en" => "Back / Close" })]
         Back,
         #[label(tr! { "zh-Hans" => "确认", "en" => "Confirm" })]
@@ -1200,6 +1435,8 @@ pub mod erika {
         pub fullscreen: String,
         pub toggle_danmaku: String,
         pub screenshot: String,
+        pub mute: String,
+        pub toggle_debug_hud: String,
         pub back: String,
         pub confirm: String,
         pub open_file: String,
@@ -1538,6 +1775,17 @@ pub mod erika {
         #[errors("invalid_rate")]
         fn set_rate(&mut self, rate: f64) -> Result<(), CommandError>;
         fn set_danmaku_area(&mut self, value: DanmakuArea) -> Result<(), CommandError>;
+        fn set_hdr_output(&mut self, mode: HdrOutputMode) -> Result<(), CommandError>;
+        fn set_decode_backend(&mut self, backend: DecodeBackend) -> Result<(), CommandError>;
+        fn set_renderer_backend(&mut self, backend: RendererBackend) -> Result<(), CommandError>;
+        fn set_gpu_adapter(&mut self, adapter_id: String) -> Result<(), CommandError>;
+        #[errors("invalid_proxy")]
+        fn set_http_proxy(&mut self, proxy: String) -> Result<(), CommandError>;
+        fn set_http_buffers(
+            &mut self,
+            read_ahead_mb: i64,
+            back_buffer_mb: i64,
+        ) -> Result<(), CommandError>;
         fn set_preference(&mut self, key: String, value: bool) -> Result<(), CommandError>;
         fn set_module(&mut self, id: String, enabled: bool) -> Result<(), CommandError>;
         fn apply_preset(&mut self, preset: FeaturePreset) -> Result<(), CommandError>;
@@ -1799,6 +2047,10 @@ pub mod erika {
 
         /// Pause, or play on.
         fn toggle_pause(&mut self) -> Result<(), CommandError>;
+        fn toggle_mute(&mut self) -> Result<(), CommandError>;
+        fn set_muted(&mut self, muted: bool) -> Result<(), CommandError>;
+        fn set_debug_hud(&mut self, enabled: bool) -> Result<(), CommandError>;
+        fn toggle_debug_hud(&mut self) -> Result<(), CommandError>;
         fn player_tick(&mut self) -> Result<(), CommandError>;
         /// A request of remote access: `state` or `command`, in JSON.
         #[cfg(feature = "bern-module-remote")]
@@ -1830,6 +2082,10 @@ pub mod erika {
         /// Save the picture on screen, with its subtitles, at the video's
         /// size in Pictures › Erika.
         fn screenshot(&mut self) -> Result<(), CommandError>;
+        fn set_gif_duration(&mut self, seconds: i64) -> Result<(), CommandError>;
+        fn set_gif_quality(&mut self, quality: GifQuality) -> Result<(), CommandError>;
+        fn export_gif(&mut self) -> Result<(), CommandError>;
+        fn export_diagnostics(&mut self) -> Result<(), CommandError>;
         fn show_matching(&mut self, open: bool) -> Result<(), CommandError>;
         fn search_matching(&mut self, query: String) -> Result<(), CommandError>;
         fn set_matching_target(&mut self, target: MatchingTarget) -> Result<(), CommandError>;
@@ -1843,14 +2099,32 @@ pub mod erika {
         /// Cancel pre-playback danmaku loading and stay on the current screen.
         fn cancel_danmaku_preload(&mut self) -> Result<(), CommandError>;
         fn send_danmaku(&mut self, text: String) -> Result<(), CommandError>;
-        /// Set a danmaku slider: `opacity`, `font_size`, `speed` (0 to 1)
-        /// or `delay` (seconds).
+        /// Set a danmaku slider: `opacity`, `font_size`, `speed` (0 to 1),
+        /// `delay` (seconds), `outline_width`, `shadow_offset` or `track_gap_ratio`.
         #[errors("unknown_danmaku_option")]
         fn set_danmaku_number(&mut self, key: String, value: f64) -> Result<(), CommandError>;
         /// Set `supersampling`, `merge`, `block_top`, `block_bottom`,
-        /// `block_scroll` or `random_colors`.
+        /// `block_scroll`, `random_colors`, `allow_stacking` or `allow_scroll_overwrite`.
         #[errors("unknown_danmaku_option")]
         fn set_danmaku_switch(&mut self, key: String, value: bool) -> Result<(), CommandError>;
+        fn set_danmaku_shadow_style(&mut self, style: DanmakuShadowStyle) -> Result<(), CommandError>;
+        fn set_danmaku_limits(
+            &mut self,
+            max_quantity: i64,
+            max_lines_per_mode: i64,
+        ) -> Result<(), CommandError>;
+        fn set_danmaku_font(&mut self, family: String) -> Result<(), CommandError>;
+        fn attach_danmaku_font(&mut self, source: MediaSource) -> Result<(), CommandError>;
+        fn clear_danmaku_font(&mut self) -> Result<(), CommandError>;
+        fn add_danmaku_block_word(&mut self, word: String) -> Result<(), CommandError>;
+        fn remove_danmaku_block_word(&mut self, word: String) -> Result<(), CommandError>;
+        fn set_danmaku_track_enabled(&mut self, id: i64, enabled: bool) -> Result<(), CommandError>;
+        fn shift_danmaku_track_offset(
+            &mut self,
+            id: i64,
+            seconds: f64,
+        ) -> Result<(), CommandError>;
+        fn remove_danmaku_track(&mut self, id: i64) -> Result<(), CommandError>;
         /// Show the comments of a Bilibili xml or Dandanplay json file over
         /// what plays.
         fn mount_danmaku(&mut self, source: MediaSource) -> Result<(), CommandError>;
@@ -1868,6 +2142,30 @@ pub mod erika {
         #[errors("invalid_color")]
         fn set_danmaku_color_hex(&mut self, hex: String) -> Result<(), CommandError>;
         fn attach_subtitle(&mut self, source: MediaSource) -> Result<(), CommandError>;
+        fn set_subtitle_delay(&mut self, seconds: f64) -> Result<(), CommandError>;
+        fn shift_subtitle_delay(&mut self, seconds: f64) -> Result<(), CommandError>;
+        #[errors("no_such_track", "cannot_remove_track")]
+        fn remove_subtitle_track(&mut self, id: i64) -> Result<(), CommandError>;
+        fn set_subtitle_color(&mut self, color: SubtitleColor) -> Result<(), CommandError>;
+        fn set_subtitle_alignment(
+            &mut self,
+            alignment: SubtitleAlignment,
+        ) -> Result<(), CommandError>;
+        #[errors("unknown_subtitle_option")]
+        fn set_subtitle_style_number(
+            &mut self,
+            key: String,
+            value: f64,
+        ) -> Result<(), CommandError>;
+        #[errors("unknown_subtitle_option")]
+        fn set_subtitle_style_switch(
+            &mut self,
+            key: String,
+            value: bool,
+        ) -> Result<(), CommandError>;
+        fn set_subtitle_font(&mut self, family: String) -> Result<(), CommandError>;
+        fn attach_subtitle_font(&mut self, source: MediaSource) -> Result<(), CommandError>;
+        fn clear_subtitle_font(&mut self) -> Result<(), CommandError>;
 
         fn set_accent(&mut self, accent: Accent) -> Result<(), CommandError>;
 
@@ -2097,6 +2395,64 @@ impl Default for erika::ResourceSearchState {
             error: String::new(),
             items: Vec::new(),
             has_items: false,
+        }
+    }
+}
+
+impl Default for erika::HdrOutputMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl Default for erika::DecodeBackend {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl Default for erika::RendererBackend {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl Default for erika::DanmakuShadowStyle {
+    fn default() -> Self {
+        Self::Strong
+    }
+}
+
+impl Default for erika::SubtitleColor {
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
+impl Default for erika::SubtitleAlignment {
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
+impl Default for erika::GifQuality {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl Default for erika::SubtitleStyleSettings {
+    fn default() -> Self {
+        Self {
+            color: erika::SubtitleColor::Default,
+            outline_width: 2.0,
+            shadow_depth: 0.0,
+            alignment: erika::SubtitleAlignment::Default,
+            margin_vertical: 54.0,
+            bold: false,
+            font_family: String::new(),
+            font_file: String::new(),
+            override_ass: false,
         }
     }
 }

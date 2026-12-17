@@ -7,6 +7,8 @@ function clientId() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+const FATAL_OPS = new Set(['open', 'play', 'pause', 'seek']);
+
 /** Browser executor for the native WebUI engine. Retries exchange observations,
  * never user commands; acknowledged command IDs are scheduled exactly once. */
 export class RemotePlayback {
@@ -71,7 +73,11 @@ export class RemotePlayback {
       this.queue = this.queue.then(async () => {
         if (!current()) return;
         try { await this.execute(message, current); }
-        catch (error) { if (current()) p.fail(error); }
+        catch (error) {
+          if (!current()) return;
+          if (FATAL_OPS.has(message?.op)) p.fail(error);
+          else p.operations.push({ source: p.source ?? null, op: 'setting', error: String(error?.message ?? error) });
+        }
       });
     }
   }

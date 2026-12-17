@@ -67,7 +67,11 @@ impl Transport {
         self.pending.clear();
         self.results.clear();
         self.operations.clear();
-        self.snapshot = json!({"source":url});
+        let upscaler = self.snapshot.get("upscaler").cloned();
+        self.snapshot = match upscaler {
+            Some(upscaler) if !upscaler.is_null() => json!({"source":url, "upscaler":upscaler}),
+            _ => json!({"source":url}),
+        };
         Ok(())
     }
     pub fn send(&mut self, message: Value) {
@@ -197,5 +201,53 @@ mod tests {
             .insert("two".into(), Instant::now() - Duration::from_secs(11));
         assert!(t.read(Read::Snapshot)["error"].is_string());
         assert!(t.prepare("blob:two").is_err());
+    }
+
+    #[test]
+    fn preserves_upscaler_capabilities_across_prepare_and_forwards_new_commands() {
+        let mut t = Transport::default();
+        let exchange = |t: &mut Transport, client, packet: Value| -> Value {
+            serde_json::from_str(&t.exchange(client, &packet.to_string()).unwrap()).unwrap()
+        };
+        let init_report = json!({
+            "generation": 0,
+            "report": 1,
+            "snapshot": {
+                "source": null,
+                "muted": true,
+                "upscaler": {
+                    "requestedMode": "off",
+                    "activeBackend": "off",
+                    "supported": true,
+                    "halfFloat": true,
+                    "fallbackCount": 0,
+                    "upscaledFrames": 0,
+                    "lastError": null,
+                    "availableModes": ["off", "fsr1", "anime4k_m", "custom"]
+                }
+            }
+        });
+        exchange(&mut t, "browser-a", init_report);
+        assert_eq!(t.read(Read::Snapshot)["upscaler"]["supported"], true);
+        assert_eq!(t.read(Read::Snapshot)["muted"], true);
+
+        t.register("browser-a", "blob:video", "ep01.mkv").unwrap();
+        t.prepare("blob:video").unwrap();
+        assert_eq!(
+            t.read(Read::Snapshot)["upscaler"]["supported"],
+            true,
+            "upscaler capabilities should survive prepare()"
+        );
+        t.send(json!({"op": "set_muted", "value": true}));
+        t.send(json!({"op": "setUpscaler", "mode": "anime4k_m"}));
+        t.send(json!({"op": "subtitleDelay", "value": 0.5}));
+        let reply = exchange(&mut t, "browser-a", json!({}));
+        let ops: Vec<&str> = reply["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|cmd| cmd["message"]["op"].as_str())
+            .collect();
+        assert_eq!(ops, vec!["set_muted", "setUpscaler", "subtitleDelay"]);
     }
 }

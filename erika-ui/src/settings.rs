@@ -17,6 +17,10 @@ pub struct SettingsDraft {
     pub page: SettingsPage,
     pub query: String,
     pub danmaku_file: MediaSource,
+    pub danmaku_font_file: MediaSource,
+    pub danmaku_font_family: String,
+    pub danmaku_block_word: String,
+    pub http_proxy: String,
     /// The pages pushed over 「账号同步」.
     pub sync_path: Vec<SyncPage>,
 }
@@ -738,17 +742,74 @@ pub fn app_icon_skin(app: erika::Client) -> impl View {
     }
 }
 #[component]
-pub fn settings_player(app: erika::Client) -> impl View {
+pub fn settings_player(app: erika::Client, #[session] draft: SettingsDraft) -> impl View {
     ui! {
         Form(title: tr! { "zh-Hans" => "播放", "en" => "Playback" }, variant: settings_form, appear: settings_page_in) {
+            Watch(value: app.preferences.is_windows) => app.visit_settings_page(SettingsPage::Player)
+            Watch(value: app.preferences.http_proxy) => draft.http_proxy.set(app.preferences.http_proxy)
             Section(title: tr! { "zh-Hans" => "播放", "en" => "Playback" }) {
                 Picker(id: speed, label: tr! { "zh-Hans" => "默认倍速", "en" => "Default speed" }, selected: app.preferences.speed, style: menu) => app.set_speed(app.preferences.speed)
                 Switch(id: skip_segments, label: tr! { "zh-Hans" => "片头／片尾跳过提示", "en" => "Opening / ending skip hint" }, checked: app.player.skip_intro, style: switch) => app.set_skip_intro(app.player.skip_intro)
                 Switch(id: remember_position, label: tr! { "zh-Hans" => "记住播放位置", "en" => "Remember playback position" }, checked: app.preferences.remember_position, style: switch) => app.set_preference("remember_position", app.preferences.remember_position)
                 Switch(id: autoplay, label: tr! { "zh-Hans" => "自动连播下一集", "en" => "Automatically play next episode" }, checked: app.preferences.autoplay, style: switch) => app.set_preference("autoplay", app.preferences.autoplay)
             }
-            Section(title: tr! { "zh-Hans" => "解码", "en" => "Decoding" }) {
+            Section(title: tr! { "zh-Hans" => "输出与渲染", "en" => "Output and Rendering" }) {
                 Switch(id: hardware_decode, label: tr! { "zh-Hans" => "硬件解码", "en" => "Hardware decoding" }, checked: app.preferences.hardware_decode, style: switch) => app.set_preference("hardware_decode", app.preferences.hardware_decode)
+                if app.preferences.is_android {
+                    Picker(id: decode_backend_android, label: tr! { "zh-Hans" => "解码后端", "en" => "Decode backend" }, selected: app.preferences.decode_backend, style: menu) {
+                        PickerOption(value: DecodeBackend::Auto, label: tr! { "zh-Hans" => "自动", "en" => "Auto" })
+                        PickerOption(value: DecodeBackend::Software, label: tr! { "zh-Hans" => "软件解码", "en" => "Software" })
+                        PickerOption(value: DecodeBackend::MediaCodec, label: tr! { "zh-Hans" => "MediaCodec（Surface 直通）", "en" => "MediaCodec (Surface)" })
+                        PickerOption(value: DecodeBackend::MediaCodecByteBuffer, label: tr! { "zh-Hans" => "MediaCodec（ByteBuffer）", "en" => "MediaCodec (ByteBuffer)" })
+                    } => app.set_decode_backend(app.preferences.decode_backend)
+                } else if app.preferences.is_linux {
+                    Picker(id: decode_backend_linux, label: tr! { "zh-Hans" => "解码后端", "en" => "Decode backend" }, selected: app.preferences.decode_backend, style: menu) {
+                        PickerOption(value: DecodeBackend::Auto, label: tr! { "zh-Hans" => "自动", "en" => "Auto" })
+                        PickerOption(value: DecodeBackend::Software, label: tr! { "zh-Hans" => "软件解码", "en" => "Software" })
+                        PickerOption(value: DecodeBackend::Cuda, label: tr! { "zh-Hans" => "CUDA / NVDEC", "en" => "CUDA / NVDEC" })
+                        PickerOption(value: DecodeBackend::Vaapi, label: tr! { "zh-Hans" => "VA-API", "en" => "VA-API" })
+                    } => app.set_decode_backend(app.preferences.decode_backend)
+                } else if app.preferences.is_windows {
+                    Picker(id: decode_backend_windows, label: tr! { "zh-Hans" => "解码后端", "en" => "Decode backend" }, selected: app.preferences.decode_backend, style: menu) {
+                        PickerOption(value: DecodeBackend::Auto, label: tr! { "zh-Hans" => "自动", "en" => "Auto" })
+                        PickerOption(value: DecodeBackend::Software, label: tr! { "zh-Hans" => "软件解码", "en" => "Software" })
+                        PickerOption(value: DecodeBackend::Cuda, label: tr! { "zh-Hans" => "CUDA / NVDEC", "en" => "CUDA / NVDEC" })
+                    } => app.set_decode_backend(app.preferences.decode_backend)
+                } else {
+                    Picker(id: decode_backend, label: tr! { "zh-Hans" => "解码后端", "en" => "Decode backend" }, selected: app.preferences.decode_backend, style: menu) {
+                        PickerOption(value: DecodeBackend::Auto, label: tr! { "zh-Hans" => "自动", "en" => "Auto" })
+                        PickerOption(value: DecodeBackend::Software, label: tr! { "zh-Hans" => "软件解码", "en" => "Software" })
+                    } => app.set_decode_backend(app.preferences.decode_backend)
+                }
+                Picker(id: renderer_backend, label: tr! { "zh-Hans" => "渲染后端", "en" => "Renderer backend" }, selected: app.preferences.renderer_backend, style: menu) => app.set_renderer_backend(app.preferences.renderer_backend)
+                if app.preferences.has_gpu_adapters {
+                    Picker(id: gpu_adapter, label: tr! { "zh-Hans" => "渲染显卡", "en" => "GPU adapter" }, items: app.preferences.gpu_adapters, key: id, item_label: name, selected: app.preferences.gpu_adapter, style: menu) => app.set_gpu_adapter(app.preferences.gpu_adapter)
+                }
+                Picker(id: hdr_output, label: tr! { "zh-Hans" => "HDR 输出", "en" => "HDR output" }, selected: app.preferences.hdr_output, style: menu) => app.set_hdr_output(app.preferences.hdr_output)
+                Switch(id: video_alpha_packed, label: tr! { "zh-Hans" => "透明视频（Alpha 打包）", "en" => "Packed alpha video" }, checked: app.preferences.video_alpha_packed, style: switch) => app.set_preference("video_alpha_packed", app.preferences.video_alpha_packed)
+                Switch(id: screenshot_with_danmaku, label: tr! { "zh-Hans" => "截图包含弹幕", "en" => "Include danmaku in screenshots" }, checked: app.preferences.screenshot_with_danmaku, style: switch) => app.set_preference("screenshot_with_danmaku", app.preferences.screenshot_with_danmaku)
+            }
+            if !app.preferences.is_web {
+                Section(title: tr! { "zh-Hans" => "网络与缓冲", "en" => "Network and Buffers" }) {
+                    Row(gap: 8, align: center) {
+                        Text(content: tr! { "zh-Hans" => "HTTP 代理", "en" => "HTTP proxy" }, style: body)
+                        Spacer
+                        TextInput(id: http_proxy, label: tr! { "zh-Hans" => "HTTP 代理", "en" => "HTTP proxy" }, label_hidden: true, value: draft.http_proxy, prompt: tr! { "zh-Hans" => "http://127.0.0.1:7890", "en" => "http://127.0.0.1:7890" }) => app.set_http_proxy(draft.http_proxy)
+                        Button(id: http_proxy_save, label: tr! { "zh-Hans" => "保存", "en" => "Save" }) => app.set_http_proxy(draft.http_proxy)
+                        if app.preferences.http_proxy != "" {
+                            Button(id: http_proxy_clear, label: tr! { "zh-Hans" => "清空", "en" => "Clear" }, prominence: plain) => app.set_http_proxy("")
+                        }
+                    }
+                    NumberInput(id: http_read_ahead, label: tr! { "zh-Hans" => "预读缓冲 (MB)", "en" => "Read-ahead buffer (MB)" }, current: app.preferences.http_read_ahead_mb, min: 0, max: 256, step: 1, precision: 0) => app.set_http_buffers(app.preferences.http_read_ahead_mb, app.preferences.http_back_buffer_mb)
+                    NumberInput(id: http_back_buffer, label: tr! { "zh-Hans" => "回退缓冲 (MB)", "en" => "Back buffer (MB)" }, current: app.preferences.http_back_buffer_mb, min: 0, max: 512, step: 1, precision: 0) => app.set_http_buffers(app.preferences.http_read_ahead_mb, app.preferences.http_back_buffer_mb)
+                }
+            }
+            Section(title: tr! { "zh-Hans" => "诊断", "en" => "Diagnostics" }) {
+                Row(gap: 12, align: center) {
+                    Text(content: tr! { "zh-Hans" => "诊断日志", "en" => "Diagnostics log" }, style: body)
+                    Spacer
+                    Button(id: export_diagnostics, label: tr! { "zh-Hans" => "导出", "en" => "Export" }) => app.export_diagnostics()
+                }
             }
         }
     }
@@ -758,6 +819,7 @@ pub fn settings_player(app: erika::Client) -> impl View {
 pub fn settings_danmaku(app: erika::Client, #[session] draft: SettingsDraft) -> impl View {
     ui! {
         Form(title: tr! { "zh-Hans" => "弹幕", "en" => "Danmaku" }, variant: settings_form, appear: settings_page_in) {
+            Watch(value: app.danmaku_settings.font_family) => draft.danmaku_font_family.set(app.danmaku_settings.font_family)
             Section(title: tr! { "zh-Hans" => "显示", "en" => "Display" }) {
                 Switch(id: show_danmaku, label: tr! { "zh-Hans" => "显示弹幕", "en" => "Show danmaku" }, checked: app.preferences.show_danmaku, style: switch) => app.set_preference("show_danmaku", app.preferences.show_danmaku)
                 Column(gap: 4) {
@@ -782,6 +844,57 @@ pub fn settings_danmaku(app: erika::Client, #[session] draft: SettingsDraft) -> 
                     }
                     Spacer
                     Switch(id: random_colors, label: tr! { "zh-Hans" => "随机染色", "en" => "Random colors" }, label_hidden: true, checked: app.danmaku_settings.random_colors, style: switch) => app.set_danmaku_switch("random_colors", app.danmaku_settings.random_colors)
+                }
+            }
+            Section(title: tr! { "zh-Hans" => "外观", "en" => "Appearance" }) {
+                NumberInput(id: danmaku_outline_width, label: tr! { "zh-Hans" => "描边宽度", "en" => "Outline width" }, current: app.danmaku_settings.outline_width, min: 0, max: 6, step: 0.5, precision: 1) => app.set_danmaku_number("outline_width", app.danmaku_settings.outline_width)
+                Picker(id: danmaku_shadow_style, label: tr! { "zh-Hans" => "阴影样式", "en" => "Shadow style" }, selected: app.danmaku_settings.shadow_style, style: segmented) => app.set_danmaku_shadow_style(app.danmaku_settings.shadow_style)
+                NumberInput(id: danmaku_shadow_offset, label: tr! { "zh-Hans" => "阴影偏移", "en" => "Shadow offset" }, current: app.danmaku_settings.shadow_offset, min: 0, max: 6, step: 0.5, precision: 1) => app.set_danmaku_number("shadow_offset", app.danmaku_settings.shadow_offset)
+                NumberInput(id: danmaku_track_gap, label: tr! { "zh-Hans" => "轨道间距", "en" => "Track gap" }, current: app.danmaku_settings.track_gap_ratio, min: 0, max: 1, step: 0.05, precision: 2) => app.set_danmaku_number("track_gap_ratio", app.danmaku_settings.track_gap_ratio)
+            }
+            Section(title: tr! { "zh-Hans" => "字体", "en" => "Font" }) {
+                Row(gap: 8, align: center) {
+                    Text(content: tr! { "zh-Hans" => "字体名称", "en" => "Font family" }, style: body)
+                    Spacer
+                    TextInput(id: danmaku_font_family, label: tr! { "zh-Hans" => "字体名称", "en" => "Font family" }, label_hidden: true, value: draft.danmaku_font_family, prompt: tr! { "zh-Hans" => "PingFang SC", "en" => "PingFang SC" }) => app.set_danmaku_font(draft.danmaku_font_family)
+                    Button(id: danmaku_font_save, label: tr! { "zh-Hans" => "应用", "en" => "Apply" }) => app.set_danmaku_font(draft.danmaku_font_family)
+                }
+                if !window.tv {
+                    Row(gap: 12, align: center) {
+                        Text(content: tr! { "zh-Hans" => "字体文件", "en" => "Font file" }, style: body)
+                        Spacer
+                        if app.danmaku_settings.font_file != "" {
+                            Text(content: app.danmaku_settings.font_file, style: caption, emphasis: secondary, lines: 1)
+                        }
+                        Button(id: danmaku_font_file, label: tr! { "zh-Hans" => "选择…", "en" => "Choose…" }, pick: draft.danmaku_font_file, files: ".ttf .otf .ttc") => app.attach_danmaku_font(draft.danmaku_font_file)
+                    }
+                }
+                if app.danmaku_settings.font_family != "" || app.danmaku_settings.font_file != "" {
+                    Row(gap: 12, align: center) {
+                        Spacer
+                        Button(id: danmaku_font_clear, label: tr! { "zh-Hans" => "清除字体", "en" => "Clear font" }, prominence: plain) => app.clear_danmaku_font()
+                    }
+                }
+            }
+            Section(title: tr! { "zh-Hans" => "排版与数量上限", "en" => "Layout and Limits" }) {
+                Switch(id: danmaku_allow_stacking, label: tr! { "zh-Hans" => "允许堆叠", "en" => "Allow stacking" }, checked: app.danmaku_settings.allow_stacking, style: switch) => app.set_danmaku_switch("allow_stacking", app.danmaku_settings.allow_stacking)
+                Switch(id: danmaku_allow_scroll_overwrite, label: tr! { "zh-Hans" => "允许滚动弹幕覆盖", "en" => "Allow scrolling overwrite" }, checked: app.danmaku_settings.allow_scroll_overwrite, style: switch) => app.set_danmaku_switch("allow_scroll_overwrite", app.danmaku_settings.allow_scroll_overwrite)
+                NumberInput(id: danmaku_max_quantity, label: tr! { "zh-Hans" => "同屏数量上限", "en" => "Max on-screen count" }, current: app.danmaku_settings.max_quantity, min: 0, max: 1000, step: 10, precision: 0) => app.set_danmaku_limits(app.danmaku_settings.max_quantity, app.danmaku_settings.max_lines_per_mode)
+                NumberInput(id: danmaku_max_lines, label: tr! { "zh-Hans" => "每模式最大行数", "en" => "Max lines per mode" }, current: app.danmaku_settings.max_lines_per_mode, min: 0, max: 100, step: 1, precision: 0) => app.set_danmaku_limits(app.danmaku_settings.max_quantity, app.danmaku_settings.max_lines_per_mode)
+            }
+            Section(title: tr! { "zh-Hans" => "屏蔽词", "en" => "Block Words" }) {
+                Row(gap: 8, align: center) {
+                    TextInput(id: danmaku_block_word_input, label: tr! { "zh-Hans" => "屏蔽词", "en" => "Block word" }, label_hidden: true, value: draft.danmaku_block_word, prompt: tr! { "zh-Hans" => "关键词", "en" => "Keyword" }, submit: clear) => app.add_danmaku_block_word(draft.danmaku_block_word)
+                    Button(id: danmaku_block_word_add, label: tr! { "zh-Hans" => "添加", "en" => "Add" }, clears: draft.danmaku_block_word) => app.add_danmaku_block_word(draft.danmaku_block_word)
+                }
+                if app.danmaku_settings.has_block_words {
+                    ForEach(items: app.danmaku_settings.block_words, key: word) |item| {
+                        Row(gap: 12, align: center) {
+                            Text(content: item.word, style: body, lines: 1)
+                            Spacer
+                            IconButton(id: remove_danmaku_block_word, icon: "trash", label: tr! { "zh-Hans" => "移除", "en" => "Remove" }, prominence: plain) => app.remove_danmaku_block_word(item.word)
+                        }
+                    }
                 }
             }
             Section(title: tr! { "zh-Hans" => "来源", "en" => "Sources" }) {
@@ -1170,6 +1283,22 @@ pub fn settings_keys(app: erika::Client) -> impl View {
                         IconButton(id: key_screenshot_default, icon: "arrow.triangle.2.circlepath", label: tr! { "zh-Hans" => "恢复默认", "en" => "Restore default" }, prominence: plain) => app.reset_shortcut(KeyAction::Screenshot)
                     }
                     ShortcutInput(id: key_screenshot, label: tr! { "zh-Hans" => "截图", "en" => "Screenshot" }, label_hidden: true, current: app.keys.screenshot) => app.set_shortcut(KeyAction::Screenshot, app.keys.screenshot)
+                }
+                Row(gap: 8, align: center) {
+                    Text(content: tr! { "zh-Hans" => "静音", "en" => "Mute" }, style: body)
+                    Spacer
+                    if app.keys.mute != app.default_keys.mute {
+                        IconButton(id: key_mute_default, icon: "arrow.triangle.2.circlepath", label: tr! { "zh-Hans" => "恢复默认", "en" => "Restore default" }, prominence: plain) => app.reset_shortcut(KeyAction::Mute)
+                    }
+                    ShortcutInput(id: key_mute, label: tr! { "zh-Hans" => "静音", "en" => "Mute" }, label_hidden: true, current: app.keys.mute) => app.set_shortcut(KeyAction::Mute, app.keys.mute)
+                }
+                Row(gap: 8, align: center) {
+                    Text(content: tr! { "zh-Hans" => "调试信息", "en" => "Debug HUD" }, style: body)
+                    Spacer
+                    if app.keys.toggle_debug_hud != app.default_keys.toggle_debug_hud {
+                        IconButton(id: key_toggle_debug_hud_default, icon: "arrow.triangle.2.circlepath", label: tr! { "zh-Hans" => "恢复默认", "en" => "Restore default" }, prominence: plain) => app.reset_shortcut(KeyAction::ToggleDebugHud)
+                    }
+                    ShortcutInput(id: key_toggle_debug_hud, label: tr! { "zh-Hans" => "调试信息", "en" => "Debug HUD" }, label_hidden: true, current: app.keys.toggle_debug_hud) => app.set_shortcut(KeyAction::ToggleDebugHud, app.keys.toggle_debug_hud)
                 }
             }
             Section(title: tr! { "zh-Hans" => "通用", "en" => "General" }) {

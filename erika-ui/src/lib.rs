@@ -809,6 +809,7 @@ pub fn app(
                         CommandItem(id: menu_speed_double, label: tr! { "zh-Hans" => "2.0×", "en" => "2.0×" }, checked: app.preferences.speed == PlaybackSpeed::Double) => app.set_speed(PlaybackSpeed::Double)
                     }
                     Divider
+                    CommandItem(id: menu_mute, label: tr! { "zh-Hans" => "静音", "en" => "Mute" }, shortcut: app.keys.mute, checked: app.player.muted, enabled: app.playing) => app.toggle_mute()
                     CommandItem(id: menu_screenshot, label: tr! { "zh-Hans" => "截图", "en" => "Screenshot" }, shortcut: app.keys.screenshot, enabled: app.playing) => app.screenshot()
                 }
                 CommandMenu(role: view) {
@@ -816,6 +817,7 @@ pub fn app(
                     if build.modules.danmaku {
                         CommandItem(id: menu_danmaku, label: tr! { "zh-Hans" => "显示弹幕", "en" => "Show Danmaku" }, shortcut: app.keys.toggle_danmaku, checked: app.preferences.show_danmaku, enabled: app.features.danmaku) => app.set_preference("show_danmaku", !app.preferences.show_danmaku)
                     }
+                    CommandItem(id: menu_debug_hud, label: tr! { "zh-Hans" => "调试信息", "en" => "Debug HUD" }, shortcut: app.keys.toggle_debug_hud, checked: app.player.debug_hud, enabled: app.playing) => app.toggle_debug_hud()
                 }
                 CommandMenu(role: help) {
                     CommandItem(id: menu_help, label: tr! { "zh-Hans" => "Erika 帮助", "en" => "Erika Help" }, shortcut: "cmd+?") => app.show_help(true)

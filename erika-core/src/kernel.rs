@@ -10,9 +10,69 @@ mod router;
 
 mod web;
 
+use erika_protocol::erika::{
+    DanmakuShadowStyle, DecodeBackend, HdrOutputMode, RendererBackend, SubtitleAlignment,
+    SubtitleColor,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Engine-level playback/network/renderer configuration pushed to the kernel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaybackEngineConfig {
+    pub hdr_output: HdrOutputMode,
+    pub decode_backend: DecodeBackend,
+    pub renderer_backend: RendererBackend,
+    pub video_alpha_packed: bool,
+    pub gpu_adapter_luid: u64,
+    pub http_proxy: Option<String>,
+    pub http_read_ahead_bytes: Option<u64>,
+    pub http_back_buffer_bytes: Option<u64>,
+}
+
+/// Subtitle rendering style payload sent to the kernel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubtitleStylePayload {
+    pub color: SubtitleColor,
+    pub outline_width: f64,
+    pub shadow_depth: f64,
+    pub alignment: SubtitleAlignment,
+    pub margin_vertical: i64,
+    pub bold: bool,
+    pub font_family: String,
+    pub font_file: String,
+    pub override_ass: bool,
+    pub font_bytes: Option<Vec<u8>>,
+}
+
+impl Default for SubtitleStylePayload {
+    fn default() -> Self {
+        Self {
+            color: SubtitleColor::Default,
+            outline_width: 2.0,
+            shadow_depth: 0.0,
+            alignment: SubtitleAlignment::Default,
+            margin_vertical: 54,
+            bold: false,
+            font_family: String::new(),
+            font_file: String::new(),
+            override_ass: false,
+            font_bytes: None,
+        }
+    }
+}
+
+/// A danmaku track snapshot reported by the active kernel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KernelDanmakuTrack {
+    pub id: i64,
+    pub name: String,
+    pub source: String,
+    pub enabled: bool,
+    pub offset_seconds: f64,
+    pub count: i64,
+}
 
 /// One built-in upscaler mode discovered from the active playback kernel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,16 +180,31 @@ pub trait Kernel: Send + Sync {
     fn pause(&self);
     fn seek(&self, seconds: f64);
     fn set_volume(&self, volume: f64);
+    fn set_muted(&self, _muted: bool) {}
     fn set_rate(&self, rate: f64);
+    fn set_debug_hud(&self, _enabled: bool) {}
     /// Applied when opening the next media source.
     fn set_hardware_decode(&self, _enabled: bool) {}
+    fn set_engine_config(&self, _config: &PlaybackEngineConfig) {}
+    fn gpu_adapters(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
     fn select_audio(&self, id: i64);
     /// `None` turns subtitles off.
     fn select_subtitle(&self, id: Option<i64>);
     fn add_subtitle(&self, url: &str);
+    fn remove_subtitle(&self, _id: i64) -> Result<(), String> {
+        Err("unsupported".into())
+    }
     /// 1 is the subtitles' own size.
     fn set_subtitle_scale(&self, scale: f64);
     fn set_subtitle_supersampling(&self, enabled: bool);
+    fn set_subtitle_delay(&self, _seconds: f64) {}
+    fn set_subtitle_style(&self, _style: &SubtitleStylePayload) {}
+    fn register_subtitle_font_file(&self, _path: &Path) -> Result<(), String> {
+        Err("unsupported".into())
+    }
+    fn clear_subtitle_fonts(&self) {}
     fn upscaler_capabilities(&self) -> KernelUpscalerCapabilities {
         KernelUpscalerCapabilities::default()
     }
@@ -140,6 +215,9 @@ pub trait Kernel: Send + Sync {
     /// Show the comments of a Bilibili xml or Dandanplay json file over
     /// what plays, as one more track; answers how many it holds.
     fn add_danmaku(&self, name: &str, contents: &str) -> Result<usize, String>;
+    fn set_danmaku_track_enabled(&self, _id: i64, _enabled: bool) {}
+    fn set_danmaku_track_offset(&self, _id: i64, _seconds: f64) {}
+    fn remove_danmaku_track(&self, _id: i64) {}
     /// Show `text` now as the user's own comment, in `rgb` (`0xRRGGBB`),
     /// framed as theirs.
     fn send_danmaku(&self, text: &str, rgb: u32);
@@ -158,6 +236,10 @@ pub trait Kernel: Send + Sync {
     /// (the video's own width when `None`) as a PNG at `path`;
     /// [`Playback::still`] names it once it is written.
     fn capture(&self, path: &Path, width: Option<u32>);
+    /// Save the picture on screen, optionally including rendered danmaku.
+    fn capture_with_danmaku(&self, path: &Path, width: Option<u32>, _with_danmaku: bool) {
+        self.capture(path, width);
+    }
     /// Save the picture on screen like [`Kernel::capture`] and wait up to
     /// `timeout` for it to finish writing so an immediate transition can show
     /// the fresh still on its first frame. Returns `true` if `path` was
@@ -165,6 +247,18 @@ pub trait Kernel: Send + Sync {
     fn capture_now(&self, path: &Path, width: Option<u32>, _timeout: Duration) -> bool {
         self.capture(path, width);
         false
+    }
+    fn export_gif(
+        &self,
+        _output_path: PathBuf,
+        _start: f64,
+        _end: f64,
+        _high_quality: bool,
+    ) -> Result<(), String> {
+        Err("unsupported".into())
+    }
+    fn export_diagnostics(&self, _output_path: PathBuf) -> Result<String, String> {
+        Err("unsupported".into())
     }
     /// Stop playing and let go of the media.
     fn close(&self);
@@ -196,6 +290,12 @@ pub struct Playback {
     pub subtitle_track: Option<i64>,
     /// Codec and height of the video, such as `HEVC · 1080p`.
     pub video: String,
+    pub muted: bool,
+    pub debug_hud: bool,
+    pub container: String,
+    pub diagnostics_summary: String,
+    pub subtitle_now: String,
+    pub danmaku_tracks: Vec<KernelDanmakuTrack>,
     /// Latest upscaler and shader capabilities reported by the active renderer.
     pub capabilities: Option<KernelUpscalerCapabilities>,
     pub upscaler_status: KernelShaderStatus,
@@ -226,6 +326,17 @@ pub struct DanmakuConfig {
     pub block_scroll: bool,
     /// Stable colors from liberika's palette in place of the comments' own.
     pub random_colors: bool,
+    pub outline_width: f64,
+    pub shadow_style: DanmakuShadowStyle,
+    pub shadow_offset: f64,
+    pub track_gap_ratio: f64,
+    pub font_family: String,
+    pub font_file: String,
+    pub allow_stacking: bool,
+    pub allow_scroll_overwrite: bool,
+    pub max_quantity: Option<u32>,
+    pub max_lines_per_mode: Option<u32>,
+    pub block_words: Vec<String>,
 }
 
 /// A track of the media, named as the file names it.
@@ -233,6 +344,7 @@ pub struct DanmakuConfig {
 pub struct Track {
     pub id: i64,
     pub name: String,
+    pub external: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
