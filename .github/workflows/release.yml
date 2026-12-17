@@ -100,7 +100,7 @@ jobs:
             libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev \
             libswresample-dev libswscale-dev \
             libfontconfig-dev libfreetype-dev libfribidi-dev libharfbuzz-dev \
-            libpulse-dev libvulkan-dev libwayland-dev libx11-dev libxkbcommon-dev \
+            libpulse-dev libssl-dev libvulkan-dev libwayland-dev libx11-dev libxkbcommon-dev \
             libdbus-1-dev libasound2-dev \
             libadwaita-1-dev libgtk-4-dev libsoup-3.0-dev libwebkitgtk-6.0-dev
 
@@ -188,7 +188,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ steps.liberika.outputs.root }}/third_party/dist
-          key: native-v2-${{ matrix.system }}-${{ matrix.arch }}-${{ matrix.native }}-${{ steps.liberika.outputs.rev }}-${{ matrix.container }}
+          key: native-v3-${{ matrix.system }}-${{ matrix.arch }}-${{ matrix.headless == true }}-${{ matrix.native }}-${{ steps.liberika.outputs.rev }}-${{ matrix.container }}
 
       # Bindgen reads the system headers of what it builds for.
       - name: iOS
@@ -254,10 +254,12 @@ jobs:
       - name: Native dependencies
         if: matrix.native
         shell: bash
+        env:
+          ERIKA_WINDOWS_STATIC_CRT: ${{ matrix.headless == true && '1' || '0' }}
         run: bash .github/scripts/native-deps.sh ${{ matrix.native }}
 
-      # The Windows app links the C runtime statically, and so does the
-      # headless host, against the same native libraries.
+      # Headless Windows hosts link the C runtime statically; WinUI 3 GUI apps
+      # link the dynamic C runtime (/MD).
       - name: Windows host
         if: runner.os == 'Windows' && matrix.headless
         shell: bash

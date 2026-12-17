@@ -27,8 +27,13 @@ for target in "$@"; do
       patch_wgpu
       ;;
     *-pc-windows-msvc)
-      # Bern's Windows apps link the C runtime statically.
-      [ -d "$root/third_party/dist/$target/lgpl-crt-static" ] || deps "$target" --crt static
+      if [ "${ERIKA_WINDOWS_STATIC_CRT:-0}" = "1" ]; then
+        # Headless Windows hosts link the C runtime statically (/MT).
+        [ -d "$root/third_party/dist/$target/lgpl-crt-static" ] || deps "$target" --crt static
+      else
+        # Bern's WinUI 3 Windows apps link the dynamic C runtime (/MD).
+        [ -d "$root/third_party/dist/$target/lgpl" ] || deps "$target" --crt dynamic
+      fi
       ;;
     *-linux-android*)
       [ -d "$root/third_party/dist/$target/lgpl" ] || deps "$target"

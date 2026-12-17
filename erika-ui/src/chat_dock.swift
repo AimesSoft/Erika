@@ -56,7 +56,7 @@ struct DockNativeView: View {
                         "",
                         text: Binding(get: { props.message }, set: { actions.setMessage($0) }),
                         prompt: Text(verbatim: props.messageLabel)
-                            .foregroundStyle(scheme == .dark ? Color.white.opacity(0.66) : Color.secondary)
+                            .foregroundColor(scheme == .dark ? Color.white.opacity(0.66) : Color.secondary)
                     )
                         .textFieldStyle(.plain)
                         .foregroundStyle(scheme == .dark ? Color.white : Color.primary)
@@ -79,6 +79,6 @@ struct DockNativeView: View {
                 }
             }.modifier(ChatCard())
         }
-        .onChange(of: props.sent) { actions.setMessage("") }
+        .onChange(of: props.sent) { _ in actions.setMessage("") }
     }
 }
