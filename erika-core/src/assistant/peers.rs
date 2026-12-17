@@ -98,6 +98,7 @@ fn peer_token_secret_key(id: &str) -> String {
 
 fn parse_auth_mode(raw: &str) -> Result<PeerAuthMode, CommandError> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "open" => Ok(PeerAuthMode::Open),
         "" | "token_only" | "tokenonly" => Ok(PeerAuthMode::TokenOnly),
         "token_and_approval" | "tokenandapproval" | "approval" => {
             Ok(PeerAuthMode::TokenAndApproval)
@@ -105,13 +106,14 @@ fn parse_auth_mode(raw: &str) -> Result<PeerAuthMode, CommandError> {
         "read_only" | "readonly" => Ok(PeerAuthMode::ReadOnly),
         other => Err(CommandError::new(
             "invalid_arguments",
-            format!("不支持的授权模式「{other}」，仅支持 token_only / token_and_approval / read_only"),
+            format!("不支持的授权模式「{other}」，仅支持 open / token_only / token_and_approval / read_only"),
         )),
     }
 }
 
 fn auth_mode_str(mode: PeerAuthMode) -> &'static str {
     match mode {
+        PeerAuthMode::Open => "open",
         PeerAuthMode::TokenOnly => "token_only",
         PeerAuthMode::TokenAndApproval => "token_and_approval",
         PeerAuthMode::ReadOnly => "read_only",

@@ -76,7 +76,7 @@ paths = ["design/assets/icon.png", "erika-ui/assets/erika-wordmark.png", "erika-
 base_url = "https://api.deepseek.com"
 model = "deepseek-flash"
 step_timeout_ms = 120000
-max_steps = 24
+max_steps = 32
 
 [targets.macos]
 javascript = true

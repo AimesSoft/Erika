@@ -161,6 +161,54 @@ mod inactive {
         pub(crate) fn peer_decide_inbound_command(&mut self, _allow: bool) -> Result<(), CommandError> {
             disabled()
         }
+        pub(crate) fn lan_peer_set_enabled_command(&mut self, _enabled: bool) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_set_discoverable_command(&mut self, _discoverable: bool) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_set_auth_mode_command(
+            &mut self,
+            _mode: erika_protocol::erika::LanPeerAuthMode,
+        ) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_set_device_name_command(&mut self, _name: String) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_set_port_command(&mut self, _port: String) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_set_custom_token_command(&mut self, _token: String) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_copy_url_command(&mut self, _url: String) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_copy_token_command(&mut self) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_regenerate_token_command(&mut self) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_scan_command(&mut self) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_upsert_command(
+            &mut self,
+            _name: String,
+            _base_url: String,
+            _token: String,
+            _permissions: erika_protocol::erika::LanPeerPermissions,
+        ) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_probe_command(&mut self, _id: String) -> Result<(), CommandError> {
+            disabled()
+        }
+        pub(crate) fn lan_peer_remove_command(&mut self, _id: String) -> Result<(), CommandError> {
+            disabled()
+        }
     }
 }
 #[cfg(feature = "bern-agent")]
@@ -209,6 +257,19 @@ mod active {
         "erika.peer_discover",
         "erika.peer_probe",
         "erika.peer_decide_inbound",
+        "erika.lan_peer_set_enabled",
+        "erika.lan_peer_set_discoverable",
+        "erika.lan_peer_set_auth_mode",
+        "erika.lan_peer_set_device_name",
+        "erika.lan_peer_set_port",
+        "erika.lan_peer_set_custom_token",
+        "erika.lan_peer_copy_url",
+        "erika.lan_peer_copy_token",
+        "erika.lan_peer_regenerate_token",
+        "erika.lan_peer_scan",
+        "erika.lan_peer_upsert",
+        "erika.lan_peer_probe",
+        "erika.lan_peer_remove",
     ];
     pub(super) fn cli_policy() -> agent::CliPolicy {
         agent::CliPolicy::allow_all()
@@ -218,6 +279,7 @@ mod active {
     fn is_denied_command(target: &str) -> bool {
         target.starts_with("erika.chat_")
             || target.starts_with("erika.peer_")
+            || target.starts_with("erika.lan_peer_")
             || DENIED_COMMANDS.contains(&target)
     }
     /// Operations that write/overwrite remote cloud data, change remote account
@@ -999,14 +1061,13 @@ mod active {
                     if ok && name == "exec_cli" {
                         return;
                     }
+                    // Intermediate tool errors are returned to the model for recovery;
+                    // keep them inside the collapsible thinking trace instead of breaking
+                    // out as top-level conversation errors.
                     self.line(
-                        if ok { ChatRole::Tool } else { ChatRole::Error },
+                        ChatRole::Tool,
                         name,
-                        if ok {
-                            "执行完成"
-                        } else {
-                            "工具调用失败"
-                        },
+                        if ok { "执行完成" } else { "执行未成功" },
                     );
                 }
                 Event::PlanChanged { plan } => {
@@ -1093,8 +1154,17 @@ mod active {
                 Event::Failed { error } => {
                     let msg = match error.code.as_str() {
                         "authentication" => "API 鉴权失败，请在 API 设置中检查密钥。".into(),
+                        "insufficient_balance" => "API 账户余额不足，请检查服务商账单或额度。".into(),
                         "model_or_endpoint" | "settings_required" => {
                             "请在 API 设置中检查模型和地址。".into()
+                        }
+                        "rate_limited" => "请求过于频繁，服务商已限流，请稍后重试。".into(),
+                        "step_timeout" => "模型长时间未返回响应，请求已超时，请重试。".into(),
+                        "max_steps" => "本轮执行步骤过多，已自动停止，可以让我继续。".into(),
+                        "response_limit" => "单次模型响应超出大小限制，请拆分问题后重试。".into(),
+                        "network" => "无法连接到模型服务商，请检查网络或代理设置后重试。".into(),
+                        "session_endpoint_changed" => {
+                            "模型服务地址已更改，请新建对话后再继续。".into()
                         }
                         _ => error.to_string(),
                     };
@@ -1541,13 +1611,19 @@ mod active {
                 name: "read_web_page".into(),
                 ok: true,
             });
+            engine.handle(Event::ToolFinished {
+                name: "describe_command".into(),
+                ok: false,
+            });
             engine.handle(Event::ContextCompacted { messages: 4 });
             engine.handle(Event::Thinking { step: 2 });
             engine.handle(Event::ReasoningDelta { text: "前".into() });
             let chat = &engine.state.chat;
             assert_eq!(chat.groups.len(), 1);
-            assert_eq!(chat.groups[0].lines.len(), 5);
+            assert_eq!(chat.groups[0].lines.len(), 6);
             assert_eq!(chat.groups[0].lines[0].title, "阅读网页");
+            assert_eq!(chat.groups[0].lines[3].title, "describe_command");
+            assert_eq!(chat.groups[0].lines[3].text, "执行未成功");
             assert_eq!(chat.last_id, id);
             assert_eq!(chat.scroll_tick, tick);
             assert!(matches!(chat.groups[0].activity, ChatActivity::Thinking));
@@ -1561,7 +1637,7 @@ mod active {
             let chat = &engine.state.chat;
             assert_eq!(chat.groups.len(), 2);
             assert!(chat.groups[0].expanded);
-            assert_eq!(chat.groups[0].lines[4].text, "前后");
+            assert_eq!(chat.groups[0].lines[5].text, "前后");
             assert!(matches!(chat.groups[0].activity, ChatActivity::Idle));
             assert!(!chat.groups[1].thinking);
             assert_eq!(chat.groups[1].lines[0].text, "答案");
