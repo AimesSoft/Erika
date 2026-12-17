@@ -1,6 +1,6 @@
 # Cargo 依赖与本地联调
 
-仓库内 `Cargo.toml` 的 Bern 固定到提交 `efc7d7b6d0c401d6ffe566e56d5107f4890bb356`，其中包含进程内 Agent、流式文本、视觉查看（`see_screen`）、跨设备局域网助手互联（`peer`）、六端原生 GIF/WebP 动图、嵌套原生气泡、工具栏局部深浅外观、WinUI 3 高帧率低内存优化、详情覆盖页顶栏对齐与标题栏修复，以及按需自动学习。liberika 用 Git 依赖，固定到提交。GitHub 或另一台电脑检出 Erika 后，Cargo 会下载同一份源码，无需本机的绝对路径。
+仓库内 `Cargo.toml` 的 Bern 固定到提交 `e27b88c3ed9281c80efdb4700c497091c48637da`，其中包含进程内 Agent、流式文本、视觉查看（`see_screen`）、跨设备局域网助手互联（`peer`）、六端原生 GIF/WebP 动图、嵌套原生气泡、工具栏局部深浅外观、WinUI 3 高帧率低内存优化、详情覆盖页顶栏对齐与标题栏修复、WinUI 3 叠层 `Modal`/`Alert` 弹窗栈与宽气泡 `FlyoutPresenter` 宽度上限修复，以及按需自动学习。liberika 用 Git 依赖，固定到提交。GitHub 或另一台电脑检出 Erika 后，Cargo 会下载同一份源码，无需本机的绝对路径。
 
 liberika 当前固定到提交 `29fc8d601d70210ec4fbed2c7e10eb5a707cc540`（0.3.9 + HDR→SDR 跨帧复用缓存、同色域 SDR 跳过恒等色调映射、Web SoundTouch 保音调倍速、Windows GPU 适配器选择、显式 HTTP 代理、`opening_profile_with_request`、HTTP 统一音频提前量、>2 GiB Range Seek 修复、wgpu 字幕图集分页等）。后续升级时更新版本或 `rev`，以及 `Cargo.lock`。
 
@@ -9,7 +9,7 @@ liberika 当前固定到提交 `29fc8d601d70210ec4fbed2c7e10eb5a707cc540`（0.3.
 `bern` 命令与 `Cargo.toml` 里的 Bern 同一版本：命令带着生成各平台工程的模板，与应用依赖的 Bern 一致才能构建。
 
 ```sh
-cargo install --locked --git https://github.com/AimesSoft/Bern --rev efc7d7b6d0c401d6ffe566e56d5107f4890bb356 bern-cli
+cargo install --locked --git https://github.com/AimesSoft/Bern --rev e27b88c3ed9281c80efdb4700c497091c48637da bern-cli
 ```
 
 升级 Bern 时，根目录 `Cargo.toml` 的 `bern`、`erika-core/Cargo.toml` 的 `bern-script`、`.github/workflows/release.yml` 的 `BERN_REV` 与这条命令一起换，再装一次。之后在 Erika 根目录运行 `bern run`、`bern build --target <目标>`、`bern package --target <目标>`；`bern doctor` 列出本机构建各目标还缺什么。
