@@ -107,7 +107,40 @@ pub fn settings(
                     }
                 }
                 Detail {
-                    settings_page(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
+                    match draft.page {
+                        SettingsPage::Account => {
+                            if build.modules.account && app.features.account {
+                                settings_account(app: app, settings_window: true)
+                            } else {
+                                settings_general(app: app)
+                            }
+                        }
+                        SettingsPage::General => { settings_general(app: app) }
+                        SettingsPage::Appearance => { settings_appearance(app: app) }
+                        SettingsPage::Player => { settings_player(app: app) }
+                        #[cfg(feature = "bern-module-danmaku")]
+                        SettingsPage::Danmaku => { settings_danmaku(app: app) }
+                        #[cfg(feature = "bern-module-library")]
+                        SettingsPage::Library => { settings_library(app: app) }
+                        #[cfg(feature = "bern-module-anime")]
+                        SettingsPage::Anime => { settings_anime(anime: anime) }
+                        #[cfg(feature = "bern-module-sync")]
+                        SettingsPage::Sync => { settings_sync() }
+                        #[cfg(feature = "bern-module-sources")]
+                        SettingsPage::Sources => { settings_module_placeholder(app: app) }
+                        #[cfg(feature = "bern-module-remote")]
+                        SettingsPage::Remote => { Slot(id: settings_remote) }
+                        #[cfg(feature = "bern-module-downloads")]
+                        SettingsPage::Downloads => { settings_module_placeholder(app: app) }
+                        #[cfg(feature = "bern-module-enhance")]
+                        SettingsPage::Enhance => { settings_enhance(app: app) }
+                        SettingsPage::Optional => { settings_optional(app: app) }
+                        SettingsPage::Plugins => { settings_plugins(app: app) }
+                        SettingsPage::Keys => { settings_keys(app: app) }
+                        SettingsPage::About => { settings_about(app: app) }
+                        #[cfg(any(not(feature = "bern-module-danmaku"), not(feature = "bern-module-enhance"), not(feature = "bern-module-anime"), not(feature = "bern-module-library"), not(feature = "bern-module-sync"), not(feature = "bern-module-sources"), not(feature = "bern-module-remote"), not(feature = "bern-module-downloads")))]
+                        _ => {}
+                    }
                 }
             }
             if let Some(notice) = app.notice {
@@ -815,6 +848,7 @@ pub fn settings_anime(anime: anime::Client) -> impl View {
 pub fn settings_enhance(app: erika::Client) -> impl View {
     ui! {
         Form(title: tr! { "zh-Hans" => "画质增强", "en" => "Upscaling" }, variant: settings_form, appear: settings_page_in) {
+            Watch(value: app.features.enhance) => app.visit_settings_page(SettingsPage::Enhance)
             Section(title: tr! { "zh-Hans" => "默认", "en" => "Defaults" }) {
                 Picker(id: default_enhancement, label: tr! { "zh-Hans" => "默认超分辨率", "en" => "Default upscaling" }, items: app.player.enhancements, key: id, item_label: picker_name, selected: app.player.enhancement, style: menu) => app.set_enhancement(app.player.enhancement)
                 if app.player.filter_supports_custom {
@@ -1293,6 +1327,7 @@ pub struct PluginsDraft {
 pub fn settings_plugins(app: erika::Client, #[session] draft: PluginsDraft) -> impl View {
     ui! {
         Stack(align: top) {
+        Watch(value: app.features.plugins) => app.visit_settings_page(SettingsPage::Plugins)
         Timer(interval: 1, enabled: app.plugins_starting) => app.plugins_tick()
         ScrollView(appear: settings_page_in) {
             Column(gap: 0) {
@@ -1340,9 +1375,9 @@ pub fn settings_plugins(app: erika::Client, #[session] draft: PluginsDraft) -> i
                     if app.plugin_tab == PluginTab::Installed && app.installed_count == 0 {
                         Text(content: tr! { "zh-Hans" => "还没有安装插件。去「市场」里挑一个，或者导入一个。", "en" => "No plugins yet. Pick one in the market, or import one." }, emphasis: secondary)
                     }
-                    // Cards as tall as what they say, each in the column it fits
-                    // under first.
-                    Grid(min_width: 300, gap: 12, masonry: true) {
+                    // Virtualized grid so opening the plugin marketplace builds
+                    // only visible rows within the frame budget.
+                    Grid(min_width: 300, gap: 12) {
                         ForEach(items: app.plugins, key: id) |plugin| {
                             plugin_card(app: app, plugin: plugin)
                         }
@@ -1373,7 +1408,7 @@ pub fn plugin_card(app: erika::Client, plugin: Plugin) -> impl View {
             Canvas {
                 Shape(kind: rounded, corner: 16, stroke: control.border, stroke_width: 0.5)
             }
-            Column(gap: 8, padding: 16, appear: page_in) {
+            Column(gap: 8, padding: 16) {
                 Row(gap: 12) {
                     Button(id: plugin_card_head, label: plugin.name, variant: plugin_card_area) {
                         Row(gap: 12, align: center) {

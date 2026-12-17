@@ -1951,6 +1951,10 @@ pub mod erika {
         fn expire_notice(&mut self) -> Result<(), CommandError>;
         /// Open the settings window directly on `page`.
         fn open_settings_page(&mut self, page: SettingsPage) -> Result<(), CommandError>;
+        /// Notify the engine that `page` is now visible in Settings so deferred
+        /// work (such as plugin market refresh or GPU upscaler capability probe)
+        /// starts lazily on first visit instead of during cold startup.
+        fn visit_settings_page(&mut self, page: SettingsPage) -> Result<(), CommandError>;
 
         /// Open an http(s) address in the system's browser.
         #[errors("invalid_url", "platform_unavailable")]

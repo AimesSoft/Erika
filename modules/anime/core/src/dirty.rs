@@ -3,13 +3,14 @@
 use bern::date::CalendarDate;
 use bern::media::MediaSource;
 use erika_anime_protocol::anime::{
-    Airing, AiringGroup, BackTo, Broadcast, BroadcastDay, Episode, EpisodeFilter, EpisodeNote,
-    EpisodeSort, EpisodeTitle, MappingCandidate, MappingKind, MappingProvider, MappingRelation,
-    MappingRow, MappingTarget, NextAction, Review, Score, SeasonChoice, SeasonSource, Show, State,
-    SyncTargets, Tag, TimelineBreak, WatchHistoryItem, WatchStatus, Watching, field_index,
+    Airing, AiringGroup, BackTo, Broadcast, BroadcastDay, Episode, EpisodeCaption, EpisodeFilter,
+    EpisodeNote, EpisodeSort, EpisodeTitle, MappingCandidate, MappingKind, MappingProvider,
+    MappingRelation, MappingRow, MappingTarget, NextAction, Review, Score, SeasonChoice,
+    SeasonSource, Show, State, SyncTargets, Tag, TimelineBreak, WatchHistoryItem, WatchStatus,
+    Watching, field_index,
 };
 
-const FIELD_COUNT: usize = 85;
+const FIELD_COUNT: usize = 90;
 
 /// Two-lane 128-bit structural fingerprint with zero heap allocations.
 struct Fingerprinter {
@@ -381,6 +382,37 @@ impl Fingerprint for EpisodeNote {
     }
 }
 
+impl Fingerprint for EpisodeCaption {
+    fn fingerprint(&self, f: &mut Fingerprinter) {
+        match self {
+            EpisodeCaption::Left { minutes } => {
+                f.write_u64(0);
+                minutes.fingerprint(f);
+            }
+            EpisodeCaption::LeftWatched { minutes } => {
+                f.write_u64(1);
+                minutes.fingerprint(f);
+            }
+            EpisodeCaption::Length { minutes } => {
+                f.write_u64(2);
+                minutes.fingerprint(f);
+            }
+            EpisodeCaption::LengthWatched { minutes } => {
+                f.write_u64(3);
+                minutes.fingerprint(f);
+            }
+            EpisodeCaption::Unwatched => f.write_u64(4),
+            EpisodeCaption::UnwatchedWatched => f.write_u64(5),
+            EpisodeCaption::Missing => f.write_u64(6),
+            EpisodeCaption::MissingWatched => f.write_u64(7),
+            EpisodeCaption::Collection => f.write_u64(8),
+            EpisodeCaption::CollectionWatched => f.write_u64(9),
+            EpisodeCaption::File => f.write_u64(10),
+            EpisodeCaption::FileWatched => f.write_u64(11),
+        }
+    }
+}
+
 impl Fingerprint for Episode {
     fn fingerprint(&self, f: &mut Fingerprinter) {
         let Episode {
@@ -389,6 +421,7 @@ impl Fingerprint for Episode {
             season,
             title,
             note,
+            caption,
             pictured,
             still,
             numeral,
@@ -402,6 +435,7 @@ impl Fingerprint for Episode {
         season.fingerprint(f);
         title.fingerprint(f);
         note.fingerprint(f);
+        caption.fingerprint(f);
         pictured.fingerprint(f);
         still.fingerprint(f);
         numeral.fingerprint(f);
@@ -622,11 +656,16 @@ impl DirtyTracker {
             later_count,
             week,
             selected_day,
+            calendar_rows_ready,
             opened_from_schedule,
             opened,
             hero_id,
             view_generation,
             show,
+            detail_wash_ready,
+            detail_body_ready,
+            detail_actions_ready,
+            detail_film_ready,
             details_loading,
             details_failed,
             details_error,
@@ -725,11 +764,16 @@ impl DirtyTracker {
         check!(field_index::LATER_COUNT, later_count);
         check!(field_index::WEEK, week);
         check!(field_index::SELECTED_DAY, selected_day);
+        check!(field_index::CALENDAR_ROWS_READY, calendar_rows_ready);
         check!(field_index::OPENED_FROM_SCHEDULE, opened_from_schedule);
         check!(field_index::OPENED, opened);
         check!(field_index::HERO_ID, hero_id);
         check!(field_index::VIEW_GENERATION, view_generation);
         check!(field_index::SHOW, show);
+        check!(field_index::DETAIL_WASH_READY, detail_wash_ready);
+        check!(field_index::DETAIL_BODY_READY, detail_body_ready);
+        check!(field_index::DETAIL_ACTIONS_READY, detail_actions_ready);
+        check!(field_index::DETAIL_FILM_READY, detail_film_ready);
         check!(field_index::DETAILS_LOADING, details_loading);
         check!(field_index::DETAILS_FAILED, details_failed);
         check!(field_index::DETAILS_ERROR, details_error);

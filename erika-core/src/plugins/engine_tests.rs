@@ -761,3 +761,177 @@ async function pluginInvokeTool(name, args) {
         .unwrap();
     let _ = std::fs::remove_dir_all(&plugin_dir);
 }
+
+#[test]
+fn cold_start_keeps_playback_and_passive_plugins_dormant_and_recycles_after_playback() {
+    let folder = folder();
+    let suggest_dir = std::env::temp_dir().join(format!(
+        "erika-lazy-suggest-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&suggest_dir).unwrap();
+
+    // Create 3 installed plugins directly in the plugins folder (simulating a
+    // pre-existing cold start like bern-pc without any prior plugins.cache.v1).
+    let playback_dir = folder.join("test.lazy_playback");
+    std::fs::create_dir_all(&playback_dir).unwrap();
+    std::fs::write(
+        playback_dir.join("pack.json"),
+        serde_json::to_vec(&json!({
+            "id": "test.lazy_playback",
+            "name": "懒加载播放插件",
+            "version": "1.0.0",
+            "category": "danmaku",
+            "permissions": ["danmaku.modify", "player.control"],
+            "main": "main.js"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        playback_dir.join("main.js"),
+        r#"
+var pluginUIEntries = [{ id: 'offset', title: '偏移', textSetting: { default: '0' } }];
+function pluginOnInitialize() {
+    extend.speeds([0.5, 1.0, 2.0, 4.0]);
+    extend.danmakuHexInput(true);
+}
+"#,
+    )
+    .unwrap();
+
+    let watched_dir = folder.join("test.lazy_watched");
+    std::fs::create_dir_all(&watched_dir).unwrap();
+    std::fs::write(
+        watched_dir.join("pack.json"),
+        serde_json::to_vec(&json!({
+            "id": "test.lazy_watched",
+            "name": "标记已看按钮",
+            "version": "1.0.0",
+            "category": "tools",
+            "permissions": ["library.write"],
+            "main": "main.js"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        watched_dir.join("main.js"),
+        "function pluginOnInitialize() { extend.episodeWatchedButton(true); }\n",
+    )
+    .unwrap();
+
+    let download_dir = folder.join("test.lazy_download");
+    std::fs::create_dir_all(&download_dir).unwrap();
+    std::fs::write(
+        download_dir.join("pack.json"),
+        serde_json::to_vec(&json!({
+            "id": "test.lazy_download",
+            "name": "下载快速选目录",
+            "version": "1.0.0",
+            "category": "tools",
+            "permissions": ["library.read"],
+            "main": "main.js"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let escaped_dir = suggest_dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'");
+    std::fs::write(
+        download_dir.join("main.js"),
+        format!(
+            r#"
+function pluginOnInitialize() {{ extend.downloadQuickSelect(true); }}
+function pluginDownloadSuggestions(torrent) {{
+    return [{{ title: '建议目录', folder: '{escaped_dir}' }}];
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    // Persist enabled list into an in-memory DB before cold-start scan.
+    let db = erika_store::Db::in_memory();
+    let saved = Saved {
+        enabled: vec![
+            "test.lazy_playback".into(),
+            "test.lazy_watched".into(),
+            "test.lazy_download".into(),
+        ],
+        ..Default::default()
+    };
+    saved.save(&db);
+
+    let mut engine = ErikaEngine::default();
+    engine.db = db;
+    engine.plugins = Plugins::default();
+    engine.state.features.plugins = true;
+    engine.plugins_wake();
+    settle(&mut engine, |e| !e.plugins.scanning);
+
+    // 1. Cold start created ZERO Boa JS contexts while still projecting passive UI state!
+    assert!(
+        engine.plugins.runtimes.is_empty(),
+        "cold start must not eagerly create Boa contexts for playback/passive plugins: {:?}",
+        engine.plugins.runtimes.keys().collect::<Vec<_>>()
+    );
+    assert!(engine.plugins.waiting.is_empty());
+    assert!(engine.plugins.extensions().watched_button);
+    assert!(engine.state.download_quick_select);
+    assert!(row(&engine, "test.lazy_playback").unwrap().has_settings);
+    assert!(!row(&engine, "test.lazy_watched").unwrap().has_settings);
+
+    // 2. Starting playback lazily boots ONLY the playback plugin.
+    engine.ensure_playback_plugins();
+    settle(&mut engine, |e| {
+        e.plugins
+            .find("test.lazy_playback")
+            .is_some_and(|p| p.loaded)
+    });
+    assert_eq!(engine.plugins.runtimes.len(), 1);
+    assert!(engine.plugins.runtimes.contains_key("test.lazy_playback"));
+    assert!(engine.plugins.extensions().hex_input);
+    assert!(engine.plugins.extensions().speeds.contains(&4.0));
+    assert!(engine.plugins.cache.contains_key("test.lazy_playback"));
+
+    // 3. Closing the player recycles the playback-only Boa context back to 0!
+    use erika_protocol::erika::Commands as _;
+    engine.close_player().unwrap();
+    assert!(
+        engine.plugins.runtimes.is_empty(),
+        "close_player must recycle playback-only Boa runtimes"
+    );
+    assert!(row(&engine, "test.lazy_playback").unwrap().has_settings);
+
+    // 4. Opening a plugin's settings panel lazily boots ONLY that plugin.
+    engine
+        .open_plugin_command("test.lazy_playback".into())
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.plugins
+            .find("test.lazy_playback")
+            .is_some_and(|p| p.loaded)
+    });
+    assert_eq!(engine.plugins.runtimes.len(), 1);
+    engine.close_plugin_command().unwrap();
+
+    // 5. Download folder suggestion lazily boots ONLY the download plugin.
+    engine.suggest_download_folders("Frieren - 01.mkv");
+    settle(&mut engine, |e| e.state.has_download_suggestions);
+    assert!(engine.plugins.runtimes.contains_key("test.lazy_download"));
+    assert!(!engine.plugins.runtimes.contains_key("test.lazy_watched"));
+    assert_eq!(engine.state.download_suggestions.len(), 1);
+    assert_eq!(engine.state.download_suggestions[0].title, "建议目录");
+
+    // Clean up test folders.
+    let _ = std::fs::remove_dir_all(&playback_dir);
+    let _ = std::fs::remove_dir_all(&watched_dir);
+    let _ = std::fs::remove_dir_all(&download_dir);
+    let _ = std::fs::remove_dir_all(&suggest_dir);
+}

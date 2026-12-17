@@ -99,16 +99,34 @@ impl ErikaEngine {
         }
     }
 
-    /// Ask the running plugins where the torrent `name` should go.
+    /// Ask the enabled plugins where the torrent `name` should go, lazily
+    /// starting any dormant download-suggestion plugins on demand.
     pub(crate) fn suggest_download_folders(&mut self, name: &str) {
         self.plugins.next_tag += 1;
         let tag = self.plugins.next_tag;
         self.plugins.suggesting = tag;
+        self.plugins.pending_suggest = None;
         self.state.download_suggestions.clear();
         self.state.has_download_suggestions = false;
         let torrent = serde_json::json!({ "name": name });
-        let ids: Vec<String> = self.plugins.running();
-        for id in ids {
+        let running: Vec<String> = self.plugins.running();
+        let mut dormant = std::collections::HashSet::new();
+        if self.state.features.plugins {
+            for plugin in &self.plugins.installed {
+                let id = &plugin.pack.id;
+                if self.plugins.enabled(id)
+                    && plugin.pack.unsupported().is_empty()
+                    && plugin.wants_download_suggestions()
+                    && (!plugin.loaded || !self.plugins.runtimes.contains_key(id))
+                {
+                    dormant.insert(id.clone());
+                }
+            }
+        }
+        for id in running {
+            if dormant.contains(&id) {
+                continue;
+            }
             let snapshot = self.plugin_snapshot(&id);
             self.plugins.invoke(
                 &id,
@@ -118,6 +136,13 @@ impl ErikaEngine {
                 tag,
                 Purpose::Suggest(tag),
             );
+        }
+        if !dormant.is_empty() {
+            let to_start: Vec<String> = dormant.iter().cloned().collect();
+            self.plugins.pending_suggest = Some((tag, name.to_string(), dormant));
+            for id in to_start {
+                self.start_runtime(&id);
+            }
         }
     }
 
@@ -180,6 +205,7 @@ impl ErikaEngine {
         name: &str,
         contents: &str,
     ) -> Result<usize, String> {
+        self.ensure_playback_plugins();
         // What reads as no comments goes to the kernel as it is, which
         // knows more ways to read a file.
         let Some(comments) = comments_of(contents).filter(|comments| !comments.is_empty()) else {

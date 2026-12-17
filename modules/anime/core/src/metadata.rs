@@ -115,7 +115,7 @@ pub(super) enum Finished {
     },
     BangumiMeta(Vec<(i64, erika_dandanplay::bangumi::Subject)>),
 }
-fn source_ref(id: i64) -> Option<ProviderRef> {
+pub(super) fn source_ref(id: i64) -> Option<ProviderRef> {
     // Calendar IDs are public DDP/Bangumi identities. A negative custom ID
     // has no Misaka server scope and cannot be repurposed as a DDP subject.
     if id <= 0 {
@@ -133,8 +133,127 @@ fn source_ref(id: i64) -> Option<ProviderRef> {
         id: bangumi.unwrap_or(id).to_string(),
     })
 }
+pub(super) fn calendar_season_on_db(
+    db: &erika_store::Db,
+    ddp_ref: Option<&ProviderRef>,
+    children: &[MediaNode],
+) -> Option<MediaNode> {
+    if let Some(ddp_ref) = ddp_ref {
+        if let Some((_, best)) = children
+            .iter()
+            .filter(|n| n.kind == Kind::Season)
+            .filter_map(|child| {
+                let link = db
+                    .catalog_links(&child.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|l| &l.reference == ddp_ref && (l.confirmed || !l.manual))?;
+                Some((
+                    (
+                        link.confirmed,
+                        link.relation != Relation::PartOf,
+                        child.season_number,
+                    ),
+                    child.clone(),
+                ))
+            })
+            .max_by_key(|(rank, _)| *rank)
+        {
+            return Some(best);
+        }
+    }
+    children
+        .iter()
+        .filter(|n| {
+            n.kind == Kind::Season
+                && n.season_number.is_some_and(|s| s > 0)
+                && !n.date.is_empty()
+        })
+        .max_by(|a, b| {
+            a.date
+                .cmp(&b.date)
+                .then(a.season_number.cmp(&b.season_number))
+        })
+        .or_else(|| {
+            children
+                .iter()
+                .filter(|n| n.kind == Kind::Season && n.season_number.is_some_and(|s| s > 0))
+                .max_by_key(|n| n.season_number)
+        })
+        .cloned()
+}
+
 pub(super) fn source_key(id: i64) -> String {
     format!("source:{id}")
+}
+
+pub(super) struct OpenedMetadataHint {
+    pub reference: Option<ProviderRef>,
+    pub merge_seasons: bool,
+    pub detail_fresh: bool,
+}
+
+pub(super) fn is_detail_fresh_on_db(
+    db: &erika_store::Db,
+    work_id: &MediaId,
+    season: Option<u32>,
+    merge_seasons: bool,
+) -> bool {
+    let key = detail_fresh_key(work_id, season, merge_seasons);
+    let ts = db
+        .setting(&key)
+        .and_then(|v| v.parse::<i64>().ok())
+        .or_else(|| {
+            (merge_seasons && season.is_some())
+                .then(|| {
+                    db.setting(&detail_fresh_key(work_id, None, true))
+                        .and_then(|v| v.parse::<i64>().ok())
+                })
+                .flatten()
+        });
+    let Some(ts) = ts else {
+        return false;
+    };
+    let now = erika_store::now();
+    if ts < 0 || ts > now || now - ts >= DETAIL_FRESH_TTL {
+        return false;
+    }
+    let Ok(Some(node)) = db.catalog_node(work_id) else {
+        return false;
+    };
+    if node.reference.is_none() {
+        return false;
+    }
+    if node.kind == Kind::Tv {
+        let Ok(children) = db.catalog_children(work_id) else {
+            return false;
+        };
+        let seasons: Vec<&MediaNode> =
+            children.iter().filter(|n| n.kind == Kind::Season).collect();
+        let season_exists = match season {
+            Some(num) => seasons.iter().any(|s| s.season_number == Some(num)),
+            None => !seasons.is_empty() || children.iter().any(|n| n.kind.playable()),
+        };
+        if !season_exists {
+            return false;
+        }
+        if merge_seasons {
+            let regular: Vec<&MediaNode> = seasons
+                .into_iter()
+                .filter(|s| s.season_number.is_some_and(|n| n > 0))
+                .collect();
+            if regular.len() > 1 {
+                let populated = regular
+                    .iter()
+                    .filter(|s| db.catalog_children(&s.id).is_ok_and(|eps| !eps.is_empty()))
+                    .count();
+                if populated <= 1 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn detail_fresh_key(
@@ -211,10 +330,12 @@ impl AnimeEngine {
         self.catalog_written = true;
         if let Some(key) = content::original_overview_key(&work.node) {
             if !work.node.overview.trim().is_empty() {
-                self.db.set_setting(&key, None);
+                self.db.set_settings_if_changed(&[(key, None)]);
             } else if !work.original_overview.trim().is_empty() {
-                self.db
-                    .set_setting(&key, Some(work.original_overview.trim()));
+                self.db.set_settings_if_changed(&[(
+                    key,
+                    Some(work.original_overview.trim().to_string()),
+                )]);
             }
         }
         let resolve = |node: &MediaNode| {
@@ -236,6 +357,15 @@ impl AnimeEngine {
         })
     }
 
+    pub(super) fn resolved_source_cached(&self, key: &str) -> Option<MediaId> {
+        let source = source_ref(self.source_intro(key)?.anime_id)?;
+        self.metadata
+            .sources
+            .iter()
+            .find(|s| s.source == source)
+            .map(|s| s.media.clone())
+    }
+
     pub(super) fn resolved_source(&self, key: &str) -> Option<MediaId> {
         let source = source_ref(self.source_intro(key)?.anime_id)?;
         let id = &self
@@ -254,14 +384,21 @@ impl AnimeEngine {
 
     /// The current calendar's show that resolved to this work.
     pub(super) fn calendar_intro(&self, work: &MediaId) -> Option<&Intro> {
+        let matching_sources: Vec<&ProviderRef> = self
+            .metadata
+            .sources
+            .iter()
+            .filter(|s| &s.media == work)
+            .map(|s| &s.source)
+            .collect();
+        if matching_sources.is_empty() {
+            return None;
+        }
         self.season.iter().find(|i| {
-            self.source_intro(&source_key(i.anime_id)).is_some()
-                && source_ref(i.anime_id).is_some_and(|source| {
-                    self.metadata
-                        .sources
-                        .iter()
-                        .any(|s| s.source == source && &s.media == work)
-                })
+            !i.is_restricted
+                && source_ref(i.anime_id)
+                    .as_ref()
+                    .is_some_and(|source| matching_sources.contains(&source))
         })
     }
 
@@ -274,52 +411,10 @@ impl AnimeEngine {
         work: &MediaId,
         children: &[MediaNode],
     ) -> Option<MediaNode> {
-        if let Some(intro) = self.calendar_intro(work)
-            && let Some(ddp_ref) = source_ref(intro.anime_id)
-        {
-            if let Some((_, best)) = children
-                .iter()
-                .filter(|n| n.kind == Kind::Season)
-                .filter_map(|child| {
-                    let link = self
-                        .db
-                        .catalog_links(&child.id)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|l| l.reference == ddp_ref && (l.confirmed || !l.manual))?;
-                    Some((
-                        (
-                            link.confirmed,
-                            link.relation != Relation::PartOf,
-                            child.season_number,
-                        ),
-                        child.clone(),
-                    ))
-                })
-                .max_by_key(|(rank, _)| *rank)
-            {
-                return Some(best);
-            }
-        }
-        children
-            .iter()
-            .filter(|n| {
-                n.kind == Kind::Season
-                    && n.season_number.is_some_and(|s| s > 0)
-                    && !n.date.is_empty()
-            })
-            .max_by(|a, b| {
-                a.date
-                    .cmp(&b.date)
-                    .then(a.season_number.cmp(&b.season_number))
-            })
-            .or_else(|| {
-                children
-                    .iter()
-                    .filter(|n| n.kind == Kind::Season && n.season_number.is_some_and(|s| s > 0))
-                    .max_by_key(|n| n.season_number)
-            })
-            .cloned()
+        let ddp_ref = self
+            .calendar_intro(work)
+            .and_then(|intro| source_ref(intro.anime_id));
+        calendar_season_on_db(&self.db, ddp_ref.as_ref(), children)
     }
 
     pub(super) fn source_preview(&self, key: &str) -> Option<Show> {
@@ -354,54 +449,135 @@ impl AnimeEngine {
             self.state.error = error.message;
         }
     }
+    fn project_calendar_entry(
+        &self,
+        i: &Intro,
+        images: &erika_store::catalog_images::Images,
+        source_map: &HashMap<&ProviderRef, &MediaId>,
+    ) -> Option<(String, (String, String, String))> {
+        if i.is_restricted {
+            return None;
+        }
+        let ddp_ref = source_ref(i.anime_id)?;
+        let target = source_map.get(&ddp_ref)?;
+        let node = self
+            .db
+            .catalog_node(target)
+            .ok()
+            .flatten()
+            .filter(|n| n.kind.work())?;
+        let airing = if node.kind == Kind::Tv {
+            let children = self.db.catalog_children(&node.id).unwrap_or_default();
+            calendar_season_on_db(&self.db, Some(&ddp_ref), &children)
+        } else {
+            None
+        };
+        let (title, poster) = if let Some(season_node) = airing
+            .as_ref()
+            .filter(|s| s.season_number.is_some_and(|n| n > 1))
+        {
+            let (_, bgm_cn, bgm_cover) = reviews::cached_season_meta(&self.db, &season_node.id);
+            let n = season_node.season_number.unwrap_or(2);
+            let title = bgm_cn
+                .or_else(|| {
+                    let raw = i.anime_title.trim();
+                    (!raw.is_empty() && content::is_chinese(raw)).then(|| raw.to_string())
+                })
+                .unwrap_or_else(|| format!("{} 第 {n} 季", node.title));
+            let poster = if let Some(p) = season_node.artwork.poster.as_ref() {
+                images.url(Some(p), 342)
+            } else if let Some(cover) = bgm_cover {
+                cover
+            } else {
+                images.url(node.artwork.poster.as_ref(), 342)
+            };
+            (title, poster)
+        } else {
+            let poster_ref = airing
+                .as_ref()
+                .and_then(|s| s.artwork.poster.as_ref())
+                .or(node.artwork.poster.as_ref());
+            (node.title.clone(), images.url(poster_ref, 342))
+        };
+        Some((source_key(i.anime_id), (node.id.0, title, poster)))
+    }
+
+    /// Incrementally refresh only the calendar projection entries linked to
+    /// `work_id`, avoiding a full 80-show SQLite rebuild when one show updates.
+    pub(super) fn refresh_calendar_for_work(&mut self, work_id: &MediaId) {
+        let Some(mut map) = self.calendar_projection.take() else {
+            if self.on_calendar(work_id) {
+                self.show_season();
+            }
+            return;
+        };
+        self.restore_metadata();
+        let matching_sources: Vec<&ProviderRef> = self
+            .metadata
+            .sources
+            .iter()
+            .filter(|s| &s.media == work_id)
+            .map(|s| &s.source)
+            .collect();
+        if matching_sources.is_empty() {
+            self.calendar_projection = Some(map);
+            return;
+        }
+        let matching_intros: Vec<&Intro> = self
+            .season
+            .iter()
+            .filter(|i| {
+                !i.is_restricted
+                    && source_ref(i.anime_id)
+                        .as_ref()
+                        .is_some_and(|src| matching_sources.contains(&src))
+            })
+            .collect();
+        if matching_intros.is_empty() {
+            self.calendar_projection = Some(map);
+            return;
+        }
+        let images = self.db.catalog_images();
+        let source_map: HashMap<&ProviderRef, &MediaId> = matching_sources
+            .into_iter()
+            .map(|src| (src, work_id))
+            .collect();
+        let mut changed = false;
+        for intro in matching_intros {
+            let key = source_key(intro.anime_id);
+            match self.project_calendar_entry(intro, &images, &source_map) {
+                Some((_, entry)) => {
+                    if map.get(&key) != Some(&entry) {
+                        map.insert(key, entry);
+                        changed = true;
+                    }
+                }
+                None => {
+                    if map.remove(&key).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        self.calendar_projection = Some(map);
+        if changed {
+            self.show_season_inner();
+        }
+    }
+
     pub(super) fn project_calendar(&mut self, calendar: &mut season::Season) {
         if self.calendar_projection.is_none() {
             self.restore_metadata();
             let images = self.db.catalog_images();
+            let mut source_map: HashMap<&ProviderRef, &MediaId> =
+                HashMap::with_capacity(self.metadata.sources.len());
+            for s in &self.metadata.sources {
+                source_map.entry(&s.source).or_insert(&s.media);
+            }
             let built = self
                 .season
                 .iter()
-                .filter_map(|i| {
-                    let key = source_key(i.anime_id);
-                    let target = self.resolved_source(&key)?;
-                    let node = self.db.catalog_node(&target).ok().flatten()?;
-                    let airing = if node.kind == Kind::Tv {
-                        let children = self.db.catalog_children(&node.id).unwrap_or_default();
-                        self.calendar_season(&node.id, &children)
-                    } else {
-                        None
-                    };
-                    let (title, poster) = if let Some(season_node) = airing
-                        .as_ref()
-                        .filter(|s| s.season_number.is_some_and(|n| n > 1))
-                    {
-                        let (_, bgm_cn, bgm_cover) =
-                            reviews::cached_season_meta(&self.db, &season_node.id);
-                        let n = season_node.season_number.unwrap_or(2);
-                        let title = bgm_cn
-                            .or_else(|| {
-                                let raw = i.anime_title.trim();
-                                (!raw.is_empty() && content::is_chinese(raw))
-                                    .then(|| raw.to_string())
-                            })
-                            .unwrap_or_else(|| format!("{} 第 {n} 季", node.title));
-                        let poster = if let Some(p) = season_node.artwork.poster.as_ref() {
-                            images.url(Some(p), 342)
-                        } else if let Some(cover) = bgm_cover {
-                            cover
-                        } else {
-                            images.url(node.artwork.poster.as_ref(), 342)
-                        };
-                        (title, poster)
-                    } else {
-                        let poster_ref = airing
-                            .as_ref()
-                            .and_then(|s| s.artwork.poster.as_ref())
-                            .or(node.artwork.poster.as_ref());
-                        (node.title.clone(), images.url(poster_ref, 342))
-                    };
-                    Some((key, (node.id.0, title, poster)))
-                })
+                .filter_map(|i| self.project_calendar_entry(i, &images, &source_map))
                 .collect::<HashMap<_, _>>();
             self.calendar_projection = Some(built);
         }
@@ -432,21 +608,20 @@ impl AnimeEngine {
             let seconds = after.unwrap_or(30).clamp(10, 300);
             let inbox = std::sync::Arc::downgrade(&self.inbox);
             let wake = bern::wake::waker();
-            erika_catalog::client::spawn(async move {
-                #[cfg(not(target_arch = "wasm32"))]
-                std::thread::sleep(std::time::Duration::from_secs(seconds));
-                #[cfg(target_arch = "wasm32")]
-                gloo_timers::future::TimeoutFuture::new(seconds as u32 * 1000).await;
-                if let Some(inbox) = inbox.upgrade() {
-                    inbox
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push(Done::RetryMetadata);
-                    if let Some(wake) = wake {
-                        wake.wake();
+            erika_catalog::client::spawn_after(
+                std::time::Duration::from_secs(seconds),
+                async move {
+                    if let Some(inbox) = inbox.upgrade() {
+                        inbox
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(Done::RetryMetadata);
+                        if let Some(wake) = wake {
+                            wake.wake();
+                        }
                     }
-                }
-            });
+                },
+            );
         }
         #[cfg(test)]
         let _ = after;
@@ -542,7 +717,7 @@ impl AnimeEngine {
             return;
         }
         self.restore_metadata();
-        while self.metadata.running.len() < 4 {
+        while self.metadata.running.len() < 2 {
             let Some((generation, id, title)) = self.metadata.waiting.pop_front() else {
                 break;
             };
@@ -576,67 +751,7 @@ impl AnimeEngine {
         season: Option<u32>,
         merge_seasons: bool,
     ) -> bool {
-        let key = detail_fresh_key(work_id, season, merge_seasons);
-        let ts = self
-            .db
-            .setting(&key)
-            .and_then(|v| v.parse::<i64>().ok())
-            .or_else(|| {
-                (merge_seasons && season.is_some())
-                    .then(|| {
-                        self.db
-                            .setting(&detail_fresh_key(work_id, None, true))
-                            .and_then(|v| v.parse::<i64>().ok())
-                    })
-                    .flatten()
-            });
-        let Some(ts) = ts else {
-            return false;
-        };
-        let now = erika_store::now();
-        if ts < 0 || ts > now || now - ts >= DETAIL_FRESH_TTL {
-            return false;
-        }
-        let Ok(Some(node)) = self.db.catalog_node(work_id) else {
-            return false;
-        };
-        if node.reference.is_none() {
-            return false;
-        }
-        if node.kind == Kind::Tv {
-            let Ok(children) = self.db.catalog_children(work_id) else {
-                return false;
-            };
-            let seasons: Vec<&MediaNode> =
-                children.iter().filter(|n| n.kind == Kind::Season).collect();
-            let season_exists = match season {
-                Some(num) => seasons.iter().any(|s| s.season_number == Some(num)),
-                None => !seasons.is_empty() || children.iter().any(|n| n.kind.playable()),
-            };
-            if !season_exists {
-                return false;
-            }
-            if merge_seasons {
-                let regular: Vec<&MediaNode> = seasons
-                    .into_iter()
-                    .filter(|s| s.season_number.is_some_and(|n| n > 0))
-                    .collect();
-                if regular.len() > 1 {
-                    let populated = regular
-                        .iter()
-                        .filter(|s| {
-                            self.db
-                                .catalog_children(&s.id)
-                                .is_ok_and(|eps| !eps.is_empty())
-                        })
-                        .count();
-                    if populated <= 1 {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        is_detail_fresh_on_db(&self.db, work_id, season, merge_seasons)
     }
 
     fn mark_detail_fresh(
@@ -648,23 +763,32 @@ impl AnimeEngine {
     ) {
         let now = erika_store::now().to_string();
         let season_number = season.and_then(|s| s.node.season_number);
-        self.db.set_setting(
-            &detail_fresh_key(work_id, season_number, merge_seasons),
-            Some(&now),
-        );
+        let mut pairs = Vec::with_capacity(2 + work.split_seasons.len());
+        pairs.push((
+            detail_fresh_key(work_id, season_number, merge_seasons),
+            Some(now.clone()),
+        ));
         if merge_seasons && work.node.kind == Kind::Tv {
-            self.db
-                .set_setting(&detail_fresh_key(work_id, None, true), Some(&now));
+            pairs.push((detail_fresh_key(work_id, None, true), Some(now.clone())));
             for split in &work.split_seasons {
-                self.db.set_setting(
-                    &detail_fresh_key(work_id, split.node.season_number, true),
-                    Some(&now),
-                );
+                pairs.push((
+                    detail_fresh_key(work_id, split.node.season_number, true),
+                    Some(now.clone()),
+                ));
             }
         }
+        self.db.set_settings_if_changed(&pairs);
     }
 
     pub(super) fn refresh_metadata(&mut self, force: bool) {
+        self.refresh_metadata_with_hint(force, None);
+    }
+
+    pub(super) fn refresh_metadata_with_hint(
+        &mut self,
+        force: bool,
+        hint: Option<OpenedMetadataHint>,
+    ) {
         self.metadata.cancel_opened();
         self.state.details_loading = false;
         self.state.details_failed = false;
@@ -688,14 +812,25 @@ impl AnimeEngine {
         let previous = source
             .as_ref()
             .and_then(|(id, _)| self.source_snapshot(*id));
-        let reference = if self.source_intro(&opened).is_none() {
-            self.db
-                .catalog_node(&MediaId(opened.clone()))
-                .ok()
-                .flatten()
-                .and_then(|n| n.reference)
+        let (reference, merge_seasons, preloaded_fresh) = if let Some(hint) = hint {
+            let reference = if self.source_intro(&opened).is_none() {
+                hint.reference
+            } else {
+                None
+            };
+            (reference, hint.merge_seasons, Some(hint.detail_fresh))
         } else {
-            None
+            let reference = if self.source_intro(&opened).is_none() {
+                self.db
+                    .catalog_node(&MediaId(opened.clone()))
+                    .ok()
+                    .flatten()
+                    .and_then(|n| n.reference)
+            } else {
+                None
+            };
+            let merge_seasons = self.db.setting("merge_seasons").as_deref() == Some("true");
+            (reference, merge_seasons, None)
         };
         if source.is_none() && reference.is_none() {
             return;
@@ -706,12 +841,10 @@ impl AnimeEngine {
             .iter()
             .find(|s| s.id == self.state.selected_season)
             .and_then(|s| u32::try_from(s.number).ok());
-        let merge_seasons = self.db.setting("merge_seasons").as_deref() == Some("true");
-        if !force
-            && source.is_none()
-            && reference.is_some()
-            && self.is_detail_fresh(&MediaId(opened.clone()), selected, merge_seasons)
-        {
+        let detail_fresh = preloaded_fresh.unwrap_or_else(|| {
+            self.is_detail_fresh(&MediaId(opened.clone()), selected, merge_seasons)
+        });
+        if !force && source.is_none() && reference.is_some() && detail_fresh {
             return;
         }
         let selection = self.metadata.selection;
@@ -921,16 +1054,23 @@ impl AnimeEngine {
                 answer.send(result);
             }
             Finished::BangumiMeta(rows) => {
-                let mut changed = false;
+                let mut pairs = Vec::with_capacity(rows.len() * 5);
                 for (subject, info) in rows {
-                    if reviews::save_bangumi_subject(&self.db, subject, &info) {
-                        changed = true;
-                    }
+                    reviews::collect_bangumi_subject_settings(subject, &info, &mut pairs);
                 }
+                let changed_keys = self.db.set_settings_if_changed(&pairs);
+                let changed = changed_keys.iter().any(|k| {
+                    k.starts_with("bangumi.title_ja.")
+                        || k.starts_with("bangumi.title_cn.")
+                        || k.starts_with("bangumi.cover.")
+                        || k.starts_with("bangumi.summary.")
+                });
                 if changed {
                     self.catalog_written = true;
-                    self.show_season();
-                    self.show_opened();
+                    self.defer_or_refresh_season();
+                    if !self.state.opened.is_empty() {
+                        self.show_opened();
+                    }
                 }
             }
             Finished::Configuration(Ok(config)) => {
@@ -939,9 +1079,9 @@ impl AnimeEngine {
                     Ok(()) => self.catalog_written = true,
                     Err(e) => self.state.error = e.message,
                 }
-                self.show_season();
+                self.defer_or_refresh_season();
                 self.show_opened();
-                self.show_watching();
+                self.defer_or_refresh_watching();
             }
             Finished::Configuration(Err(_)) => {
                 self.metadata.configuring = false;
@@ -954,61 +1094,111 @@ impl AnimeEngine {
                     if let Some(config) = &bundle.images {
                         self.catalog_written |= self.db.catalog_save_images(config).is_ok();
                     }
-                    let mut changed = false;
-                    for item in bundle.items {
-                        if item.validate().is_err() {
-                            continue;
-                        }
-                        let previous = self.source_snapshot(item.anime_id);
-                        let summaries = if item.summary.trim().is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![(
-                                Provider::Dandanplay,
-                                item.anime_id.to_string(),
-                                item.summary,
-                            )]
-                        };
-                        let candidates = Candidates {
-                            season: item.season,
-                            subjects: item.subjects,
-                            summaries,
-                            recorded: true,
-                        };
-                        if let Ok((media, _)) = self.save_metadata(&item.work, None)
-                            && self
-                                .remember_source(
-                                    item.anime_id,
-                                    media.clone(),
-                                    previous.as_ref(),
-                                    true,
-                                )
-                                .is_ok()
-                        {
-                            let _ = self.keep_candidates(&media, &candidates);
-                            if let Some(bgm) = &item.bangumi {
-                                let subject_info = erika_dandanplay::bangumi::Subject {
-                                    id: bgm.subject_id,
-                                    name: bgm.name.clone(),
-                                    name_cn: bgm.name_cn.clone(),
-                                    image_url: bgm.image_url.clone(),
-                                    rating: bgm.rating,
-                                    summary: bgm.summary.clone(),
-                                    ..Default::default()
-                                };
-                                reviews::save_bangumi_subject(
-                                    &self.db,
-                                    bgm.subject_id,
-                                    &subject_info,
-                                );
+                    // Batch all bundle writes into a handful of SQLite transactions
+                    // instead of ~300 per-item fsync commits on the UI thread.
+                    let valid_items: Vec<_> = bundle
+                        .items
+                        .into_iter()
+                        .filter(|item| item.validate().is_ok())
+                        .collect();
+                    let mut all_nodes: Vec<MediaNode> = Vec::new();
+                    let mut seen_refs = HashSet::new();
+                    for item in &valid_items {
+                        for node in nodes(&item.work, None) {
+                            if seen_refs.insert(node.reference.clone()) {
+                                all_nodes.push(node);
                             }
-                            changed = true;
+                        }
+                    }
+                    let mut settings_batch: Vec<(String, Option<String>)> = Vec::new();
+                    let mut all_links: Vec<ProviderLink> = Vec::new();
+                    let mut changed = false;
+                    if let Ok(stored) = self.db.catalog_save_nodes(&all_nodes) {
+                        if !all_nodes.is_empty() {
+                            self.catalog_written = true;
+                        }
+                        let by_ref: HashMap<Option<ProviderRef>, MediaId> = stored
+                            .into_iter()
+                            .map(|n| (n.reference, n.id))
+                            .collect();
+                        let mut resolved_items = Vec::with_capacity(valid_items.len());
+                        let mut source_updates = Vec::with_capacity(valid_items.len());
+                        for item in valid_items {
+                            let Some(media) = by_ref.get(&item.work.node.reference).cloned() else {
+                                continue;
+                            };
+                            if let Some(key) = content::original_overview_key(&item.work.node) {
+                                if !item.work.node.overview.trim().is_empty() {
+                                    settings_batch.push((key, None));
+                                } else if !item.work.original_overview.trim().is_empty() {
+                                    settings_batch.push((
+                                        key,
+                                        Some(item.work.original_overview.trim().to_string()),
+                                    ));
+                                }
+                            }
+                            let previous = self.source_snapshot(item.anime_id);
+                            source_updates.push((item.anime_id, media.clone(), previous, true));
+                            resolved_items.push((item, media));
+                        }
+                        if let Ok(applied) = self.remember_sources_batch(&source_updates) {
+                            for ((item, media), ok) in
+                                resolved_items.into_iter().zip(applied.into_iter())
+                            {
+                                if !ok {
+                                    continue;
+                                }
+                                let summaries = if item.summary.trim().is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![(
+                                        Provider::Dandanplay,
+                                        item.anime_id.to_string(),
+                                        item.summary,
+                                    )]
+                                };
+                                let candidates = Candidates {
+                                    season: item.season,
+                                    subjects: item.subjects,
+                                    summaries,
+                                    recorded: true,
+                                };
+                                let _ = self.keep_candidates_collect(
+                                    &media,
+                                    &candidates,
+                                    &mut settings_batch,
+                                    &mut all_links,
+                                );
+                                if let Some(bgm) = &item.bangumi {
+                                    let subject_info = erika_dandanplay::bangumi::Subject {
+                                        id: bgm.subject_id,
+                                        name: bgm.name.clone(),
+                                        name_cn: bgm.name_cn.clone(),
+                                        image_url: bgm.image_url.clone(),
+                                        rating: bgm.rating,
+                                        summary: bgm.summary.clone(),
+                                        ..Default::default()
+                                    };
+                                    reviews::collect_bangumi_subject_settings(
+                                        bgm.subject_id,
+                                        &subject_info,
+                                        &mut settings_batch,
+                                    );
+                                }
+                                changed = true;
+                            }
+                        }
+                        if !all_links.is_empty() {
+                            let _ = self.db.catalog_apply(&[], &all_links, &[], &[]);
+                        }
+                        if !settings_batch.is_empty() {
+                            self.db.set_settings_batch(&settings_batch);
                         }
                     }
                     if changed {
-                        self.show_season();
+                        self.defer_or_refresh_season();
                         self.show_opened();
-                        self.show_watching();
+                        self.defer_or_refresh_watching();
                         if !self.state.opened.is_empty() {
                             self.sync_opened_refresh();
                         }
@@ -1041,7 +1231,7 @@ impl AnimeEngine {
                                     self.state.error = error.message;
                                 }
                                 self.warm_calendar_bangumi();
-                                self.show_season();
+                                self.defer_or_refresh_calendar_for_work(&media);
                                 if self.state.opened == media.0 {
                                     self.show_opened();
                                     if !self.state.comments_loading && !self.state.has_comments {
@@ -1125,6 +1315,7 @@ impl AnimeEngine {
                     Ok((work, season)) => {
                         self.state.details_failed = false;
                         self.state.details_error.clear();
+                        let work_id = work.clone();
                         let target = work.0;
                         let selected = season.map(|s| s.0).unwrap_or_default();
                         if self.state.opened != target || self.state.selected_season != selected {
@@ -1137,7 +1328,7 @@ impl AnimeEngine {
                         self.state.opened = target;
                         self.state.selected_season = selected;
                         self.show_opened();
-                        self.show_season();
+                        self.defer_or_refresh_calendar_for_work(&work_id);
                         self.load_reviews();
                         self.sync_opened();
                         self.sync_opened_refresh();
@@ -1194,14 +1385,25 @@ impl AnimeEngine {
         if !self.metadata.network_enabled() {
             return;
         }
+        let mut source_map: HashMap<&ProviderRef, &MediaId> =
+            HashMap::with_capacity(self.metadata.sources.len());
+        for s in &self.metadata.sources {
+            source_map.entry(&s.source).or_insert(&s.media);
+        }
         let mut targets = Vec::new();
         for intro in &self.season {
-            let key = source_key(intro.anime_id);
-            let Some(work_id) = self.resolved_source(&key) else {
+            if intro.is_restricted {
+                continue;
+            }
+            let Some(ddp_ref) = source_ref(intro.anime_id) else {
                 continue;
             };
-            let children = self.db.catalog_children(&work_id).unwrap_or_default();
-            let Some(season_node) = self.calendar_season(&work_id, &children) else {
+            let Some(&work_id) = source_map.get(&ddp_ref) else {
+                continue;
+            };
+            let children = self.db.catalog_children(work_id).unwrap_or_default();
+            let Some(season_node) = calendar_season_on_db(&self.db, Some(&ddp_ref), &children)
+            else {
                 continue;
             };
             if season_node.season_number.is_none_or(|n| n <= 1)
@@ -1255,6 +1457,27 @@ impl AnimeEngine {
         work: &MediaId,
         candidates: &Candidates,
     ) -> erika_store::catalog::Result<()> {
+        let mut settings = Vec::new();
+        let mut links = Vec::new();
+        self.keep_candidates_collect(work, candidates, &mut settings, &mut links)?;
+        if !settings.is_empty() {
+            self.db.set_settings_batch(&settings);
+        }
+        if links.is_empty() {
+            return Ok(());
+        }
+        // Automatic evidence goes through the automatic path; the manual
+        // request interface refuses links it did not decide.
+        self.db.catalog_apply(&[], &links, &[], &[]).map(|_| ())
+    }
+
+    fn keep_candidates_collect(
+        &self,
+        work: &MediaId,
+        candidates: &Candidates,
+        settings_out: &mut Vec<(String, Option<String>)>,
+        links_out: &mut Vec<ProviderLink>,
+    ) -> erika_store::catalog::Result<()> {
         for (provider, id, summary) in &candidates.summaries {
             let summary = summary.trim();
             if !summary.is_empty() {
@@ -1264,8 +1487,7 @@ impl AnimeEngine {
                     _ => None,
                 };
                 if let Some(prefix) = prefix {
-                    self.db
-                        .set_setting(&format!("{prefix}.{id}"), Some(summary));
+                    settings_out.push((format!("{prefix}.{id}"), Some(summary.to_string())));
                 }
             }
         }
@@ -1323,14 +1545,14 @@ impl AnimeEngine {
             }
         }
         let existing = self.db.catalog_links(&target.id)?;
-        let mut links: Vec<ProviderLink> = Vec::new();
         for reference in &candidates.subjects {
             let previous = existing.iter().find(|l| &l.reference == reference);
             let want_exact = can_exact
                 && reference.provider == Provider::Bangumi
                 && reviews::can_confirm_exact_link(&self.db, &target.id, reference)
-                && !links.iter().any(|l| {
-                    l.confirmed
+                && !links_out.iter().any(|l| {
+                    l.media == target.id
+                        && l.confirmed
                         && l.relation == Relation::Exact
                         && l.reference.provider == reference.provider
                         && l.reference.kind == reference.kind
@@ -1341,7 +1563,13 @@ impl AnimeEngine {
             }) {
                 continue;
             }
-            links.push(ProviderLink {
+            if links_out
+                .iter()
+                .any(|l| l.media == target.id && &l.reference == reference)
+            {
+                continue;
+            }
+            links_out.push(ProviderLink {
                 media: target.id.clone(),
                 reference: reference.clone(),
                 relation: if want_exact {
@@ -1360,12 +1588,68 @@ impl AnimeEngine {
                 revision: previous.map_or(0, |l| l.revision),
             });
         }
-        if links.is_empty() {
-            return Ok(());
+        Ok(())
+    }
+
+    fn remember_sources_batch(
+        &mut self,
+        updates: &[(i64, MediaId, Option<SourceWork>, bool)],
+    ) -> erika_store::catalog::Result<Vec<bool>> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
         }
-        // Automatic evidence goes through the automatic path; the manual
-        // request interface refuses links it did not decide.
-        self.db.catalog_apply(&[], &links, &[], &[]).map(|_| ())
+        let result = self.db.update_setting(SOURCE_CACHE, |text| {
+            let mut sources = read_sources(text)?;
+            let mut applied = Vec::with_capacity(updates.len());
+            let mut any_changed = false;
+            let ts = erika_store::now();
+            for (id, media, previous, evidence) in updates {
+                let Some(source) = source_ref(*id) else {
+                    applied.push(false);
+                    continue;
+                };
+                let current = sources.iter().find(|s| s.source == source);
+                if current != previous.as_ref()
+                    && !current.is_some_and(|s| s.media == *media)
+                {
+                    applied.push(false);
+                    continue;
+                }
+                sources.retain(|s| s.source != source);
+                sources.insert(
+                    0,
+                    SourceWork {
+                        source,
+                        media: media.clone(),
+                        updated_at: ts,
+                        evidence: *evidence,
+                    },
+                );
+                applied.push(true);
+                any_changed = true;
+            }
+            if !any_changed {
+                let existing = text.map(str::to_string);
+                return Ok((existing.clone(), (existing.unwrap_or_default(), sources, applied)));
+            }
+            let sources = normalize_sources(sources);
+            let serialized = serde_json::to_string(&sources)
+                .map_err(|_| erika_store::catalog::Error::invalid("新番身份缓存无法保存"))?;
+            Ok((Some(serialized.clone()), (serialized, sources, applied)))
+        });
+        match result {
+            Ok((text, sources, applied)) => {
+                if !text.is_empty() {
+                    self.metadata.source_cache = Some(text);
+                }
+                self.metadata.sources = sources;
+                Ok(applied)
+            }
+            Err(error) => {
+                self.restore_metadata();
+                Err(error)
+            }
+        }
     }
 
     fn remember_source(

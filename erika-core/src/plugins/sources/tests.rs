@@ -12,6 +12,7 @@ pub(super) fn engine(permissions: &[&str]) -> ErikaEngine {
             pack,
             dir: PathBuf::new(),
             image: None,
+            hints: Default::default(),
             entries: vec![],
             block_words: vec![],
             loaded: false,

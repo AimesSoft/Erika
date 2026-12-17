@@ -71,6 +71,10 @@ struct Job {
     mark: Option<MediaMark>,
     /// Exact episode links and local revisions at the start of this read.
     episodes: Vec<(ProviderLink, Option<erika_catalog::Watched>)>,
+    /// Set only on freshly preloaded `Intent::Read` jobs from `load_opened_async`
+    /// so `pump_accounts` can skip redundant `read_link_current` SQLite checks
+    /// when `detail_cache_version` has not changed; cleared before dispatch.
+    prevalidated_version: Option<u64>,
 }
 impl Job {
     fn key(&self) -> (MediaId, Provider, u8) {
@@ -171,6 +175,41 @@ struct Observation {
     job: Job,
     remote: Remote,
 }
+pub(crate) struct ObservedSnapshot {
+    pub scope: MediaId,
+    pub provider: Provider,
+    pub media: MediaId,
+    pub subject: ProviderLink,
+    pub intent: Intent,
+    remote: Remote,
+    pub recovering: bool,
+}
+pub(crate) struct OpenedAccountData {
+    pub media: MediaId,
+    pub local_mark: Option<MediaMark>,
+    pub rating: f64,
+    pub observed_level: Option<Level>,
+    pub observed_rating: Option<i64>,
+    pub bangumi_subject: Result<Option<ProviderLink>, String>,
+    pub dandanplay_subject: Result<Option<ProviderLink>, String>,
+}
+pub(crate) struct OpenedSyncTarget {
+    pub media: MediaId,
+    pub local_mark: Result<Option<MediaMark>, String>,
+    pub subjects: Vec<(
+        Provider,
+        Result<
+            Option<(
+                ProviderLink,
+                Vec<(ProviderLink, Option<erika_catalog::Watched>)>,
+            )>,
+            String,
+        >,
+    )>,
+}
+pub(crate) struct OpenedSyncData {
+    pub targets: Vec<OpenedSyncTarget>,
+}
 #[derive(Default)]
 pub(crate) struct Syncs {
     running: Option<Job>,
@@ -178,6 +217,7 @@ pub(crate) struct Syncs {
     next: u64,
     versions: HashMap<(MediaId, Provider, u8), u64>,
     observed: HashMap<(MediaId, Provider), Observation>,
+    observed_generation: u64,
     pub opened: Option<MediaId>,
     opened_targets: Vec<MediaId>,
     view: u64,
@@ -204,6 +244,22 @@ impl Syncs {
     pub fn busy(&self, media: &MediaId) -> bool {
         self.running.as_ref().is_some_and(|j| &j.media == media)
             || self.waiting.iter().any(|j| &j.media == media)
+    }
+    pub(crate) fn has_observed(&self) -> bool {
+        !self.observed.is_empty()
+    }
+    pub(crate) fn observed_generation(&self) -> u64 {
+        self.observed_generation
+    }
+    fn record_observed(&mut self, key: (MediaId, Provider), obs: Observation) {
+        self.observed.insert(key, obs);
+        self.observed_generation = self.observed_generation.wrapping_add(1);
+    }
+    fn clear_observed(&mut self) {
+        if !self.observed.is_empty() {
+            self.observed.clear();
+            self.observed_generation = self.observed_generation.wrapping_add(1);
+        }
     }
 }
 
@@ -338,6 +394,195 @@ fn read_link_current(db: &Db, media: &MediaId, link: &ProviderLink) -> bool {
             .as_ref()
             == Some(link)
     }
+}
+
+fn snapshot_current_on_db(db: &Db, snap: &ObservedSnapshot) -> bool {
+    (snap.recovering
+        || if matches!(snap.intent, Intent::Read) {
+            read_link_current(db, &snap.media, &snap.subject)
+        } else {
+            link_current(db, &snap.subject)
+        })
+        && match &snap.intent {
+            Intent::Status(level) => db.catalog_marks(&snap.media).is_ok_and(|marks| {
+                marks
+                    .iter()
+                    .any(|m| m.reference.is_none() && m.status.as_deref() == Some(level.key()))
+            }),
+            Intent::Rate(points) => db.catalog_marks(&snap.media).is_ok_and(|marks| {
+                marks
+                    .iter()
+                    .any(|m| m.reference.is_none() && m.rating == Some(*points))
+            }),
+            _ => true,
+        }
+}
+
+pub(crate) fn remote_watched_on_db(
+    db: &Db,
+    root: &MediaNode,
+    season_children: &[MediaNode],
+    season: &str,
+    merged: bool,
+    observed: &[ObservedSnapshot],
+) -> HashSet<MediaId> {
+    if observed.is_empty() {
+        return HashSet::new();
+    }
+    let mut scopes = Vec::new();
+    if merged {
+        let mut seasons: Vec<_> = season_children
+            .iter()
+            .filter(|n| n.kind == Kind::Season && n.season_number.is_some_and(|s| s > 0))
+            .collect();
+        seasons.sort_by_key(|n| n.season_number);
+        scopes.extend(seasons.into_iter().map(|n| n.id.clone()));
+        if scopes.is_empty() {
+            scopes.push(root.id.clone());
+        }
+    } else if !season.is_empty() {
+        scopes.push(MediaId(season.to_string()));
+    } else {
+        scopes.push(root.id.clone());
+    }
+
+    let mut watched = HashSet::new();
+    for scope in scopes {
+        for provider in [Provider::Bangumi, Provider::Dandanplay] {
+            let Some(snap) = observed
+                .iter()
+                .find(|s| s.scope == scope && s.provider == provider)
+            else {
+                continue;
+            };
+            if !snapshot_current_on_db(db, snap) {
+                continue;
+            }
+            watched.extend(match_episodes::watched_in_scope(
+                db,
+                &scope,
+                &snap.subject,
+                &snap.remote,
+            ));
+        }
+    }
+    watched
+}
+
+pub(crate) fn preload_opened_sync(
+    db: &Db,
+    season_children: &[MediaNode],
+    account_media: &MediaId,
+    account_local_mark: Option<MediaMark>,
+    account_rating: f64,
+    merge_seasons: bool,
+    accounts: crate::catalog::Accounts,
+    observed: &[ObservedSnapshot],
+) -> (OpenedAccountData, OpenedSyncData) {
+    let mut observed_level = None;
+    let mut observed_rating = None;
+    for provider in [Provider::Bangumi, Provider::Dandanplay] {
+        let Some(snap) = observed
+            .iter()
+            .find(|s| s.scope == *account_media && s.provider == provider)
+        else {
+            continue;
+        };
+        if snap.subject.confirmed
+            && snap.subject.relation == Relation::Exact
+            && snapshot_current_on_db(db, snap)
+        {
+            if observed_level.is_none() {
+                observed_level = snap.remote.level();
+            }
+            if observed_rating.is_none() {
+                let r = snap.remote.rating();
+                if r > 0 {
+                    observed_rating = Some(r);
+                }
+            }
+        }
+    }
+
+    let bangumi_subject = if accounts.bangumi {
+        subject(db, account_media, Provider::Bangumi)
+    } else {
+        Ok(None)
+    };
+    let dandanplay_subject = if accounts.dandanplay {
+        subject(db, account_media, Provider::Dandanplay)
+    } else {
+        Ok(None)
+    };
+
+    let account = OpenedAccountData {
+        media: account_media.clone(),
+        local_mark: account_local_mark.clone(),
+        rating: account_rating,
+        observed_level,
+        observed_rating,
+        bangumi_subject,
+        dandanplay_subject,
+    };
+
+    let read_targets: Vec<MediaId> = if merge_seasons {
+        let mut seasons: Vec<_> = season_children
+            .iter()
+            .filter(|n| n.kind == Kind::Season && n.season_number.is_some_and(|s| s > 0))
+            .collect();
+        seasons.sort_by_key(|n| n.season_number);
+        if !seasons.is_empty() {
+            seasons.into_iter().map(|n| n.id.clone()).collect()
+        } else {
+            vec![account_media.clone()]
+        }
+    } else {
+        vec![account_media.clone()]
+    };
+
+    let mut targets = Vec::with_capacity(read_targets.len());
+    for media in read_targets {
+        let local_mark = if media == *account_media {
+            Ok(account_local_mark.clone())
+        } else if accounts.signed_in() {
+            db.catalog_marks(&media)
+                .map(|marks| marks.into_iter().find(|m| m.reference.is_none()))
+                .map_err(|e| e.message)
+        } else {
+            Ok(None)
+        };
+        let mut subjects = Vec::new();
+        for provider in [Provider::Bangumi, Provider::Dandanplay] {
+            let signed_in = match provider {
+                Provider::Bangumi => accounts.bangumi,
+                Provider::Dandanplay => accounts.dandanplay,
+                _ => false,
+            };
+            if !signed_in {
+                continue;
+            }
+            let entry = match read_subject(db, &media, provider) {
+                Ok(Some(link)) => {
+                    let episodes = if link.confirmed && link.relation == Relation::Exact {
+                        watch::exact_episode_links_on_db(db, &media, provider)
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(Some((link, episodes)))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            subjects.push((provider, entry));
+        }
+        targets.push(OpenedSyncTarget {
+            media,
+            local_mark,
+            subjects,
+        });
+    }
+
+    (account, OpenedSyncData { targets })
 }
 
 impl AnimeEngine {
@@ -515,6 +760,7 @@ impl AnimeEngine {
             claim: None,
             mark,
             episodes,
+            prevalidated_version: None,
         };
         if job.intent.delivery().is_none() {
             self.syncs.versions.insert(job.key(), job.id);
@@ -522,12 +768,44 @@ impl AnimeEngine {
         }
         self.syncs.waiting.push_back(job);
     }
+    pub(crate) fn snapshot_observed(&self) -> Vec<ObservedSnapshot> {
+        let mut out = Vec::new();
+        for ((scope, provider), obs) in &self.syncs.observed {
+            if !obs.job.session.is_current() {
+                continue;
+            }
+            if !self
+                .account_session(obs.job.subject.reference.provider)
+                .is_some_and(|s| s.account() == obs.job.session.account())
+            {
+                continue;
+            }
+            if obs.job.intent.delivery().is_none()
+                && self.syncs.versions.get(&obs.job.key()) != Some(&obs.job.id)
+            {
+                continue;
+            }
+            out.push(ObservedSnapshot {
+                scope: scope.clone(),
+                provider: *provider,
+                media: obs.job.media.clone(),
+                subject: obs.job.subject.clone(),
+                intent: obs.job.intent.clone(),
+                remote: obs.remote.clone(),
+                recovering: obs.job.intent.delivery().is_some_and(|t| t.recovering()),
+            });
+        }
+        out
+    }
     fn account_job_current(&self, job: &Job) -> bool {
+        let skip_read_link_check = matches!(job.intent, Intent::Read)
+            && job.prevalidated_version == Some(self.detail_cache_version);
         job.session.is_current()
             && self
                 .account_session(job.subject.reference.provider)
                 .is_some_and(|s| s.account() == job.session.account())
-            && (job.intent.delivery().is_some_and(|t| t.recovering())
+            && (skip_read_link_check
+                || job.intent.delivery().is_some_and(|t| t.recovering())
                 || if matches!(job.intent, Intent::Read) {
                     read_link_current(&self.db, &job.media, &job.subject)
                 } else {
@@ -574,6 +852,9 @@ impl AnimeEngine {
         }
     }
     fn pump_accounts(&mut self) {
+        self.pump_accounts_with_media(None);
+    }
+    fn pump_accounts_with_media(&mut self, known_media: Option<&MediaId>) {
         while self.syncs.running.is_none()
             && let Some(mut job) = self.syncs.waiting.pop_front()
         {
@@ -581,6 +862,7 @@ impl AnimeEngine {
                 self.cancel_account_job(&job);
                 continue;
             }
+            job.prevalidated_version = None;
             if let Some(task) = job.intent.delivery() {
                 match self
                     .db
@@ -598,7 +880,10 @@ impl AnimeEngine {
             }
             self.dispatch_account(job, None);
         }
-        self.state.syncing = self.account_media().is_ok_and(|id| self.syncs.busy(&id));
+        self.state.syncing = match known_media {
+            Some(id) => self.syncs.busy(id),
+            None => self.account_media().is_ok_and(|id| self.syncs.busy(&id)),
+        };
     }
     pub(crate) fn take_synced(&mut self, reply: Synced) {
         let Some(job) = self
@@ -697,7 +982,7 @@ impl AnimeEngine {
                                 }
                             }
                         }
-                        self.syncs.observed.insert(
+                        self.syncs.record_observed(
                             (job.media.clone(), job.subject.reference.provider),
                             Observation { job, remote },
                         );
@@ -705,7 +990,7 @@ impl AnimeEngine {
                     Err(error) => self.account_error(&job, error),
                 }
                 self.show_opened();
-                self.show_watching();
+                self.defer_or_refresh_watching();
                 self.pump_accounts();
             }
         }
@@ -736,6 +1021,81 @@ impl AnimeEngine {
         }
         self.account_error(job, "账号、关联或本地操作已改变；旧请求没有继续发送".into());
     }
+    fn apply_account_marks_values(
+        &mut self,
+        media: &MediaId,
+        local: Option<MediaMark>,
+        remote_level: Option<Level>,
+        remote_rating: Option<i64>,
+        rating_score: f64,
+        sync_targets: SyncTargets,
+        can_rate: bool,
+    ) {
+        let status = local
+            .as_ref()
+            .and_then(|m| m.status.as_deref())
+            .and_then(Level::parse)
+            .or(remote_level);
+        let rating = local.as_ref().and_then(|m| m.rating).or(remote_rating);
+        self.state.show.status = status
+            .map(|level| Level::status(Some(level)))
+            .unwrap_or_else(|| {
+                let eps = if !self.all_episodes.is_empty() {
+                    &self.all_episodes
+                } else {
+                    &self.state.episodes
+                };
+                let seen = eps.iter().filter(|e| e.watched).count();
+                Level::status(if seen == 0 {
+                    None
+                } else if seen == eps.len() {
+                    Some(Level::Watched)
+                } else {
+                    Some(Level::Watching)
+                })
+            });
+        self.state.show.rating = rating_score;
+        self.state.my_score = rating.map_or(Score::Unrated, crate::marks::score);
+        self.state.sync_targets = sync_targets;
+        self.state.syncing = self.syncs.busy(media);
+        self.state.bangumi_signed_in = self.accounts.bangumi;
+        self.state.can_rate = can_rate;
+        self.state.can_review = self.state.can_rate;
+        self.state.fine_scores = true;
+    }
+    pub(crate) fn show_account_marks_preloaded(&mut self, data: &OpenedAccountData) {
+        let has_bangumi_session = self.account_session(Provider::Bangumi).is_some();
+        let has_ddp_session = self.account_session(Provider::Dandanplay).is_some();
+        let bangumi_target = if has_bangumi_session {
+            &data.bangumi_subject
+        } else {
+            &Ok(None)
+        };
+        let ddp_target = if has_ddp_session {
+            &data.dandanplay_subject
+        } else {
+            &Ok(None)
+        };
+        let sync_targets = match (ddp_target, bangumi_target) {
+            (Ok(ddp), Ok(bgm)) => match (ddp.is_some(), bgm.is_some()) {
+                (true, true) => SyncTargets::Both,
+                (true, false) => SyncTargets::Dandanplay,
+                (false, true) => SyncTargets::Bangumi,
+                _ => SyncTargets::Local,
+            },
+            _ => SyncTargets::Local,
+        };
+        let can_rate = matches!(bangumi_target, Ok(Some(_)));
+        self.apply_account_marks_values(
+            &data.media,
+            data.local_mark.clone(),
+            data.observed_level,
+            data.observed_rating,
+            data.rating,
+            sync_targets,
+            can_rate,
+        );
+    }
     pub(crate) fn show_account_marks(&mut self) {
         let Ok(media) = self.account_media() else {
             return;
@@ -760,37 +1120,22 @@ impl AnimeEngine {
                     .map(|o| &o.remote)
             })
             .collect::<Vec<_>>();
-        let status = local
-            .as_ref()
-            .and_then(|m| m.status.as_deref())
-            .and_then(Level::parse)
-            .or_else(|| remote.iter().find_map(|r| r.level()));
-        let rating = local
-            .as_ref()
-            .and_then(|m| m.rating)
-            .or_else(|| remote.iter().map(|r| r.rating()).find(|n| *n > 0));
-        self.state.show.status = status
-            .map(|level| Level::status(Some(level)))
-            .unwrap_or_else(|| {
-                let seen = self.state.episodes.iter().filter(|e| e.watched).count();
-                Level::status(if seen == 0 {
-                    None
-                } else if seen == self.state.episodes.len() {
-                    Some(Level::Watched)
-                } else {
-                    Some(Level::Watching)
-                })
-            });
-        self.state.show.rating = crate::reviews::cached_rating(&self.db, &media);
-        self.state.my_score = rating.map_or(Score::Unrated, crate::marks::score);
-        self.state.sync_targets = self.targets(&media);
-        self.state.syncing = self.syncs.busy(&media);
-        self.state.bangumi_signed_in = self.accounts.bangumi;
-        self.state.can_rate = self
+        let remote_level = remote.iter().find_map(|r| r.level());
+        let remote_rating = remote.iter().map(|r| r.rating()).find(|n| *n > 0);
+        let rating_score = crate::reviews::cached_rating(&self.db, &media);
+        let sync_targets = self.targets(&media);
+        let can_rate = self
             .subject_targets(&media, &Intent::Rate(1))
             .is_ok_and(|t| !t.is_empty());
-        self.state.can_review = self.state.can_rate;
-        self.state.fine_scores = true;
+        self.apply_account_marks_values(
+            &media,
+            local,
+            remote_level,
+            remote_rating,
+            rating_score,
+            sync_targets,
+            can_rate,
+        );
     }
     pub(crate) fn sync_stored_marks(&mut self, only: Option<&MediaId>) {
         let marks = match self.db.catalog_local_marks() {
@@ -925,6 +1270,79 @@ impl AnimeEngine {
         }
         watched
     }
+    pub(crate) fn sync_opened_preloaded(
+        &mut self,
+        preloaded: OpenedSyncData,
+        account_media: &MediaId,
+        detail_cache_version: u64,
+    ) {
+        let targets: Vec<MediaId> = preloaded.targets.iter().map(|t| t.media.clone()).collect();
+        if targets.is_empty() {
+            return;
+        }
+        if self.syncs.opened_targets != targets {
+            self.syncs.opened = targets.first().cloned();
+            self.syncs.opened_targets = targets;
+            self.state.sync_note.clear();
+            let mut queued = false;
+            for target in preloaded.targets {
+                let mut resolved = Vec::new();
+                let mut target_error = None;
+                for (provider, subject_result) in target.subjects {
+                    let Some(session) = self.account_session(provider) else {
+                        continue;
+                    };
+                    match subject_result {
+                        Ok(Some((link, episodes))) => resolved.push((session, link, episodes)),
+                        Ok(None) => {}
+                        Err(error) => {
+                            target_error = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = target_error {
+                    if target.media == *account_media {
+                        self.state.sync_note = error;
+                    }
+                    continue;
+                }
+                if resolved.is_empty() {
+                    continue;
+                }
+                let mark = match target.local_mark {
+                    Ok(mark) => mark,
+                    Err(error) => {
+                        self.state.sync_note = error;
+                        continue;
+                    }
+                };
+                for (session, subject, episodes) in resolved {
+                    self.syncs.next += 1;
+                    let job = Job {
+                        id: self.syncs.next,
+                        media: target.media.clone(),
+                        session,
+                        subject,
+                        intent: Intent::Read,
+                        view: self.syncs.view,
+                        review: self.syncs.review,
+                        claim: None,
+                        mark: mark.clone(),
+                        episodes,
+                        prevalidated_version: Some(detail_cache_version),
+                    };
+                    self.syncs.versions.insert(job.key(), job.id);
+                    self.syncs.waiting.retain(|j| j.key() != job.key());
+                    self.syncs.waiting.push_back(job);
+                    queued = true;
+                }
+            }
+            if queued {
+                self.pump_accounts_with_media(Some(account_media));
+            }
+        }
+    }
     pub(crate) fn sync_opened(&mut self) {
         let targets = self.opened_read_targets();
         if targets.is_empty() {
@@ -940,7 +1358,6 @@ impl AnimeEngine {
             }
             if queued {
                 self.pump_accounts();
-                self.show_opened();
             }
         }
     }
@@ -955,12 +1372,11 @@ impl AnimeEngine {
         }
         if queued {
             self.pump_accounts();
-            self.show_opened();
         }
     }
     pub(crate) fn sync_all_again(&mut self) {
         self.syncs.change_view(&mut self.state);
-        self.syncs.observed.clear();
+        self.syncs.clear_observed();
         self.state.review_loading = false;
         self.state.review_saving = false;
         self.state.review_open = false;

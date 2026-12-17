@@ -229,47 +229,63 @@ pub(super) fn cached_season_meta(
             .map(|u| erika_catalog::artwork::accelerate_bangumi_image(&u)),
     )
 }
+pub(super) fn collect_bangumi_subject_settings(
+    subject: i64,
+    info: &erika_dandanplay::bangumi::Subject,
+    out: &mut Vec<(String, Option<String>)>,
+) -> bool {
+    let mut changed = false;
+    if info.rating.is_finite() && (0.0..=10.0).contains(&info.rating) {
+        out.push((
+            format!("bangumi.rating.{subject}"),
+            Some(info.rating.to_string()),
+        ));
+    }
+    if !info.name.trim().is_empty() {
+        out.push((
+            format!("bangumi.title_ja.{subject}"),
+            Some(info.name.trim().to_string()),
+        ));
+        changed = true;
+    }
+    if !info.name_cn.trim().is_empty() {
+        out.push((
+            format!("bangumi.title_cn.{subject}"),
+            Some(info.name_cn.trim().to_string()),
+        ));
+        changed = true;
+    }
+    if info.image_url.trim().starts_with("https://") {
+        out.push((
+            format!("bangumi.cover.{subject}"),
+            Some(info.image_url.trim().to_string()),
+        ));
+        changed = true;
+    }
+    if !info.summary.trim().is_empty() {
+        out.push((
+            format!("bangumi.summary.{subject}"),
+            Some(info.summary.trim().to_string()),
+        ));
+        changed = true;
+    }
+    changed
+}
+
 pub(super) fn save_bangumi_subject(
     db: &erika_store::Db,
     subject: i64,
     info: &erika_dandanplay::bangumi::Subject,
 ) -> bool {
-    let mut changed = false;
-    if info.rating.is_finite() && (0.0..=10.0).contains(&info.rating) {
-        db.set_setting(
-            &format!("bangumi.rating.{subject}"),
-            Some(&info.rating.to_string()),
-        );
-    }
-    if !info.name.trim().is_empty() {
-        db.set_setting(
-            &format!("bangumi.title_ja.{subject}"),
-            Some(info.name.trim()),
-        );
-        changed = true;
-    }
-    if !info.name_cn.trim().is_empty() {
-        db.set_setting(
-            &format!("bangumi.title_cn.{subject}"),
-            Some(info.name_cn.trim()),
-        );
-        changed = true;
-    }
-    if info.image_url.trim().starts_with("https://") {
-        db.set_setting(
-            &format!("bangumi.cover.{subject}"),
-            Some(info.image_url.trim()),
-        );
-        changed = true;
-    }
-    if !info.summary.trim().is_empty() {
-        db.set_setting(
-            &format!("bangumi.summary.{subject}"),
-            Some(info.summary.trim()),
-        );
-        changed = true;
-    }
-    changed
+    let mut pairs = Vec::with_capacity(5);
+    collect_bangumi_subject_settings(subject, info, &mut pairs);
+    let changed = db.set_settings_if_changed(&pairs);
+    changed.iter().any(|k| {
+        k.starts_with("bangumi.title_ja.")
+            || k.starts_with("bangumi.title_cn.")
+            || k.starts_with("bangumi.cover.")
+            || k.starts_with("bangumi.summary.")
+    })
 }
 /// Cached provider synopses `(Bangumi, dandanplay)` for `media`. Callers rank
 /// Chinese text ahead of untranslated Japanese blurbs copied onto Bangumi.
@@ -285,6 +301,205 @@ pub(super) fn cached_summaries(db: &erika_store::Db, media: &MediaId) -> [Option
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     })
 }
+pub(super) struct BangumiBridgeCandidate {
+    pub target: MediaId,
+    pub work_ref: erika_catalog::ProviderRef,
+    pub work_is_tv: bool,
+    pub titles: Vec<String>,
+    pub season_number: Option<u32>,
+    pub premiere_date: String,
+    pub existing_ddp: Option<String>,
+}
+
+pub(super) struct DdpBridgeCandidate {
+    pub target: MediaId,
+    pub work_ref: erika_catalog::ProviderRef,
+    pub work_is_tv: bool,
+    pub titles: Vec<String>,
+    pub premiere_date: String,
+}
+
+pub(super) struct PreloadedReviews {
+    pub target: MediaId,
+    pub needs_root_bangumi_promotion: bool,
+    pub subject: Option<i64>,
+    pub cached_reviews: Option<Vec<Review>>,
+    pub ddp_bridge: Option<DdpBridgeCandidate>,
+    pub bangumi_bridge: Option<BangumiBridgeCandidate>,
+}
+
+fn can_promote_single_season_root_bangumi(
+    db: &erika_store::Db,
+    root: &MediaId,
+    target: &MediaId,
+    target_node: Option<&erika_catalog::MediaNode>,
+    regular_seasons: usize,
+) -> bool {
+    if target == root || regular_seasons > 1 {
+        return false;
+    }
+    let Some(target_node) = target_node else {
+        return false;
+    };
+    if target_node.kind != Kind::Season || !target_node.season_number.is_some_and(|n| n > 0) {
+        return false;
+    }
+    if reading_subject(db, target).is_some() {
+        return false;
+    }
+    let target_links = db.catalog_links(target).unwrap_or_default();
+    if target_links.iter().any(|l| {
+        l.manual
+            && l.reference.provider == Provider::Bangumi
+            && l.reference.kind == Kind::Subject
+            && l.reference.scope.is_empty()
+    }) {
+        return false;
+    }
+    let Some(subject_id) = reading_subject(db, root) else {
+        return false;
+    };
+    let reference = erika_catalog::ProviderRef {
+        provider: Provider::Bangumi,
+        scope: String::new(),
+        kind: Kind::Subject,
+        id: subject_id.to_string(),
+    };
+    let root_links = db.catalog_links(root).unwrap_or_default();
+    if root_links
+        .iter()
+        .find(|l| l.reference == reference)
+        .is_some_and(|l| l.relation == Relation::PartOf)
+    {
+        return false;
+    }
+    if !can_confirm_exact_link(db, target, &reference) {
+        return false;
+    }
+    let previous = target_links.iter().find(|l| l.reference == reference);
+    !previous.is_some_and(|l| l.manual || l.confirmed)
+}
+
+pub(super) fn preload_opened_reviews(
+    db: &erika_store::Db,
+    work_node: &erika_catalog::MediaNode,
+    selected_node: Option<&erika_catalog::MediaNode>,
+    regular_seasons: usize,
+    account_media: &MediaId,
+    dandanplay_signed_in: bool,
+) -> PreloadedReviews {
+    let needs_root_bangumi_promotion = can_promote_single_season_root_bangumi(
+        db,
+        &work_node.id,
+        account_media,
+        selected_node,
+        regular_seasons,
+    );
+    let subject = reading_subject(db, account_media).or_else(|| {
+        if regular_seasons <= 1 && work_node.id != *account_media {
+            reading_subject(db, &work_node.id)
+        } else {
+            None
+        }
+    });
+    if let Some(subject_id) = subject {
+        let cached_reviews = db
+            .setting(&format!("bangumi.reviews.{subject_id}"))
+            .and_then(|text| serde_json::from_str::<Vec<Review>>(&text).ok());
+        let ddp_bridge = if dandanplay_signed_in {
+            work_node.reference.clone().and_then(|work_ref| {
+                let existing_links = db.catalog_links(account_media).unwrap_or_default();
+                if existing_links.iter().any(|l| {
+                    l.manual && !l.confirmed && l.reference.provider == Provider::Dandanplay
+                }) {
+                    return None;
+                }
+                if sync::read_subject(db, account_media, Provider::Dandanplay)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return None;
+                }
+                let season_node = (*account_media != work_node.id)
+                    .then_some(selected_node)
+                    .flatten();
+                let premiere_date = season_node
+                    .map(|s| s.date.clone())
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or_else(|| work_node.date.clone());
+                let titles = bridge_titles(work_node, season_node);
+                Some(DdpBridgeCandidate {
+                    target: account_media.clone(),
+                    work_ref,
+                    work_is_tv: work_node.kind == Kind::Tv,
+                    titles,
+                    premiere_date,
+                })
+            })
+        } else {
+            None
+        };
+        return PreloadedReviews {
+            target: account_media.clone(),
+            needs_root_bangumi_promotion,
+            subject: Some(subject_id),
+            cached_reviews,
+            ddp_bridge,
+            bangumi_bridge: None,
+        };
+    }
+
+    let bangumi_bridge = work_node.reference.clone().and_then(|work_ref| {
+        let existing_links = db.catalog_links(account_media).unwrap_or_default();
+        if existing_links
+            .iter()
+            .any(|l| l.manual && !l.confirmed && l.reference.provider == Provider::Bangumi)
+        {
+            return None;
+        }
+        let season_node = (*account_media != work_node.id)
+            .then_some(selected_node)
+            .flatten();
+        let premiere_date = season_node
+            .map(|s| s.date.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| work_node.date.clone());
+        let season_number = season_node.and_then(|s| s.season_number);
+        let existing_ddp = reading_provider_subject(db, account_media, Provider::Dandanplay)
+            .or_else(|| {
+                (regular_seasons <= 1
+                    && season_number.unwrap_or(1) <= 1
+                    && *account_media != work_node.id)
+                    .then(|| reading_provider_subject(db, &work_node.id, Provider::Dandanplay))
+                    .flatten()
+            })
+            .map(|id| id.to_string());
+        if premiere_date.is_empty() && existing_ddp.is_none() {
+            return None;
+        }
+        let titles = bridge_titles(work_node, season_node);
+        Some(BangumiBridgeCandidate {
+            target: account_media.clone(),
+            work_ref,
+            work_is_tv: work_node.kind == Kind::Tv,
+            titles,
+            season_number,
+            premiere_date,
+            existing_ddp,
+        })
+    });
+
+    PreloadedReviews {
+        target: account_media.clone(),
+        needs_root_bangumi_promotion,
+        subject: None,
+        cached_reviews: None,
+        ddp_bridge: None,
+        bangumi_bridge,
+    }
+}
+
 impl AnimeEngine {
     pub(super) fn review_subject(&self) -> Option<i64> {
         let media = self.account_media().ok()?;
@@ -386,6 +601,193 @@ impl AnimeEngine {
             }
         }
     }
+    fn spawn_subject_reviews(
+        &mut self,
+        subject: i64,
+        ddp_bridge_plan: Option<(MediaId, erika_catalog::ProviderRef, Vec<String>, String)>,
+    ) {
+        let target = ddp_bridge_plan
+            .as_ref()
+            .map(|(target, _, _, _)| target.clone());
+        self.state.comments_loading = true;
+        let generation = self.reviews.generation;
+        let id = self.state.opened.clone();
+        let inbox = self.inbox.clone();
+        let wake = bern::wake::waker();
+        erika_catalog::client::spawn(async move {
+            let result = api::bangumi(subject).await;
+            let subject_info = erika_dandanplay::bangumi::subject(subject).await;
+            let bridged_dandanplay =
+                if let Some((_, work_ref, titles, premiere_date)) = ddp_bridge_plan {
+                    erika_dandanplay::catalog::bridge_dandanplay(
+                        &work_ref,
+                        &titles,
+                        &premiere_date,
+                        Some(subject),
+                    )
+                    .await
+                } else {
+                    None
+                };
+            inbox
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Done::Reviews(Finished {
+                    generation,
+                    id,
+                    target,
+                    bridged: None,
+                    bridged_dandanplay,
+                    subject: Some(subject),
+                    result,
+                    subject_info,
+                }));
+            if let Some(wake) = wake {
+                wake.wake();
+            }
+        });
+    }
+
+    fn spawn_bangumi_bridge(
+        &mut self,
+        target: MediaId,
+        work_ref: erika_catalog::ProviderRef,
+        titles: Vec<String>,
+        season_number: Option<u32>,
+        premiere_date: String,
+        existing_ddp: Option<String>,
+    ) {
+        self.state.comments_loading = true;
+        let generation = self.reviews.generation;
+        let id = self.state.opened.clone();
+        let inbox = self.inbox.clone();
+        let wake = bern::wake::waker();
+        erika_catalog::client::spawn(async move {
+            let bridged = erika_dandanplay::catalog::bridge_bangumi(
+                &work_ref,
+                &titles,
+                season_number,
+                &premiere_date,
+                existing_ddp.as_deref(),
+            )
+            .await;
+            let Some(bridge) = bridged else {
+                inbox
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(Done::Reviews(Finished {
+                        generation,
+                        id,
+                        target: Some(target),
+                        bridged: None,
+                        bridged_dandanplay: None,
+                        subject: None,
+                        result: Ok(Vec::new()),
+                        subject_info: Err(erika_dandanplay::Error {
+                            message: String::new(),
+                            sign_in: false,
+                        }),
+                    }));
+                if let Some(wake) = wake {
+                    wake.wake();
+                }
+                return;
+            };
+            let subject: i64 = bridge.bangumi.id.parse().unwrap_or(0);
+            let result = api::bangumi(subject).await;
+            let subject_info = erika_dandanplay::bangumi::subject(subject).await;
+            inbox
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Done::Reviews(Finished {
+                    generation,
+                    id,
+                    target: Some(target),
+                    bridged: Some(bridge),
+                    bridged_dandanplay: None,
+                    subject: Some(subject),
+                    result,
+                    subject_info,
+                }));
+            if let Some(wake) = wake {
+                wake.wake();
+            }
+        });
+    }
+
+    pub(super) fn load_reviews_preloaded(&mut self, preloaded: PreloadedReviews) {
+        if preloaded.needs_root_bangumi_promotion {
+            self.load_reviews();
+            return;
+        }
+        let current_target = Some(preloaded.target.clone());
+        let subject = preloaded.subject;
+        if subject.is_none()
+            && self.state.comments_loading
+            && self.reviews.in_flight_bridge == current_target
+        {
+            return;
+        }
+        self.reviews.cancel();
+        self.state.comments.clear();
+        self.state.has_comments = false;
+        self.state.comments_loading = false;
+        self.state.comments_source = "Bangumi".into();
+        self.state.comments_error.clear();
+        if let Some(subject) = subject {
+            if let Some(rows) = &preloaded.cached_reviews {
+                self.show_reviews(rows);
+            }
+            if !self.metadata.network_enabled() {
+                return;
+            }
+            let ddp_bridge_plan = if self.accounts.dandanplay {
+                preloaded.ddp_bridge.and_then(|cand| {
+                    if (cand.work_is_tv
+                        && self.state.seasons.is_empty()
+                        && self.state.details_loading)
+                        || self
+                            .reviews
+                            .attempted_dandanplay_bridge
+                            .contains(&cand.target)
+                    {
+                        return None;
+                    }
+                    self.reviews
+                        .attempted_dandanplay_bridge
+                        .insert(cand.target.clone());
+                    self.reviews.in_flight_dandanplay_bridge = Some(cand.target.clone());
+                    Some((cand.target, cand.work_ref, cand.titles, cand.premiere_date))
+                })
+            } else {
+                None
+            };
+            self.spawn_subject_reviews(subject, ddp_bridge_plan);
+            return;
+        }
+        if !self.metadata.network_enabled() {
+            return;
+        }
+        let Some(cand) = preloaded.bangumi_bridge else {
+            return;
+        };
+        if (cand.work_is_tv && self.state.seasons.is_empty() && self.state.details_loading)
+            || self.reviews.attempted_bridge.contains(&cand.target)
+        {
+            return;
+        }
+        self.reviews.attempted_bridge.insert(cand.target.clone());
+        self.reviews.in_flight_bridge = Some(cand.target.clone());
+        self.spawn_bangumi_bridge(
+            cand.target,
+            cand.work_ref,
+            cand.titles,
+            cand.season_number,
+            cand.premiere_date,
+            cand.existing_ddp,
+        );
+    }
+
     pub(super) fn load_reviews(&mut self) {
         self.promote_single_season_root_bangumi();
         let current_target = self.account_media().ok();
@@ -423,45 +825,7 @@ impl AnimeEngine {
             } else {
                 None
             };
-            let target = ddp_bridge_plan.as_ref().map(|(target, _, _, _)| target.clone());
-            self.state.comments_loading = true;
-            let generation = self.reviews.generation;
-            let id = self.state.opened.clone();
-            let inbox = self.inbox.clone();
-            let wake = bern::wake::waker();
-            erika_catalog::client::spawn(async move {
-                let result = api::bangumi(subject).await;
-                let subject_info = erika_dandanplay::bangumi::subject(subject).await;
-                let bridged_dandanplay = if let Some((_, work_ref, titles, premiere_date)) =
-                    ddp_bridge_plan
-                {
-                    erika_dandanplay::catalog::bridge_dandanplay(
-                        &work_ref,
-                        &titles,
-                        &premiere_date,
-                        Some(subject),
-                    )
-                    .await
-                } else {
-                    None
-                };
-                inbox
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(Done::Reviews(Finished {
-                        generation,
-                        id,
-                        target,
-                        bridged: None,
-                        bridged_dandanplay,
-                        subject: Some(subject),
-                        result,
-                        subject_info,
-                    }));
-                if let Some(wake) = wake {
-                    wake.wake();
-                }
-            });
+            self.spawn_subject_reviews(subject, ddp_bridge_plan);
             return;
         }
         // No stored Bangumi link yet: automatically bridge via dandanplay /
@@ -519,62 +883,14 @@ impl AnimeEngine {
         self.reviews.attempted_bridge.insert(target.clone());
         self.reviews.in_flight_bridge = Some(target.clone());
         let titles = bridge_titles(&work_node, season_node.as_ref());
-        self.state.comments_loading = true;
-        let generation = self.reviews.generation;
-        let id = self.state.opened.clone();
-        let inbox = self.inbox.clone();
-        let wake = bern::wake::waker();
-        erika_catalog::client::spawn(async move {
-            let bridged = erika_dandanplay::catalog::bridge_bangumi(
-                &work_ref,
-                &titles,
-                season_number,
-                &premiere_date,
-                existing_ddp.as_deref(),
-            )
-            .await;
-            let Some(bridge) = bridged else {
-                inbox
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(Done::Reviews(Finished {
-                        generation,
-                        id,
-                        target: Some(target),
-                        bridged: None,
-                        bridged_dandanplay: None,
-                        subject: None,
-                        result: Ok(Vec::new()),
-                        subject_info: Err(erika_dandanplay::Error {
-                            message: String::new(),
-                            sign_in: false,
-                        }),
-                    }));
-                if let Some(wake) = wake {
-                    wake.wake();
-                }
-                return;
-            };
-            let subject: i64 = bridge.bangumi.id.parse().unwrap_or(0);
-            let result = api::bangumi(subject).await;
-            let subject_info = erika_dandanplay::bangumi::subject(subject).await;
-            inbox
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(Done::Reviews(Finished {
-                    generation,
-                    id,
-                    target: Some(target),
-                    bridged: Some(bridge),
-                    bridged_dandanplay: None,
-                    subject: Some(subject),
-                    result,
-                    subject_info,
-                }));
-            if let Some(wake) = wake {
-                wake.wake();
-            }
-        });
+        self.spawn_bangumi_bridge(
+            target,
+            work_ref,
+            titles,
+            season_number,
+            premiere_date,
+            existing_ddp,
+        );
     }
     fn show_reviews(&mut self, rows: &[Review]) {
         self.state.has_comments = !rows.is_empty();
@@ -784,36 +1100,56 @@ impl AnimeEngine {
             return;
         }
         self.state.comments_loading = false;
+        let mut setting_pairs: Vec<(String, Option<String>)> = Vec::with_capacity(6);
         match result.result {
             Ok(rows) => {
                 if let Ok(text) = serde_json::to_string(&rows) {
-                    self.db
-                        .set_setting(&format!("bangumi.reviews.{subject}"), Some(&text));
+                    setting_pairs.push((format!("bangumi.reviews.{subject}"), Some(text)));
                 }
                 self.show_reviews(&rows);
                 self.state.comments_error.clear();
             }
             Err(e) => self.state.comments_error = e.message,
         }
+        let mut has_subject_info = false;
         match result.subject_info {
             Ok(info) => {
+                has_subject_info = true;
                 if info.rating.is_finite() && (0.0..=10.0).contains(&info.rating) {
                     self.state.show.rating = info.rating;
                 }
-                let changed = save_bangumi_subject(&self.db, subject, &info);
-                if !info.summary.trim().is_empty() {
-                    self.refresh_opened_summary();
-                }
-                if changed {
-                    self.catalog_written = true;
-                    self.show_opened();
-                    self.show_season();
-                }
+                collect_bangumi_subject_settings(subject, &info, &mut setting_pairs);
             }
             Err(error) if !error.message.is_empty() && self.state.comments_error.is_empty() => {
                 self.state.comments_error = format!("评分读取失败：{}", error.message)
             }
             _ => {}
+        }
+        let changed_keys = self.db.set_settings_if_changed(&setting_pairs);
+        if has_subject_info && !changed_keys.is_empty() {
+            let rating_key = format!("bangumi.rating.{subject}");
+            let summary_key = format!("bangumi.summary.{subject}");
+            let title_ja_key = format!("bangumi.title_ja.{subject}");
+            let title_cn_key = format!("bangumi.title_cn.{subject}");
+            let cover_key = format!("bangumi.cover.{subject}");
+            let rating_changed = changed_keys.iter().any(|k| k == &rating_key);
+            let summary_changed = changed_keys.iter().any(|k| k == &summary_key);
+            let meta_changed = changed_keys
+                .iter()
+                .any(|k| k == &title_ja_key || k == &title_cn_key || k == &cover_key);
+            if rating_changed || summary_changed {
+                self.invalidate_detail_cache();
+            }
+            if summary_changed && !meta_changed {
+                self.refresh_opened_summary();
+            }
+            if meta_changed {
+                self.catalog_written = true;
+                self.show_opened();
+                if let Ok(work_id) = MediaId::parse(&self.state.opened) {
+                    self.defer_or_refresh_calendar_for_work(&work_id);
+                }
+            }
         }
     }
 }
@@ -1177,6 +1513,95 @@ mod tests {
         assert_eq!(
             sync::subject(&e.db, &regular.node.id, Provider::Bangumi),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn unchanged_reviews_skip_catalog_write_and_preserve_calendar_projection() {
+        use erika_anime_protocol::anime::Commands;
+
+        let mut engine = crate::tests::engine();
+        let (work, _, regular) = crate::tests::series(&engine, 2);
+        engine
+            .db
+            .catalog_link(&ProviderLink {
+                media: regular.node.id.clone(),
+                reference: ProviderRef {
+                    provider: Provider::Bangumi,
+                    scope: String::new(),
+                    kind: Kind::Subject,
+                    id: "555605".into(),
+                },
+                relation: Relation::Exact,
+                coverage: Vec::new(),
+                evidence: "test".into(),
+                confirmed: true,
+                manual: true,
+                revision: 0,
+            })
+            .unwrap();
+        engine.open(work.node.id.0.clone()).unwrap();
+        engine.calendar_projection = Some(std::collections::HashMap::from([(
+            "source:999".to_string(),
+            ("sentinel".to_string(), "Keep".to_string(), String::new()),
+        )]));
+
+        let review_rows = vec![Review {
+            id: "1".into(),
+            author: "读者".into(),
+            avatar: String::new(),
+            text: "很好看".into(),
+            rating: 9,
+            updated: "2026-10-24".into(),
+        }];
+        let subject_info = erika_dandanplay::bangumi::Subject {
+            id: 555605,
+            name: "テスト".into(),
+            name_cn: "测试番剧".into(),
+            image_url: "https://lain.bgm.tv/pic/cover/l/test.jpg".into(),
+            rating: 8.4,
+            summary: "Bangumi 中文简介".into(),
+            ..Default::default()
+        };
+
+        let make_done = |review_gen: u64, opened: &str| Finished {
+            generation: review_gen,
+            id: opened.to_string(),
+            target: None,
+            bridged: None,
+            bridged_dandanplay: None,
+            subject: Some(555605),
+            result: Ok(review_rows.clone()),
+            subject_info: Ok(subject_info.clone()),
+        };
+
+        // First arrival writes settings and marks catalog_written because title/cover
+        // are new, while preserving unrelated entries in `calendar_projection`.
+        engine.catalog_written = false;
+        engine.take_reviews(make_done(engine.reviews.generation, &engine.state.opened));
+        assert!(engine.catalog_written);
+        assert!(
+            engine
+                .calendar_projection
+                .as_ref()
+                .unwrap()
+                .contains_key("source:999")
+        );
+        assert_eq!(engine.state.show.rating, 8.4);
+
+        // Second identical arrival must be a no-op for `catalog_written`,
+        // `detail_cache_version`, and `calendar_projection`.
+        engine.catalog_written = false;
+        let cache_ver_before = engine.detail_cache_version;
+        engine.take_reviews(make_done(engine.reviews.generation, &engine.state.opened));
+        assert!(!engine.catalog_written);
+        assert_eq!(engine.detail_cache_version, cache_ver_before);
+        assert!(
+            engine
+                .calendar_projection
+                .as_ref()
+                .unwrap()
+                .contains_key("source:999")
         );
     }
 }

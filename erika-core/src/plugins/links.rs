@@ -33,7 +33,7 @@ pub(crate) struct Resolution {
     title: String,
     /// The plugins still to ask, in their order, and the one asked.
     left: Vec<String>,
-    plugin: String,
+    pub(super) plugin: String,
     instance: u64,
     state: Value,
     round: u32,
@@ -59,6 +59,15 @@ impl ErikaEngine {
                 .db
                 .plugin_source_item(&source.url)?
                 .ok_or_else(|| erika_store::catalog::Error::conflict("来源条目已移除"))?;
+            if self.state.features.plugins
+                && self.plugins.enabled(&entry.owner)
+                && self.plugins.find(&entry.owner).is_some_and(|p| {
+                    p.pack.has("library.sources") && p.pack.has("url.resolve")
+                })
+                && !self.plugins.runtimes.contains_key(&entry.owner)
+            {
+                self.ensure_runtime_sync(&entry.owner);
+            }
             if !self.source_resolver_allowed(&entry.owner) {
                 return Err(erika_store::catalog::Error::conflict(
                     "请启用此来源的插件及播放解析权限",
@@ -178,9 +187,26 @@ impl ErikaEngine {
         }
     }
 
-    /// Offer `url` to the running plugins that resolve links; whether one
+    /// Offer `url` to the enabled plugins that resolve links; whether one
     /// may take it. `title` is what it plays as otherwise.
     pub(crate) fn resolve_link(&mut self, url: &str, title: &str) -> bool {
+        if self.state.features.plugins {
+            let dormant: Vec<String> = self
+                .plugins
+                .installed
+                .iter()
+                .filter(|plugin| {
+                    self.plugins.enabled(&plugin.pack.id)
+                        && plugin.pack.unsupported().is_empty()
+                        && plugin.pack.has("url.resolve")
+                        && (!plugin.loaded || !self.plugins.runtimes.contains_key(&plugin.pack.id))
+                })
+                .map(|plugin| plugin.pack.id.clone())
+                .collect();
+            for id in dormant {
+                self.ensure_runtime_sync(&id);
+            }
+        }
         let mut left: Vec<String> = self
             .plugins
             .installed

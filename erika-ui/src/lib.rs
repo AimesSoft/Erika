@@ -663,22 +663,25 @@ style! {
         settle: bouncy,
     }
 
-    Button.calendar_selected {
+    // Transparent full-column hit target rendered above the persistent
+    // collapsed preview column so posters are not covered by `fill.subtle`.
+    Button.calendar_day_hit {
         corner: card,
-        border: control.border,
         hover: none,
         pressed: none,
         settle: bouncy,
     }
+
+    Stack.calendar_selected {
+        corner: card,
+        border: control.border,
+    }
     // The phone's open day (`.n-vrow.on`): the raised card with its hairline.
     #[target(ios)]
-    Button.calendar_selected {
+    Stack.calendar_selected {
         corner: card,
         background: surface.raised,
         border: border(fill.subtle, width: 0.5),
-        hover: none,
-        pressed: none,
-        settle: bouncy,
     }
 
     Button.calendar_row {
@@ -932,9 +935,9 @@ pub fn main_shell(
             // A show's details cover the whole window, sidebar included, as
             // a page of their own. What they cover stays mounted, so closing
             // them returns to the same page, selection and scroll position;
-            // until then it takes no clicks, focus or accessibility.
+            // the opaque detail surface covers the viewport and intercepts
+            // pointer input without toggling `enabled` across the whole tree.
             Stack {
-            Stack(enabled: !(build.modules.anime && anime.opened != "" && (anime.back == BackTo::Search || (draft.page == MainPage::Home && !anime.opened_from_schedule && anime.back == BackTo::Home) || (draft.page == MainPage::New && anime.opened_from_schedule) || (build.modules.library && draft.page == MainPage::Library && anime.back == BackTo::Library)))) {
             SplitView {
                 Sidebar(id: pages, selection: draft.page, collapsed: draft.sidebar_collapsed) {
                     // The logo and name; Windows and Linux show them in the
@@ -1028,10 +1031,11 @@ pub fn main_shell(
                     }
                 }
             }
-            }
             if build.modules.anime && anime.opened != "" && (anime.back == BackTo::Search || (draft.page == MainPage::Home && !anime.opened_from_schedule && anime.back == BackTo::Home) || (draft.page == MainPage::New && anime.opened_from_schedule) || (build.modules.library && draft.page == MainPage::Library && anime.back == BackTo::Library)) {
                 Stack(variant: media_detail_page, appearance: dark, tint: text.primary, align: top_leading, appear: detail_in, disappear: detail_out) {
-                    detail_toolbar(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
+                    if build.modules.anime && anime.detail_wash_ready {
+                        detail_toolbar(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
+                    }
                     details(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
                     if !window.menu_bar && !window.fullscreen {
                         Row(gap: 0, align: top) {
@@ -1125,7 +1129,7 @@ pub fn detail_toolbar(
                 }
             }
             Spacer
-            if app.chat.enabled && build.modules.anime {
+            if app.chat.enabled && build.modules.anime && anime.detail_actions_ready {
                 PopoverButton(id: details_assistant, label: tr! { "zh-Hans" => "询问这部作品", "en" => "Ask about this title" }, icon: "erika-ui/assets/assistant.svg", font_size: 20, placement: below) {
                     assistant_popover(app: app, context: anime.show.title, library: false)
                 }
@@ -1158,7 +1162,7 @@ pub fn fold_side(
     ui! {
         Stack(variant: phone_page, align: top_leading) {
             if build.modules.anime && anime.opened != "" {
-                Stack(appear: detail_in, disappear: detail_out) {
+                Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
                     details(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
                 }
             } else if build.modules.anime {

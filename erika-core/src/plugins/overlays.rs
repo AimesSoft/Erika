@@ -43,7 +43,7 @@ pub(super) fn color_named(name: &str) -> Option<PluginColor> {
     })
 }
 
-fn color_name(color: PluginColor) -> &'static str {
+pub(super) fn color_name(color: PluginColor) -> &'static str {
     match color {
         PluginColor::Accent => "accent",
         PluginColor::Red => "red",

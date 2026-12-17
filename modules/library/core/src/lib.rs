@@ -77,7 +77,7 @@ struct ListingCache {
     entries: HashMap<(i64, u8, u8), LibraryListing>,
 }
 
-const LISTING_CACHE_CAPACITY: usize = 8;
+const LISTING_CACHE_CAPACITY: usize = 2;
 
 fn filter_key(filter: &LibraryFilter) -> u8 {
     match filter {

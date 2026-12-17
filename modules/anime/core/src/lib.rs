@@ -29,6 +29,7 @@ use erika_anime_protocol::anime::{
 use erika_dandanplay::Intro;
 use marks::Level;
 use schedule::Schedule;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use sync::Intent;
 
@@ -36,6 +37,62 @@ use sync::Intent;
 const WATCHING: usize = 5;
 /// The most entries loaded into the detailed watch history sheet.
 const WATCH_HISTORY_LIMIT: usize = 200;
+/// Bounded LRU cache of recently opened detail snapshots for instant reopen.
+const DETAIL_CACHE_CAPACITY: usize = 2;
+/// Delay before cold-start remote season/metadata refresh when SQLite cache is present.
+const COLD_START_REFRESH_DELAY: std::time::Duration = std::time::Duration::from_millis(1800);
+/// Episodes appended per 16 ms frame beat while hydrating show details so
+/// WinUI3 `LazyRowPanel` never synchronously builds up to 16 episode cards in one frame.
+const EPISODE_CHUNK_SIZE: usize = 3;
+/// Once this many episodes are published (past ~2x viewport width), flush the
+/// remainder in one shot because `LazyRowPanel` does not instantiate off-screen items.
+const EPISODE_CHUNK_FLUSH_AT: usize = 15;
+const EPISODE_CHUNK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+/// Frame-beat delay before hydrating the Beat 2 backdrop wash and detail toolbar.
+const DETAIL_WASH_DELAY: std::time::Duration = std::time::Duration::from_millis(16);
+/// Frame-beat delay before mounting the expanded weekday's show list after Beat 1.
+const CALENDAR_ROWS_DELAY: std::time::Duration = std::time::Duration::from_millis(16);
+/// Low-priority delay before flushing deferred Home/Calendar refreshes after closing details.
+const BACKGROUND_REFRESH_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[derive(Clone)]
+struct CachedDetail {
+    work_id: String,
+    requested_season: String,
+    version: u64,
+    show: Show,
+    seasons: Vec<anime::SeasonChoice>,
+    selected_season: String,
+    selected_season_title: String,
+    episodes: Vec<anime::Episode>,
+    next_episode: String,
+    next: NextAction,
+    my_score: Score,
+    can_map: bool,
+}
+
+struct OpenedPreloaded {
+    accounts: catalog::Accounts,
+    detail_cache_version: u64,
+    metadata_hint: metadata::OpenedMetadataHint,
+    account: sync::OpenedAccountData,
+    reviews: reviews::PreloadedReviews,
+    sync: sync::OpenedSyncData,
+}
+
+struct OpenedData {
+    work_id: String,
+    show: Show,
+    seasons: Vec<anime::SeasonChoice>,
+    selected_season: String,
+    selected_season_title: String,
+    episodes: Vec<anime::Episode>,
+    next: String,
+    marks: Vec<erika_store::catalog::MediaMark>,
+    local_watched_known: HashSet<erika_catalog::MediaId>,
+    observed_generation: u64,
+    preloaded: Option<OpenedPreloaded>,
+}
 fn season_cache(source: &SeasonSource) -> &'static str {
     match source {
         SeasonSource::Dandanplay => "anime.calendar.dandanplay.v1",
@@ -53,6 +110,25 @@ enum Done {
     Synced(sync::Synced),
     RetryWatches,
     RetryMetadata,
+    StartupRefresh,
+    Opened {
+        generation: u64,
+        requested_season: String,
+        result: Result<OpenedData, erika_store::catalog::Error>,
+    },
+    DetailReady {
+        generation: u64,
+        cached: Box<CachedDetail>,
+    },
+    SourcePreviewReady {
+        generation: u64,
+    },
+    CalendarRowsReady(u64),
+    DetailBodyReady(u64),
+    DetailActionsReady(u64),
+    DetailFilmReady(u64),
+    EpisodeChunk(u64),
+    FlushBackgroundRefresh,
 }
 
 pub struct AnimeEngine {
@@ -86,6 +162,30 @@ pub struct AnimeEngine {
     /// per-minute clock tick does not re-query SQLite for every show.
     calendar_projection: Option<std::collections::HashMap<String, (String, String, String)>>,
     provider_editor: provider_editor::Editor,
+    /// Generation counter for in-flight async `open()` SQLite hydration.
+    open_generation: u64,
+    /// Small LRU cache of recently opened show details (0 SQLite queries on hit).
+    detail_cache: VecDeque<CachedDetail>,
+    /// Bumped whenever catalog/history/marks/settings mutate.
+    detail_cache_version: u64,
+    /// Whether file-backed SQLite allows background `open()` hydration.
+    async_open: bool,
+    /// True while a deferred cold-start refresh is pending.
+    startup_refresh_pending: bool,
+    /// Complete episode list for the opened show/season while `state.episodes`
+    /// is progressively populated across 16 ms frame beats.
+    all_episodes: Vec<anime::Episode>,
+    /// Remaining episodes queued for subsequent 16 ms frame beats.
+    pending_episodes: VecDeque<anime::Episode>,
+    /// Generation counter for in-flight progressive episode chunk timers.
+    episode_chunk_gen: u64,
+    /// Generation counter for in-flight weekday accordion Beat-2 row mounts.
+    calendar_day_gen: u64,
+    /// Deferred underlying Home/Calendar refreshes accumulated while details cover the window.
+    pending_watching_refresh: bool,
+    pending_season_refresh: bool,
+    pending_calendar_works: Vec<erika_catalog::MediaId>,
+    background_refresh_armed: bool,
 }
 
 impl Default for AnimeEngine {
@@ -143,11 +243,16 @@ impl AnimeEngine {
             later_count: 0,
             week: Vec::new(),
             selected_day: 0,
+            calendar_rows_ready: true,
             opened_from_schedule: false,
             opened: String::new(),
             hero_id: String::new(),
             view_generation: erika_catalog::MediaId::new().0,
             show: shows::untitled(),
+            detail_wash_ready: false,
+            detail_body_ready: false,
+            detail_actions_ready: false,
+            detail_film_ready: false,
             details_loading: false,
             details_failed: false,
             details_error: String::new(),
@@ -229,6 +334,20 @@ impl AnimeEngine {
             catalog_written: false,
             calendar_projection: None,
             provider_editor: provider_editor::Editor::default(),
+            open_generation: 0,
+            detail_cache: VecDeque::new(),
+            detail_cache_version: 0,
+            async_open: !cfg!(any(target_arch = "wasm32", test))
+                && bern::storage::data_dir().is_some(),
+            startup_refresh_pending: false,
+            all_episodes: Vec::new(),
+            pending_episodes: VecDeque::new(),
+            episode_chunk_gen: 0,
+            calendar_day_gen: 0,
+            pending_watching_refresh: false,
+            pending_season_refresh: false,
+            pending_calendar_works: Vec::new(),
+            background_refresh_armed: false,
             state,
             dirty,
             quiet: false,
@@ -251,6 +370,278 @@ fn keep_season(db: &erika_store::Db, source: &SeasonSource, season: &[Intro]) {
     if let Ok(text) = serde_json::to_string(season) {
         db.set_setting(season_cache(source), Some(&text));
     }
+}
+
+/// Dedicated single-worker idle-exiting executor for local SQLite `open()`
+/// hydration so 2 ms local reads never queue behind slow remote HTTP fetches.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_local_read(work: impl FnOnce() + Send + 'static) {
+    use std::sync::{Condvar, OnceLock};
+    struct LocalPool {
+        state: Mutex<(VecDeque<Box<dyn FnOnce() + Send>>, bool)>,
+        wake: Condvar,
+    }
+    static LOCAL: OnceLock<LocalPool> = OnceLock::new();
+    let pool = LOCAL.get_or_init(|| LocalPool {
+        state: Mutex::new((VecDeque::new(), false)),
+        wake: Condvar::new(),
+    });
+    let mut guard = pool
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.0.push_back(Box::new(work));
+    if guard.1 {
+        pool.wake.notify_one();
+        return;
+    }
+    guard.1 = true;
+    drop(guard);
+    let spawned = std::thread::Builder::new()
+        .name("erika-anime-db".into())
+        .stack_size(512 * 1024)
+        .spawn(|| loop {
+            let task = {
+                let mut guard = pool
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    if let Some(task) = guard.0.pop_front() {
+                        break Some(task);
+                    }
+                    let (next, timeout) = pool
+                        .wake
+                        .wait_timeout(guard, std::time::Duration::from_secs(15))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard = next;
+                    if let Some(task) = guard.0.pop_front() {
+                        break Some(task);
+                    }
+                    if timeout.timed_out() {
+                        guard.1 = false;
+                        break None;
+                    }
+                }
+            };
+            let Some(task) = task else {
+                return;
+            };
+            task();
+        });
+    if spawned.is_err() {
+        let mut guard = pool
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.1 = false;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_local_read(work: impl FnOnce() + Send + 'static) {
+    work();
+}
+
+/// Load a show's full SQLite details on a background worker so `AnimeEngine::open`
+/// returns immediately with an in-memory preview and never blocks the UI thread.
+fn load_opened_async(
+    raw_id: &str,
+    calendar_intro: Option<(i64, String)>,
+    accounts: catalog::Accounts,
+    observed_generation: u64,
+    observed_snapshots: Vec<sync::ObservedSnapshot>,
+    detail_cache_version: u64,
+) -> Result<OpenedData, erika_store::catalog::Error> {
+    let db = erika_store::Db::try_open().map_err(|error| {
+        erika_store::catalog::Error::invalid(&format!("打开数据库失败：{error}"))
+    })?;
+    let parsed = erika_catalog::MediaId::parse(raw_id)
+        .map_err(|e| erika_store::catalog::Error::invalid(&e.message))?;
+    let initial_node = db
+        .catalog_node(&parsed)?
+        .ok_or_else(|| erika_store::catalog::Error::invalid("作品已不存在"))?;
+    let (node, mut selected_season) = if initial_node.kind == erika_catalog::Kind::Season {
+        let root = db
+            .catalog_node(&initial_node.root)?
+            .filter(|n| n.kind.work())
+            .ok_or_else(|| erika_store::catalog::Error::invalid("没有这部作品"))?;
+        (root, initial_node.id.0)
+    } else if initial_node.kind.work() {
+        (initial_node, String::new())
+    } else {
+        return Err(erika_store::catalog::Error::invalid("没有这部作品"));
+    };
+    let merge_seasons = db.setting("merge_seasons").as_deref() == Some("true");
+    let mut show = content::show_header(&db, &node);
+    let children = db
+        .catalog_children(&node.id)?
+        .into_iter()
+        .filter(|n| n.kind == erika_catalog::Kind::Season)
+        .collect::<Vec<_>>();
+    let ddp_ref = calendar_intro
+        .as_ref()
+        .and_then(|(anime_id, _)| metadata::source_ref(*anime_id));
+    let airing = calendar_intro
+        .as_ref()
+        .and_then(|_| metadata::calendar_season_on_db(&db, ddp_ref.as_ref(), &children))
+        .map(|n| n.id.0);
+    let mut seasons = children
+        .iter()
+        .map(|n| anime::SeasonChoice {
+            id: n.id.0.clone(),
+            title: n.title.clone(),
+            number: n.season_number.map_or(-1, i64::from),
+        })
+        .collect::<Vec<_>>();
+    seasons.sort_by_key(|s| s.number);
+    if !seasons.iter().any(|s| s.id == selected_season) {
+        selected_season = airing
+            .clone()
+            .or_else(|| {
+                seasons
+                    .iter()
+                    .find(|s| s.number > 0)
+                    .or_else(|| seasons.first())
+                    .map(|s| s.id.clone())
+            })
+            .unwrap_or_default();
+    }
+    let selected_node = children.iter().find(|n| n.id.0 == selected_season);
+    let on_airing =
+        selected_season.is_empty() || airing.as_deref() == Some(selected_season.as_str());
+    let calendar_summary = on_airing
+        .then(|| calendar_intro.as_ref().map(|(_, s)| s.as_str()))
+        .flatten();
+    show.summary = content::summary(
+        &db,
+        &node,
+        if merge_seasons { None } else { selected_node },
+        calendar_summary,
+    );
+    let mut account_rating = show.rating;
+    if let Some(selected) = selected_node {
+        let season_rating = reviews::cached_rating(&db, &selected.id);
+        account_rating = season_rating;
+        if season_rating > 0.0 {
+            show.rating = season_rating;
+        }
+        if !merge_seasons {
+            if let Some(date) = clock::parse_date(&selected.date) {
+                show.premiere = date;
+                show.has_premiere = true;
+            }
+            let (bgm_ja, bgm_cn, bgm_cover) = reviews::cached_season_meta(&db, &selected.id);
+            if let Some(poster) = selected.artwork.poster.as_ref() {
+                let images = db.catalog_images();
+                show.poster = MediaSource::new(images.url(Some(poster), 500));
+                show.poster_thumb = MediaSource::new(images.url(Some(poster), 342));
+            } else if let Some(cover) = bgm_cover {
+                let cover = MediaSource::new(cover);
+                show.poster = cover.clone();
+                show.poster_thumb = cover;
+            }
+            if let Some(n) = selected.season_number.filter(|n| *n > 1) {
+                if node.original_language.eq_ignore_ascii_case("ja") {
+                    if let Some(ja) = bgm_ja {
+                        show.title = ja;
+                    } else if !show.title.contains(&n.to_string()) {
+                        show.title = format!("{} 第{n}期", show.title);
+                    }
+                } else if let Some(cn) = bgm_cn {
+                    show.title = cn;
+                } else if !show.title.contains(&n.to_string()) {
+                    show.title = format!("{} 第 {n} 季", show.title);
+                }
+            }
+        }
+    }
+    let selected_season_title = if merge_seasons {
+        String::new()
+    } else {
+        selected_node
+            .and_then(|s| s.season_number.filter(|n| *n > 1))
+            .map(|n| format!("第 {n} 季"))
+            .unwrap_or_default()
+    };
+    let remote_watched = sync::remote_watched_on_db(
+        &db,
+        &node,
+        &children,
+        &selected_season,
+        merge_seasons,
+        &observed_snapshots,
+    );
+    let (episodes, next, local_watched_known) = content::film_with_local_known(
+        &db,
+        &node,
+        &selected_season,
+        merge_seasons,
+        &remote_watched,
+    )?;
+    if !episodes.is_empty() {
+        show.episodes = episodes.len() as i64;
+        show.watched = episodes.iter().filter(|e| e.watched).count() as i64;
+    }
+    let marks = db.catalog_marks(&node.id)?;
+    let account_media = selected_node
+        .map(|s| s.id.clone())
+        .unwrap_or_else(|| node.id.clone());
+    let account_local_mark = if account_media == node.id {
+        marks.iter().find(|m| m.reference.is_none()).cloned()
+    } else {
+        db.catalog_marks(&account_media)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|m| m.reference.is_none())
+    };
+    let regular_seasons = seasons.iter().filter(|s| s.number > 0).count();
+    let selected_num = selected_node.and_then(|s| s.season_number);
+    let detail_fresh =
+        metadata::is_detail_fresh_on_db(&db, &node.id, selected_num, merge_seasons);
+    let metadata_hint = metadata::OpenedMetadataHint {
+        reference: node.reference.clone(),
+        merge_seasons,
+        detail_fresh,
+    };
+    let preloaded_reviews = reviews::preload_opened_reviews(
+        &db,
+        &node,
+        selected_node,
+        regular_seasons,
+        &account_media,
+        accounts.dandanplay,
+    );
+    let (account, preloaded_sync) = sync::preload_opened_sync(
+        &db,
+        &children,
+        &account_media,
+        account_local_mark,
+        account_rating,
+        merge_seasons,
+        accounts,
+        &observed_snapshots,
+    );
+    Ok(OpenedData {
+        work_id: node.id.0,
+        show,
+        seasons,
+        selected_season,
+        selected_season_title,
+        episodes,
+        next,
+        marks,
+        local_watched_known,
+        observed_generation,
+        preloaded: Some(OpenedPreloaded {
+            accounts,
+            detail_cache_version,
+            metadata_hint,
+            account,
+            reviews: preloaded_reviews,
+            sync: preloaded_sync,
+        }),
+    })
 }
 
 /// Capture the originating engine before spawning. An HTTP completion must not
@@ -326,6 +717,7 @@ impl AnimeEngine {
     /// Ask the available catalogue for the season's list, and bangumi-data for the
     /// times when what is kept of them is old.
     fn refresh(&mut self) {
+        self.startup_refresh_pending = false;
         self.generation += 1;
         let generation = self.generation;
         let accounts = self.accounts;
@@ -387,6 +779,64 @@ impl AnimeEngine {
         content::show(&self.db, &node).map_err(content::command)
     }
 
+    /// Project a show into `self.state.show`, normalizing any legacy full-res
+    /// TMDB backdrop URL down to `w780`.
+    fn set_opened_show(&mut self, mut show: Show) {
+        content::normalize_backdrop_source(&mut show.backdrop);
+        self.state.show = show;
+    }
+
+    pub(crate) fn defer_or_refresh_watching(&mut self) {
+        if !self.state.opened.is_empty() {
+            self.pending_watching_refresh = true;
+            return;
+        }
+        self.show_watching();
+    }
+
+    pub(crate) fn defer_or_refresh_season(&mut self) {
+        if !self.state.opened.is_empty() {
+            self.pending_season_refresh = true;
+            return;
+        }
+        self.show_season();
+    }
+
+    pub(crate) fn defer_or_refresh_calendar_for_work(&mut self, work_id: &erika_catalog::MediaId) {
+        if !self.state.opened.is_empty() {
+            if !self.pending_season_refresh && !self.pending_calendar_works.contains(work_id) {
+                self.pending_calendar_works.push(work_id.clone());
+            }
+            return;
+        }
+        self.refresh_calendar_for_work(work_id);
+    }
+
+    fn has_pending_background_refresh(&self) -> bool {
+        self.pending_watching_refresh
+            || self.pending_season_refresh
+            || !self.pending_calendar_works.is_empty()
+    }
+
+    fn flush_background_refreshes(&mut self) {
+        if !self.state.opened.is_empty() {
+            return;
+        }
+        let refresh_season = std::mem::take(&mut self.pending_season_refresh);
+        let calendar_works = std::mem::take(&mut self.pending_calendar_works);
+        let refresh_watching = std::mem::take(&mut self.pending_watching_refresh);
+        if refresh_season {
+            self.show_season();
+        } else {
+            for work_id in calendar_works {
+                self.refresh_calendar_for_work(&work_id);
+            }
+        }
+        if refresh_watching {
+            self.show_watching();
+        }
+    }
+
     /// Fill the open show with what is known of it now.
     fn show_opened(&mut self) {
         self.state.can_map = false;
@@ -394,7 +844,12 @@ impl AnimeEngine {
             return;
         }
         if let Some(show) = self.source_preview(&self.state.opened) {
-            self.state.show = show;
+            self.clear_episode_staging();
+            self.set_opened_show(show);
+            self.state.detail_wash_ready = true;
+            self.state.detail_body_ready = true;
+            self.state.detail_actions_ready = true;
+            self.state.detail_film_ready = true;
             self.state.seasons.clear();
             self.state.selected_season.clear();
             self.state.selected_season_title.clear();
@@ -408,13 +863,14 @@ impl AnimeEngine {
             self.rebuild_listed_episodes();
             return;
         }
+        let requested_season = self.state.selected_season.clone();
         let result = (|| {
             let node = self
                 .db
                 .catalog_node(&erika_catalog::MediaId(self.state.opened.clone()))?
                 .ok_or_else(|| erika_store::catalog::Error::invalid("作品已不存在"))?;
             let merge_seasons = self.db.setting("merge_seasons").as_deref() == Some("true");
-            let mut show = content::show(&self.db, &node)?;
+            let mut show = content::show_header(&self.db, &node);
             let children = self
                 .db
                 .catalog_children(&node.id)?
@@ -524,30 +980,31 @@ impl AnimeEngine {
         })();
         match result {
             Ok((show, episodes, next, marks)) => {
-                self.state.can_map = true;
-                self.state.my_score = marks
-                    .iter()
-                    .filter(|m| m.reference.is_none())
-                    .max_by_key(|m| m.updated_at)
-                    .map_or(Score::Unrated, |m| marks::score(m.rating.unwrap_or(0)));
-                self.state.next = if episodes
-                    .iter()
-                    .any(|e| e.id == next && !e.watched && e.progress > 0.)
-                {
-                    NextAction::Resume
-                } else {
-                    NextAction::Start
-                };
-                self.state.next_episode = next;
-                self.state.first_episode =
-                    episodes.first().map(|e| e.id.clone()).unwrap_or_default();
-                self.state.last_episode = episodes.last().map(|e| e.id.clone()).unwrap_or_default();
-                self.state.episodes = episodes;
-                self.state.show = show;
-                self.rebuild_listed_episodes();
-                self.show_account_marks();
+                self.apply_opened_data(
+                    OpenedData {
+                        work_id: self.state.opened.clone(),
+                        show,
+                        seasons: self.state.seasons.clone(),
+                        selected_season: self.state.selected_season.clone(),
+                        selected_season_title: self.state.selected_season_title.clone(),
+                        episodes,
+                        next,
+                        marks,
+                        local_watched_known: HashSet::new(),
+                        observed_generation: self.syncs.observed_generation(),
+                        preloaded: None,
+                    },
+                    &requested_season,
+                    false,
+                    None,
+                );
             }
             Err(error) => {
+                self.state.detail_wash_ready = true;
+                self.state.detail_body_ready = true;
+                self.state.detail_actions_ready = true;
+                self.state.detail_film_ready = true;
+                self.state.details_loading = false;
                 self.state.details_failed = true;
                 self.state.details_error = error.message;
                 self.rebuild_listed_episodes();
@@ -555,11 +1012,368 @@ impl AnimeEngine {
         }
     }
 
+    fn invalidate_detail_cache(&mut self) {
+        self.detail_cache_version = self.detail_cache_version.wrapping_add(1);
+    }
+
+    fn cache_detail(&mut self, entry: CachedDetail) {
+        self.detail_cache.retain(|existing| {
+            !(existing.work_id == entry.work_id
+                && existing.requested_season == entry.requested_season)
+        });
+        self.detail_cache.push_front(entry);
+        while self.detail_cache.len() > DETAIL_CACHE_CAPACITY {
+            self.detail_cache.pop_back();
+        }
+    }
+
+    fn find_cached_detail(&mut self, work_id: &str, requested_season: &str) -> Option<CachedDetail> {
+        let version = self.detail_cache_version;
+        let idx = self.detail_cache.iter().position(|e| {
+            e.version == version
+                && e.work_id == work_id
+                && (e.requested_season == requested_season
+                    || (requested_season.is_empty() && e.requested_season.is_empty()))
+        })?;
+        let entry = self.detail_cache.remove(idx)?;
+        self.detail_cache.push_front(entry.clone());
+        Some(entry)
+    }
+
+    fn clear_episode_staging(&mut self) {
+        self.episode_chunk_gen = self.episode_chunk_gen.wrapping_add(1);
+        self.pending_episodes.clear();
+        self.pending_episodes.shrink_to_fit();
+        self.all_episodes.clear();
+        self.all_episodes.shrink_to_fit();
+    }
+
+    fn stage_episodes(&mut self, episodes: Vec<anime::Episode>, progressive: bool) {
+        self.episode_chunk_gen = self.episode_chunk_gen.wrapping_add(1);
+        self.pending_episodes.clear();
+        self.all_episodes = episodes.clone();
+        if progressive && self.async_open && !self.state.episode_list_open {
+            if !self.state.detail_body_ready {
+                // Beat 2 publishes the backdrop wash + toolbar while deferring
+                // metadata body to Beat 3 (+32 ms), actions to Beat 4 (+48 ms),
+                // and the film strip to Beat 5 (+64 ms).
+                self.state.episodes.clear();
+                self.pending_episodes = VecDeque::from(episodes);
+                let open_gen = self.open_generation;
+                let deliver = receiver(&self.inbox);
+                erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                    deliver(Done::DetailBodyReady(open_gen));
+                });
+            } else if !self.state.detail_actions_ready {
+                self.state.episodes.clear();
+                self.pending_episodes = VecDeque::from(episodes);
+                let open_gen = self.open_generation;
+                let deliver = receiver(&self.inbox);
+                erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                    deliver(Done::DetailActionsReady(open_gen));
+                });
+            } else if !self.state.detail_film_ready {
+                self.state.episodes.clear();
+                self.pending_episodes = VecDeque::from(episodes);
+                let open_gen = self.open_generation;
+                let deliver = receiver(&self.inbox);
+                erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                    deliver(Done::DetailFilmReady(open_gen));
+                });
+            } else if !episodes.is_empty() {
+                self.state.episodes.clear();
+                self.pending_episodes = VecDeque::from(episodes);
+                let generation = self.episode_chunk_gen;
+                let deliver = receiver(&self.inbox);
+                erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                    deliver(Done::EpisodeChunk(generation));
+                });
+            } else {
+                self.state.episodes = episodes;
+            }
+        } else {
+            self.state.detail_wash_ready = true;
+            self.state.detail_body_ready = true;
+            self.state.detail_actions_ready = true;
+            self.state.detail_film_ready = true;
+            self.state.episodes = episodes;
+        }
+    }
+
+    fn take_calendar_rows_ready(&mut self, generation: u64) {
+        if generation != self.calendar_day_gen {
+            return;
+        }
+        self.state.calendar_rows_ready = true;
+    }
+
+    fn take_detail_body_ready(&mut self, generation: u64) {
+        if generation != self.open_generation || self.state.opened.is_empty() {
+            return;
+        }
+        self.state.detail_body_ready = true;
+        if !self.state.detail_actions_ready {
+            let open_gen = self.open_generation;
+            let deliver = receiver(&self.inbox);
+            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                deliver(Done::DetailActionsReady(open_gen));
+            });
+        } else if !self.state.detail_film_ready {
+            let open_gen = self.open_generation;
+            let deliver = receiver(&self.inbox);
+            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                deliver(Done::DetailFilmReady(open_gen));
+            });
+        } else if !self.pending_episodes.is_empty() {
+            let chunk_gen = self.episode_chunk_gen;
+            let deliver = receiver(&self.inbox);
+            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                deliver(Done::EpisodeChunk(chunk_gen));
+            });
+        }
+    }
+
+    fn take_detail_actions_ready(&mut self, generation: u64) {
+        if generation != self.open_generation || self.state.opened.is_empty() {
+            return;
+        }
+        self.state.detail_actions_ready = true;
+        if !self.state.detail_film_ready {
+            let open_gen = self.open_generation;
+            let deliver = receiver(&self.inbox);
+            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                deliver(Done::DetailFilmReady(open_gen));
+            });
+        } else if !self.pending_episodes.is_empty() {
+            let chunk_gen = self.episode_chunk_gen;
+            let deliver = receiver(&self.inbox);
+            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                deliver(Done::EpisodeChunk(chunk_gen));
+            });
+        }
+    }
+
+    fn take_detail_film_ready(&mut self, generation: u64) {
+        if generation != self.open_generation || self.state.opened.is_empty() {
+            return;
+        }
+        self.state.detail_film_ready = true;
+        if !self.pending_episodes.is_empty() {
+            let chunk_gen = self.episode_chunk_gen;
+            let deliver = receiver(&self.inbox);
+            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                deliver(Done::EpisodeChunk(chunk_gen));
+            });
+        }
+    }
+
+    fn take_episode_chunk(&mut self, generation: u64) {
+        if generation != self.episode_chunk_gen
+            || self.state.opened.is_empty()
+            || self.pending_episodes.is_empty()
+        {
+            return;
+        }
+        if self.state.episodes.len() >= EPISODE_CHUNK_FLUSH_AT {
+            self.state.episodes.extend(self.pending_episodes.drain(..));
+            self.pending_episodes.shrink_to_fit();
+        } else {
+            let take = EPISODE_CHUNK_SIZE.min(self.pending_episodes.len());
+            for _ in 0..take {
+                if let Some(ep) = self.pending_episodes.pop_front() {
+                    self.state.episodes.push(ep);
+                }
+            }
+            if !self.pending_episodes.is_empty() {
+                let next_gen = self.episode_chunk_gen;
+                let deliver = receiver(&self.inbox);
+                erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                    deliver(Done::EpisodeChunk(next_gen));
+                });
+            } else {
+                self.pending_episodes.shrink_to_fit();
+            }
+        }
+        if self.state.episode_list_open {
+            self.rebuild_listed_episodes();
+        }
+    }
+
+    fn flush_pending_episodes(&mut self) {
+        self.state.detail_wash_ready = true;
+        self.state.detail_body_ready = true;
+        self.state.detail_actions_ready = true;
+        self.state.detail_film_ready = true;
+        if !self.pending_episodes.is_empty() {
+            self.episode_chunk_gen = self.episode_chunk_gen.wrapping_add(1);
+            self.state.episodes.extend(self.pending_episodes.drain(..));
+            self.pending_episodes.shrink_to_fit();
+        }
+    }
+
+    fn apply_cached_detail(&mut self, entry: CachedDetail) {
+        self.state.detail_wash_ready = true;
+        self.state.can_map = entry.can_map;
+        self.state.my_score = entry.my_score;
+        self.state.next = entry.next;
+        self.state.next_episode = entry.next_episode;
+        self.state.first_episode = entry
+            .episodes
+            .first()
+            .map(|e| e.id.clone())
+            .unwrap_or_default();
+        self.state.last_episode = entry
+            .episodes
+            .last()
+            .map(|e| e.id.clone())
+            .unwrap_or_default();
+        self.state.seasons = entry.seasons;
+        self.state.selected_season = entry.selected_season;
+        self.state.selected_season_title = entry.selected_season_title;
+        self.stage_episodes(entry.episodes, true);
+        self.set_opened_show(entry.show);
+        self.state.details_loading = false;
+        self.state.details_failed = false;
+        self.state.details_error.clear();
+        self.rebuild_listed_episodes();
+        self.show_account_marks();
+    }
+
+    fn apply_opened_data(
+        &mut self,
+        data: OpenedData,
+        requested_season: &str,
+        progressive: bool,
+        preloaded_account: Option<&sync::OpenedAccountData>,
+    ) {
+        self.state.opened = data.work_id.clone();
+        self.state.detail_wash_ready = true;
+        self.state.can_map = true;
+        let my_score = data
+            .marks
+            .iter()
+            .filter(|m| m.reference.is_none())
+            .max_by_key(|m| m.updated_at)
+            .map_or(Score::Unrated, |m| marks::score(m.rating.unwrap_or(0)));
+        let next_action = if data
+            .episodes
+            .iter()
+            .any(|e| e.id == data.next && !e.watched && e.progress > 0.)
+        {
+            NextAction::Resume
+        } else {
+            NextAction::Start
+        };
+        let entry = CachedDetail {
+            work_id: data.work_id,
+            requested_season: requested_season.to_string(),
+            version: self.detail_cache_version,
+            show: data.show.clone(),
+            seasons: data.seasons.clone(),
+            selected_season: data.selected_season.clone(),
+            selected_season_title: data.selected_season_title.clone(),
+            episodes: data.episodes.clone(),
+            next_episode: data.next.clone(),
+            next: next_action.clone(),
+            my_score: my_score.clone(),
+            can_map: true,
+        };
+        self.cache_detail(entry);
+        self.state.my_score = my_score;
+        self.state.next = next_action;
+        self.state.next_episode = data.next;
+        self.state.first_episode = data
+            .episodes
+            .first()
+            .map(|e| e.id.clone())
+            .unwrap_or_default();
+        self.state.last_episode = data
+            .episodes
+            .last()
+            .map(|e| e.id.clone())
+            .unwrap_or_default();
+        self.state.seasons = data.seasons;
+        self.state.selected_season = data.selected_season;
+        self.state.selected_season_title = data.selected_season_title;
+        self.stage_episodes(data.episodes, progressive);
+        self.set_opened_show(data.show);
+        self.state.details_loading = false;
+        self.state.details_failed = false;
+        self.state.details_error.clear();
+        self.rebuild_listed_episodes();
+        if let Some(account) = preloaded_account {
+            self.show_account_marks_preloaded(account);
+        } else {
+            self.show_account_marks();
+        }
+    }
+
+    /// Build a zero-SQLite first-frame `Show` from in-memory calendar, timeline,
+    /// or watching rows so `open()` publishes immediately.
+    fn in_memory_preview(&self, work_id: &str, hero_id: &str) -> Option<Show> {
+        if let Some(show) = self.source_preview(work_id).or_else(|| self.source_preview(hero_id)) {
+            return Some(show);
+        }
+        for day in &self.state.week {
+            if let Some(s) = day
+                .shows
+                .iter()
+                .find(|s| s.id == work_id || s.id == hero_id)
+            {
+                let mut show = shows::untitled();
+                show.id = work_id.to_string();
+                show.title = s.title.clone();
+                show.poster = s.poster.clone();
+                show.poster_thumb = s.poster.clone();
+                if let Some(intro) = self
+                    .calendar_intro(&erika_catalog::MediaId(work_id.to_string()))
+                    .or_else(|| self.source_intro(hero_id))
+                {
+                    show.summary = intro.summary.trim().into();
+                }
+                return Some(show);
+            }
+        }
+        for group in &self.state.airing {
+            if let Some(s) = group
+                .shows
+                .iter()
+                .find(|s| s.id == work_id || s.id == hero_id)
+            {
+                let mut show = shows::untitled();
+                show.id = work_id.to_string();
+                show.title = s.title.clone();
+                show.poster = s.poster.clone();
+                show.poster_thumb = s.poster.clone();
+                return Some(show);
+            }
+        }
+        if let Some(w) = self.watching.iter().find(|w| w.work.id.0 == work_id) {
+            let mut show = shows::untitled();
+            show.id = work_id.to_string();
+            show.title = w.work.title.clone();
+            show.summary = w.work.overview.clone();
+            return Some(show);
+        }
+        None
+    }
+
     fn rebuild_listed_episodes(&mut self) {
         self.state.has_seasons = self.state.seasons.len() > 1;
-        let mut items: Vec<anime::Episode> = self
-            .state
-            .episodes
+        if self.async_open && !self.state.episode_list_open {
+            if !self.state.listed_episodes.is_empty() {
+                self.state.listed_episodes.clear();
+                self.state.listed_episodes.shrink_to_fit();
+            }
+            self.state.has_listed_episodes = false;
+            return;
+        }
+        let source = if !self.all_episodes.is_empty() {
+            &self.all_episodes
+        } else {
+            &self.state.episodes
+        };
+        let mut items: Vec<anime::Episode> = source
             .iter()
             .filter(|e| match self.state.episode_filter {
                 EpisodeFilter::All => true,
@@ -638,13 +1452,15 @@ impl AnimeEngine {
                 }
                 Done::Season(_, Ok(season)) => {
                     self.state.loading = false;
-                    for intro in &season {
-                        self.db.remember_anime(&erika_store::Anime {
+                    let animes: Vec<erika_store::Anime> = season
+                        .iter()
+                        .map(|intro| erika_store::Anime {
                             dandanplay_id: intro.anime_id,
                             title: intro.anime_title.clone(),
                             image: intro.image_url.clone(),
-                        });
-                    }
+                        })
+                        .collect();
+                    self.db.remember_animes(&animes);
                     keep_season(&self.db, &self.state.season_source, &season);
                     self.season = season;
                     self.load_metadata();
@@ -667,9 +1483,143 @@ impl AnimeEngine {
                 }
                 Done::Reviews(result) => self.take_reviews(result),
                 Done::MappingSearch(result) => self.take_mapping_search(result),
-                Done::Synced(synced) => self.take_synced(synced),
+                Done::Synced(synced) => {
+                    self.invalidate_detail_cache();
+                    self.take_synced(synced);
+                }
                 Done::RetryWatches => self.resume_watch_retry(),
                 Done::RetryMetadata => self.resume_metadata_retry(),
+                Done::StartupRefresh => {
+                    if self.startup_refresh_pending {
+                        self.startup_refresh_pending = false;
+                        self.refresh();
+                    }
+                }
+                Done::Opened {
+                    generation,
+                    requested_season,
+                    result,
+                } => {
+                    if generation != self.open_generation || self.state.opened.is_empty() {
+                        continue;
+                    }
+                    match result {
+                        Ok(mut data) => {
+                            let observations_fresh =
+                                self.syncs.observed_generation() == data.observed_generation;
+                            if !observations_fresh
+                                && self.syncs.has_observed()
+                                && let Ok(Some(node)) = self
+                                    .db
+                                    .catalog_node(&erika_catalog::MediaId(data.work_id.clone()))
+                            {
+                                let merge_seasons =
+                                    self.db.setting("merge_seasons").as_deref() == Some("true");
+                                let remote_watched = self.remote_watched_episodes(
+                                    &node,
+                                    &data.selected_season,
+                                    merge_seasons,
+                                );
+                                if !remote_watched.is_empty() {
+                                    let mut any_remote = false;
+                                    for ep in &mut data.episodes {
+                                        let media = erika_catalog::MediaId(ep.id.clone());
+                                        if !ep.watched
+                                            && remote_watched.contains(&media)
+                                            && !data.local_watched_known.contains(&media)
+                                        {
+                                            ep.watched = true;
+                                            ep.caption = content::episode_caption(&ep.note, true);
+                                            ep.progress = 1.;
+                                            any_remote = true;
+                                        }
+                                    }
+                                    if any_remote {
+                                        data.show.watched =
+                                            data.episodes.iter().filter(|e| e.watched).count()
+                                                as i64;
+                                        let next = data
+                                            .episodes
+                                            .iter()
+                                            .find(|e| !e.watched && e.progress > 0.)
+                                            .or_else(|| data.episodes.iter().find(|e| !e.watched))
+                                            .or_else(|| data.episodes.first())
+                                            .map(|e| e.id.clone())
+                                            .unwrap_or_default();
+                                        for ep in &mut data.episodes {
+                                            ep.next = ep.id == next;
+                                        }
+                                        data.next = next;
+                                    }
+                                }
+                            }
+                            let preloaded = data.preloaded.take().filter(|p| {
+                                p.accounts == self.accounts && observations_fresh
+                            });
+                            self.apply_opened_data(
+                                data,
+                                &requested_season,
+                                true,
+                                preloaded.as_ref().map(|p| &p.account),
+                            );
+                            if let Some(preloaded) = preloaded {
+                                self.refresh_metadata_with_hint(false, Some(preloaded.metadata_hint));
+                                self.load_reviews_preloaded(preloaded.reviews);
+                                self.sync_opened_preloaded(
+                                    preloaded.sync,
+                                    &preloaded.account.media,
+                                    preloaded.detail_cache_version,
+                                );
+                            } else {
+                                self.refresh_opened();
+                                self.load_reviews();
+                                self.sync_opened();
+                            }
+                        }
+                        Err(error) => {
+                            self.state.detail_wash_ready = true;
+                            self.state.detail_body_ready = true;
+                            self.state.detail_actions_ready = true;
+                            self.state.detail_film_ready = true;
+                            self.state.details_loading = false;
+                            self.state.details_failed = true;
+                            self.state.details_error = error.message;
+                            self.rebuild_listed_episodes();
+                        }
+                    }
+                }
+                Done::DetailReady { generation, cached } => {
+                    if generation != self.open_generation || self.state.opened.is_empty() {
+                        continue;
+                    }
+                    self.apply_cached_detail(*cached);
+                    self.refresh_opened();
+                    self.load_reviews();
+                    self.sync_opened();
+                }
+                Done::SourcePreviewReady { generation } => {
+                    if generation != self.open_generation || self.state.opened.is_empty() {
+                        continue;
+                    }
+                    self.show_opened();
+                    self.refresh_opened();
+                    self.load_reviews();
+                    self.sync_opened();
+                }
+                Done::CalendarRowsReady(generation) => self.take_calendar_rows_ready(generation),
+                Done::DetailBodyReady(generation) => self.take_detail_body_ready(generation),
+                Done::DetailActionsReady(generation) => self.take_detail_actions_ready(generation),
+                Done::DetailFilmReady(generation) => self.take_detail_film_ready(generation),
+                Done::EpisodeChunk(generation) => self.take_episode_chunk(generation),
+                Done::FlushBackgroundRefresh => {
+                    self.background_refresh_armed = false;
+                    if self.has_pending_background_refresh() {
+                        self.flush_background_refreshes();
+                    }
+                    if self.state.opened.is_empty() {
+                        self.db.shrink_memory();
+                    }
+                }
             }
         }
         // Coalesce catalog_changed while a metadata batch is still in flight
@@ -677,6 +1627,8 @@ impl AnimeEngine {
         // single show finishes fetching.
         if self.catalog_written && self.metadata.is_idle() {
             self.catalog_written = false;
+            self.invalidate_detail_cache();
+            self.db.shrink_memory();
             anime::emit::catalog_changed();
         }
         true
@@ -704,8 +1656,134 @@ impl AnimeEngine {
 
 impl anime::Commands for AnimeEngine {
     fn open(&mut self, id: String) -> Result<(), CommandError> {
-        self.restore_metadata();
+        self.open_generation = self.open_generation.wrapping_add(1);
         let hero_id = id.clone();
+        if self.async_open {
+            let resolved = self.resolved_source_cached(&id).map(|m| m.0).unwrap_or(id);
+            let is_source_preview = self.source_preview(&resolved).is_some();
+            if !is_source_preview && erika_catalog::MediaId::parse(&resolved).is_err() {
+                return Err(CommandError::new("unknown_show", "没有这部作品"));
+            }
+            self.state.opened_from_schedule = false;
+            self.state.back = BackTo::Home;
+            self.state.opened = resolved.clone();
+            self.state.hero_id = hero_id.clone();
+            self.state.detail_wash_ready = false;
+            self.state.detail_body_ready = false;
+            self.state.detail_actions_ready = false;
+            self.state.detail_film_ready = false;
+            self.clear_episode_staging();
+            self.state.episodes.clear();
+            self.state.selected_season.clear();
+            self.state.seasons.clear();
+            self.state.sync_note.clear();
+            self.state.status_open = false;
+            self.state.comments_open = false;
+            self.state.rating_open = false;
+            self.state.review_open = false;
+            self.close_provider_editor();
+            self.state.episode_list_open = false;
+            self.state.watch_history_open = false;
+            self.state.episode_filter = EpisodeFilter::All;
+            self.state.episode_sort = EpisodeSort::Ascending;
+            self.state.episode_jump_target.clear();
+            self.state.episode_jump_error.clear();
+            self.state.review_text.clear();
+            self.state.review_error.clear();
+            self.syncs.change_view(&mut self.state);
+            self.state.review_loading = false;
+            self.state.review_saving = false;
+            let generation = self.open_generation;
+            if is_source_preview {
+                if let Some(preview) = self.source_preview(&resolved) {
+                    self.set_opened_show(preview);
+                } else {
+                    let mut preview = shows::untitled();
+                    preview.id = resolved.clone();
+                    self.set_opened_show(preview);
+                }
+                self.state.can_map = false;
+                self.state.details_loading = false;
+                self.state.details_failed = false;
+                self.state.details_error.clear();
+                self.rebuild_listed_episodes();
+                let deliver = receiver(&self.inbox);
+                erika_catalog::client::spawn_after(DETAIL_WASH_DELAY, async move {
+                    deliver(Done::SourcePreviewReady { generation });
+                });
+                return Ok(());
+            }
+            if let Some(cached) = self.find_cached_detail(&resolved, "") {
+                // Even on LRU cache hit, publish a lightweight Beat 1 shell
+                // first (solid canvas, poster hero flight, title only) and
+                // hydrate the toolbar + backdrop wash on Beat 2 (16 ms later).
+                let mut preview = shows::untitled();
+                preview.id = cached.show.id.clone();
+                preview.title = cached.show.title.clone();
+                preview.poster = cached.show.poster.clone();
+                preview.poster_thumb = cached.show.poster_thumb.clone();
+                preview.summary = cached.show.summary.clone();
+                preview.movie = cached.show.movie;
+                preview.premiere = cached.show.premiere;
+                preview.has_premiere = cached.show.has_premiere;
+                self.set_opened_show(preview);
+                self.state.selected_season_title = cached.selected_season_title.clone();
+                self.state.can_map = false;
+                self.state.details_loading = false;
+                self.state.details_failed = false;
+                self.state.details_error.clear();
+                self.rebuild_listed_episodes();
+                let deliver = receiver(&self.inbox);
+                erika_catalog::client::spawn_after(DETAIL_WASH_DELAY, async move {
+                    deliver(Done::DetailReady {
+                        generation,
+                        cached: Box::new(cached),
+                    });
+                });
+                return Ok(());
+            }
+            if let Some(preview) = self.in_memory_preview(&resolved, &hero_id) {
+                self.set_opened_show(preview);
+            } else {
+                let mut preview = shows::untitled();
+                preview.id = resolved.clone();
+                self.set_opened_show(preview);
+            }
+            self.state.can_map = false;
+            self.state.details_loading = true;
+            self.state.details_failed = false;
+            self.state.details_error.clear();
+            self.rebuild_listed_episodes();
+            let work_media = erika_catalog::MediaId(resolved.clone());
+            let calendar_intro = self.calendar_intro(&work_media).map(|i| {
+                (
+                    i.anime_id,
+                    i.summary.clone(),
+                )
+            });
+            let accounts = self.accounts;
+            let observed_generation = self.syncs.observed_generation();
+            let observed_snapshots = self.snapshot_observed();
+            let detail_cache_version = self.detail_cache_version;
+            let deliver = receiver(&self.inbox);
+            spawn_local_read(move || {
+                let result = load_opened_async(
+                    &resolved,
+                    calendar_intro,
+                    accounts,
+                    observed_generation,
+                    observed_snapshots,
+                    detail_cache_version,
+                );
+                deliver(Done::Opened {
+                    generation,
+                    requested_season: String::new(),
+                    result,
+                });
+            });
+            return Ok(());
+        }
+        self.restore_metadata();
         let id = self.resolved_source(&id).map(|id| id.0).unwrap_or(id);
         let (work_id, initial_season) = if let Ok(parsed) = erika_catalog::MediaId::parse(&id)
             && let Ok(Some(node)) = self.db.catalog_node(&parsed)
@@ -720,6 +1798,11 @@ impl anime::Commands for AnimeEngine {
         self.state.back = BackTo::Home;
         self.state.opened = work_id;
         self.state.hero_id = hero_id;
+        self.state.detail_wash_ready = true;
+        self.state.detail_body_ready = true;
+        self.state.detail_actions_ready = true;
+        self.state.detail_film_ready = true;
+        self.clear_episode_staging();
         self.state.episodes = Vec::new();
         self.state.selected_season = initial_season;
         self.state.seasons.clear();
@@ -754,7 +1837,21 @@ impl anime::Commands for AnimeEngine {
                 format!("no broadcast day {day}"),
             ));
         }
+        if self.state.selected_day == day {
+            return Ok(());
+        }
         self.state.selected_day = day;
+        if self.async_open {
+            self.calendar_day_gen = self.calendar_day_gen.wrapping_add(1);
+            let generation = self.calendar_day_gen;
+            self.state.calendar_rows_ready = false;
+            let deliver = receiver(&self.inbox);
+            erika_catalog::client::spawn_after(CALENDAR_ROWS_DELAY, async move {
+                deliver(Done::CalendarRowsReady(generation));
+            });
+        } else {
+            self.state.calendar_rows_ready = true;
+        }
         Ok(())
     }
 
@@ -772,7 +1869,29 @@ impl anime::Commands for AnimeEngine {
     }
 
     fn close(&mut self) -> Result<(), CommandError> {
+        self.open_generation = self.open_generation.wrapping_add(1);
+        self.clear_episode_staging();
         self.state.opened.clear();
+        self.state.detail_wash_ready = false;
+        self.state.detail_body_ready = false;
+        self.state.detail_actions_ready = false;
+        self.state.detail_film_ready = false;
+        self.state.show = shows::untitled();
+        self.state.episodes.clear();
+        self.state.episodes.shrink_to_fit();
+        self.state.listed_episodes.clear();
+        self.state.listed_episodes.shrink_to_fit();
+        self.state.has_listed_episodes = false;
+        self.state.seasons.clear();
+        self.state.seasons.shrink_to_fit();
+        self.state.has_seasons = false;
+        self.state.selected_season.clear();
+        self.state.selected_season_title.clear();
+        self.state.comments.clear();
+        self.state.comments.shrink_to_fit();
+        self.state.details_loading = false;
+        self.state.details_failed = false;
+        self.state.details_error.clear();
         self.metadata.cancel_opened();
         self.syncs.change_view(&mut self.state);
         self.state.review_loading = false;
@@ -786,6 +1905,20 @@ impl anime::Commands for AnimeEngine {
         self.state.watch_history_open = false;
         self.state.episode_jump_error.clear();
         self.reviews.cancel();
+        if self.async_open {
+            if !self.background_refresh_armed {
+                self.background_refresh_armed = true;
+                let deliver = receiver(&self.inbox);
+                erika_catalog::client::spawn_after(BACKGROUND_REFRESH_DELAY, async move {
+                    deliver(Done::FlushBackgroundRefresh);
+                });
+            }
+        } else {
+            if self.has_pending_background_refresh() {
+                self.flush_background_refreshes();
+            }
+            self.db.shrink_memory();
+        }
         Ok(())
     }
 
@@ -866,6 +1999,7 @@ impl anime::Commands for AnimeEngine {
     }
 
     fn remove_watching(&mut self, id: String) -> Result<(), CommandError> {
+        self.invalidate_detail_cache();
         let work_id = erika_catalog::MediaId::parse(&id)
             .map_err(|_| CommandError::new("unknown_show", format!("unknown show {id}")))?;
         self.db.remove_recent_for_work(work_id);
@@ -880,6 +2014,7 @@ impl anime::Commands for AnimeEngine {
     }
 
     fn remove_history(&mut self, url: String) -> Result<(), CommandError> {
+        self.invalidate_detail_cache();
         self.db.remove_recent(&url);
         self.watching = self
             .db
@@ -892,6 +2027,7 @@ impl anime::Commands for AnimeEngine {
     }
 
     fn set_status(&mut self, status: WatchStatus) -> Result<(), CommandError> {
+        self.invalidate_detail_cache();
         self.state.status_open = false;
         if let Some(level) = Level::of_status(&status) {
             self.sync_intent(Intent::Status(level))?;
@@ -900,6 +2036,7 @@ impl anime::Commands for AnimeEngine {
     }
 
     fn rate(&mut self, score: i64) -> Result<(), CommandError> {
+        self.invalidate_detail_cache();
         self.sync_intent(Intent::Rate(score))
     }
 
@@ -985,7 +2122,9 @@ impl anime::Commands for AnimeEngine {
     }
 
     fn mark_episode(&mut self, id: String, watched: bool) -> Result<(), CommandError> {
-        if !self.state.episodes.iter().any(|e| e.id == id) {
+        if !self.all_episodes.iter().any(|e| e.id == id)
+            && !self.state.episodes.iter().any(|e| e.id == id)
+        {
             return Err(CommandError::new("unknown_episode", "没有这条影片或分集"));
         }
         let media = erika_catalog::MediaId(id);
@@ -1000,6 +2139,7 @@ impl anime::Commands for AnimeEngine {
             })
             .map_err(content::command)?;
         anime::emit::catalog_changed();
+        self.invalidate_detail_cache();
         self.sync_played();
         self.show_opened();
         Ok(())
@@ -1095,6 +2235,7 @@ impl anime::Commands for AnimeEngine {
         };
         let merge_seasons = self.db.setting("merge_seasons").as_deref() == Some("true");
         if merge_seasons {
+            self.flush_pending_episodes();
             self.state.selected_season = id;
             if let Some(target) = self
                 .state
@@ -1127,7 +2268,9 @@ impl anime::Commands for AnimeEngine {
     }
 
     fn play_episode(&mut self, id: String) -> Result<(), CommandError> {
-        if !self.state.episodes.iter().any(|e| e.id == id) {
+        if !self.all_episodes.iter().any(|e| e.id == id)
+            && !self.state.episodes.iter().any(|e| e.id == id)
+        {
             return Err(CommandError::new("unknown_episode", "没有这条影片或分集"));
         }
         let file = content::file(&self.db, &erika_catalog::MediaId(id.clone()))
@@ -1151,6 +2294,7 @@ impl anime::Commands for AnimeEngine {
 
     fn show_episode_list(&mut self, open: bool) -> Result<(), CommandError> {
         if open {
+            self.flush_pending_episodes();
             self.state.status_open = false;
             self.state.comments_open = false;
             self.state.review_open = false;
@@ -1158,9 +2302,7 @@ impl anime::Commands for AnimeEngine {
         }
         self.state.episode_list_open = open;
         self.state.episode_jump_error.clear();
-        if open {
-            self.rebuild_listed_episodes();
-        }
+        self.rebuild_listed_episodes();
         Ok(())
     }
 
@@ -1178,6 +2320,7 @@ impl anime::Commands for AnimeEngine {
     }
 
     fn jump_to_episode(&mut self, input: String) -> Result<(), CommandError> {
+        self.flush_pending_episodes();
         let trimmed = input.trim();
         if trimmed.is_empty() {
             self.state.episode_jump_error.clear();
@@ -1237,7 +2380,9 @@ impl anime::Commands for AnimeEngine {
     }
 
     fn play_listed_episode(&mut self, id: String) -> Result<(), CommandError> {
-        if !self.state.episodes.iter().any(|e| e.id == id) {
+        if !self.all_episodes.iter().any(|e| e.id == id)
+            && !self.state.episodes.iter().any(|e| e.id == id)
+        {
             return Err(CommandError::new("unknown_episode", "没有这条影片或分集"));
         }
         let has_file = content::file(&self.db, &erika_catalog::MediaId(id.clone()))
@@ -1313,6 +2458,7 @@ impl anime::Commands for AnimeEngine {
     }
 
     fn history_changed(&mut self) -> Result<(), CommandError> {
+        self.invalidate_detail_cache();
         self.watching = self
             .db
             .catalog_watching(WATCHING)
@@ -1366,14 +2512,23 @@ impl anime::Engine for AnimeEngine {
         self.quiet
     }
 
-    /// Requests come back; as the app starts, the season is fetched anew.
+    /// Requests come back; as the app starts, show cached season immediately
+    /// and defer remote refresh briefly when local SQLite cache is already warm.
     fn wake(&mut self) {
         let had_done = self.take_done();
         let mut started_now = false;
         if !self.started {
             self.started = true;
             started_now = true;
-            self.refresh();
+            if !self.season.is_empty() && self.metadata.network_enabled() && !cfg!(test) {
+                self.startup_refresh_pending = true;
+                let deliver = receiver(&self.inbox);
+                erika_catalog::client::spawn_after(COLD_START_REFRESH_DELAY, async move {
+                    deliver(Done::StartupRefresh);
+                });
+            } else {
+                self.refresh();
+            }
             self.sync_all_again();
         }
         self.quiet = !had_done && !started_now;

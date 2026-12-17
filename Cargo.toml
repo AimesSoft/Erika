@@ -6,7 +6,7 @@ members = ["erika-protocol", "erika-core", "erika-ui", "erika-store", "erika-cat
 [workspace.package]
 version = "0.1.5"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 
 [profile.release]
@@ -20,7 +20,7 @@ codegen-units = 1
 ureq = { version = "3", features = ["win-system-proxy"] }
 # Bern, at the same immutable revision as the build tool
 # (docs/dependencies.md).
-bern = { git = "https://github.com/AimesSoft/Bern", rev = "6ae91776099c8e56a09a179984c07cef9276f71b" }
+bern = { git = "https://github.com/AimesSoft/Bern", rev = "ad2a11ddacca3cdeeaac10016f3866105475782b" }
 erika-protocol = { path = "erika-protocol", default-features = false }
 erika-store = { path = "erika-store" }
 erika-catalog = { path = "erika-catalog" }

@@ -25,6 +25,8 @@ const PLACES: &str = "downloads.places";
 const PLACE: &str = "downloads.place";
 const OWN_FOLDER: &str = "downloads.own_folder";
 const TO_LIBRARY: &str = "downloads.to_library";
+const FINISHED: &str = "downloads.finished_v1";
+const COMPLETED_CACHE: &str = "downloads.completed_v1";
 /// How many folders the quick choice keeps, and files the sheet lists.
 const MAX_PLACES: usize = 6;
 const PREVIEW_FILES: usize = 30;
@@ -64,9 +66,121 @@ pub struct DownloadsEngine {
     own_folder: bool,
     pending: Vec<Pending>,
     next_pending: u64,
-    /// The downloads seen finished; one finishing later is announced.
+    /// The downloads seen finished; persisted in SQLite so completed tasks
+    /// never re-trigger `download_finished` or force librqbit startup on cold boot.
     finished: HashSet<String>,
+    /// Info hashes present in `session.json` before librqbit started; tasks that
+    /// finish hash-verification on startup without downloading stay silent.
+    startup_hashes: HashSet<String>,
+    /// Last serialized completed snapshot saved to SQLite, to skip redundant writes.
+    completed_snapshot: String,
+    /// Deferred forget/delete operations requested while librqbit was not started yet:
+    /// `(info_hash, delete_files)`.
+    pending_removals: Vec<(String, bool)>,
     seen: bool,
+}
+
+fn escape_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn serialize_completed(tasks: &[Task], files: &HashMap<usize, Vec<TaskFile>>) -> String {
+    let mut out = String::new();
+    for task in tasks.iter().filter(|t| t.finished) {
+        out.push_str(&format!(
+            "T\t{}\t{}\t{}\t{}\t{}\n",
+            task.id,
+            escape_field(&task.info_hash),
+            task.total,
+            escape_field(&task.name),
+            escape_field(&task.folder.to_string_lossy()),
+        ));
+        if let Some(list) = files.get(&task.id) {
+            for file in list {
+                out.push_str(&format!(
+                    "F\t{}\t{}\t{}\n",
+                    file.index,
+                    file.length,
+                    escape_field(&file.path),
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn deserialize_completed(text: &str) -> (Vec<Task>, HashMap<usize, Vec<TaskFile>>) {
+    let mut tasks = Vec::new();
+    let mut files: HashMap<usize, Vec<TaskFile>> = HashMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        match parts.as_slice() {
+            ["T", id, info_hash, total, name, folder] => {
+                if let (Ok(id), Ok(total)) = (id.parse::<usize>(), total.parse::<u64>()) {
+                    tasks.push(Task {
+                        id,
+                        info_hash: unescape_field(info_hash),
+                        name: unescape_field(name),
+                        folder: PathBuf::from(unescape_field(folder)),
+                        state: TaskState::Paused,
+                        progress: total,
+                        total,
+                        uploaded: 0,
+                        finished: true,
+                        down: 0.0,
+                        up: 0.0,
+                        error: None,
+                    });
+                }
+            }
+            ["F", index, length, path] => {
+                if let (Some(current), Ok(index), Ok(length)) =
+                    (tasks.last(), index.parse::<usize>(), length.parse::<u64>())
+                {
+                    files.entry(current.id).or_default().push(TaskFile {
+                        index,
+                        path: unescape_field(path),
+                        length,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    (tasks, files)
 }
 
 /// Run `work` on another thread; its result waits in `inbox` and the engine
@@ -217,6 +331,25 @@ impl Default for DownloadsEngine {
             notice: None,
             notice_revision: 0,
         };
+        let finished: HashSet<String> = db
+            .setting(FINISHED)
+            .map(|text| {
+                text.lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let completed_snapshot = db.setting(COMPLETED_CACHE).unwrap_or_default();
+        let (mut cached_tasks, mut cached_files) = deserialize_completed(&completed_snapshot);
+        if let Some((session, _)) = Self::session_paths()
+            && let Some(persisted) = erika_torrent::persisted_torrents(&session)
+        {
+            let present: HashSet<&str> = persisted.iter().map(|(h, _)| h.as_str()).collect();
+            cached_tasks.retain(|t| present.contains(t.info_hash.as_str()));
+            let ids: HashSet<usize> = cached_tasks.iter().map(|t| t.id).collect();
+            cached_files.retain(|id, _| ids.contains(id));
+        }
         let dirty = dirty::DirtyTracker::new(&state);
         let mut engine = Self {
             state,
@@ -227,8 +360,8 @@ impl Default for DownloadsEngine {
             started: false,
             quiet: false,
             dirty,
-            tasks: Vec::new(),
-            files: HashMap::new(),
+            tasks: cached_tasks,
+            files: cached_files,
             preview: None,
             reading: 0,
             place,
@@ -236,7 +369,10 @@ impl Default for DownloadsEngine {
             own_folder,
             pending: Vec::new(),
             next_pending: 1,
-            finished: HashSet::new(),
+            finished,
+            startup_hashes: HashSet::new(),
+            completed_snapshot,
+            pending_removals: Vec::new(),
             seen: false,
         };
         engine.refresh();
@@ -285,6 +421,21 @@ impl DownloadsEngine {
             .unwrap_or_else(|| task.folder.clone())
     }
 
+    fn save_finished(&self) {
+        let mut hashes: Vec<&str> = self.finished.iter().map(String::as_str).collect();
+        hashes.sort_unstable();
+        self.db.set_setting(FINISHED, Some(&hashes.join("\n")));
+    }
+
+    fn save_completed_cache(&mut self) {
+        let encoded = serialize_completed(&self.tasks, &self.files);
+        if encoded != self.completed_snapshot {
+            self.completed_snapshot = encoded;
+            self.db
+                .set_setting(COMPLETED_CACHE, Some(&self.completed_snapshot));
+        }
+    }
+
     /// The tasks as librqbit has them now; a download finished since the
     /// last look is announced and, if wanted, joins the library.
     fn read_tasks(&mut self) {
@@ -292,12 +443,41 @@ impl DownloadsEngine {
             return;
         }
         self.tasks = erika_torrent::tasks();
+        if !self.pending_removals.is_empty() {
+            let pending = std::mem::take(&mut self.pending_removals);
+            let mut mutated = false;
+            for (info_hash, delete_files) in pending {
+                if let Some(task) = self.tasks.iter().find(|t| t.info_hash == info_hash) {
+                    let result = if delete_files {
+                        erika_torrent::delete(task.id)
+                    } else {
+                        erika_torrent::forget(task.id)
+                    };
+                    if let Err(detail) = result {
+                        self.notify(DownloadNotice::Failed { detail });
+                    }
+                    mutated = true;
+                }
+            }
+            if mutated {
+                self.tasks = erika_torrent::tasks();
+            }
+        }
         for task in &self.tasks {
             if task.total > 0 && !self.files.contains_key(&task.id) {
                 let files = erika_torrent::files(task.id);
                 if !files.is_empty() {
                     self.files.insert(task.id, files);
                 }
+            }
+            // A restored task that actually enters Live while incomplete is an
+            // active download, so announce it once it finishes.
+            if !task.finished
+                && task.state == TaskState::Live
+                && task.total > 0
+                && task.progress < task.total
+            {
+                self.startup_hashes.remove(&task.info_hash);
             }
         }
         let done: Vec<Task> = self
@@ -306,9 +486,12 @@ impl DownloadsEngine {
             .filter(|task| task.finished && !self.finished.contains(&task.info_hash))
             .cloned()
             .collect();
+        let mut finished_changed = false;
         for task in done {
             self.finished.insert(task.info_hash.clone());
-            if self.seen {
+            finished_changed = true;
+            let was_startup = self.startup_hashes.remove(&task.info_hash);
+            if self.seen && !was_startup {
                 self.notify(DownloadNotice::Finished {
                     title: task.name.clone(),
                 });
@@ -320,6 +503,10 @@ impl DownloadsEngine {
         self.seen = true;
         self.files
             .retain(|id, _| self.tasks.iter().any(|task| task.id == *id));
+        if finished_changed {
+            self.save_finished();
+        }
+        self.save_completed_cache();
     }
 
     fn row(&self, task: &Task) -> DownloadTask {
@@ -782,11 +969,27 @@ impl downloads::Commands for DownloadsEngine {
 
     fn remove(&mut self, id: i64) -> Result<(), CommandError> {
         let task = self.task(id).cloned().ok_or_else(unknown_task)?;
+        if !self.started {
+            self.tasks.retain(|t| t.id != task.id);
+            self.files.remove(&task.id);
+            if self.finished.remove(&task.info_hash) {
+                self.save_finished();
+            }
+            self.save_completed_cache();
+            self.pending_removals.push((task.info_hash, false));
+            self.ensure_started();
+            self.notify(DownloadNotice::Removed);
+            self.refresh();
+            return Ok(());
+        }
         self.notify(
             erika_torrent::forget(task.id)
                 .map(|()| DownloadNotice::Removed)
                 .unwrap_or_else(|detail| DownloadNotice::Failed { detail }),
         );
+        if self.finished.remove(&task.info_hash) {
+            self.save_finished();
+        }
         self.read_tasks();
         self.refresh();
         Ok(())
@@ -806,11 +1009,28 @@ impl downloads::Commands for DownloadsEngine {
 
     fn delete(&mut self) -> Result<(), CommandError> {
         if let Some(task) = self.task(self.state.deleting).cloned() {
+            if !self.started {
+                self.tasks.retain(|t| t.id != task.id);
+                self.files.remove(&task.id);
+                if self.finished.remove(&task.info_hash) {
+                    self.save_finished();
+                }
+                self.save_completed_cache();
+                self.pending_removals.push((task.info_hash, true));
+                self.ensure_started();
+                self.notify(DownloadNotice::Deleted);
+                self.state.deleting = 0;
+                self.refresh();
+                return Ok(());
+            }
             self.notify(
                 erika_torrent::delete(task.id)
                     .map(|()| DownloadNotice::Deleted)
                     .unwrap_or_else(|detail| DownloadNotice::Failed { detail }),
             );
+            if self.finished.remove(&task.info_hash) {
+                self.save_finished();
+            }
         }
         self.state.deleting = 0;
         self.read_tasks();
@@ -846,18 +1066,29 @@ impl downloads::Engine for DownloadsEngine {
     }
 
     /// Work comes back; on startup, only start the torrent session immediately
-    /// when persisted tasks exist on disk. Otherwise defer session + DHT startup
-    /// until the user initiates a download operation.
+    /// when unfinished active tasks exist on disk. Completed or paused history
+    /// renders directly from SQLite without spinning up Tokio or librqbit DHT.
     fn wake(&mut self) {
         let had_work = self.take_done();
         let mut started_now = false;
         if !self.checked_persisted {
             self.checked_persisted = true;
             if self.state.available
-                && Self::session_paths()
-                    .is_some_and(|(session, _)| erika_torrent::has_persisted_tasks(&session))
+                && let Some((session, _)) = Self::session_paths()
             {
-                started_now = self.ensure_started();
+                let needs_active_session = match erika_torrent::persisted_torrents(&session) {
+                    Some(torrents) => {
+                        self.startup_hashes =
+                            torrents.iter().map(|(hash, _)| hash.clone()).collect();
+                        torrents
+                            .iter()
+                            .any(|(hash, paused)| !paused && !self.finished.contains(hash))
+                    }
+                    None => true,
+                };
+                if needs_active_session {
+                    started_now = self.ensure_started();
+                }
             }
         }
         self.quiet = !had_work && !started_now;

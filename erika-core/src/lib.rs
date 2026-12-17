@@ -66,6 +66,10 @@ pub struct ErikaEngine {
     /// liberika, where it runs, and the media it plays.
     kernel: Option<Arc<dyn Kernel>>,
     pub(crate) kernel_capabilities: kernel::KernelUpscalerCapabilities,
+    pub(crate) kernel_capabilities_probed: bool,
+    pub(crate) kernel_capabilities_probing: bool,
+    pub(crate) kernel_capabilities_inbox:
+        Arc<std::sync::Mutex<Option<kernel::KernelUpscalerCapabilities>>>,
     source: Option<MediaSource>,
     /// The current transport has reported a loaded playback, not just accepted an open request.
     playback_observed: bool,
@@ -306,6 +310,9 @@ impl Default for ErikaEngine {
             onboarding_completed: false,
             kernel: if cfg!(test) { None } else { kernel::start() },
             kernel_capabilities: kernel::KernelUpscalerCapabilities::default(),
+            kernel_capabilities_probed: false,
+            kernel_capabilities_probing: false,
+            kernel_capabilities_inbox: Arc::default(),
             source: None,
             playback_observed: false,
             logical_source: None,
@@ -349,7 +356,7 @@ impl Default for ErikaEngine {
             engine.restore_chat_history();
         }
         engine.show_speeds();
-        engine.init_enhancements();
+        engine.refresh_enhancements();
         #[cfg(feature = "bern-module-account")]
         if engine.state.features.account {
             engine.restore_account();
@@ -639,6 +646,7 @@ impl erika::Commands for ErikaEngine {
     }
     fn set_plugin_tab(&mut self, tab: PluginTab) -> Result<(), CommandError> {
         self.state.plugin_tab = tab;
+        self.ensure_plugins_market();
         self.show_plugins();
         Ok(())
     }
@@ -992,6 +1000,7 @@ impl erika::Commands for ErikaEngine {
         self.cancel_pending_preload();
         self.preloaded_danmaku = None;
         self.unload();
+        self.recycle_playback_plugins();
         Ok(())
     }
 
@@ -1280,6 +1289,7 @@ impl erika::Commands for ErikaEngine {
         self.preloaded_danmaku = None;
         self.unload();
         self.plugins_new_video();
+        self.recycle_playback_plugins();
         self.file = None;
         self.still_path = None;
         self.saved_at = 0.0;
@@ -1332,6 +1342,7 @@ impl erika::Commands for ErikaEngine {
         player.danmaku_density.clear();
         player.danmaku_density.shrink_to_fit();
         player.danmaku_density_shown = false;
+        self.db.shrink_memory();
         Ok(())
     }
 
@@ -1716,8 +1727,16 @@ impl erika::Commands for ErikaEngine {
         Ok(())
     }
     fn open_settings_page(&mut self, page: SettingsPage) -> Result<(), CommandError> {
-        self.state.settings_page = page;
+        self.state.settings_page = page.clone();
         self.state.settings_open_revision += 1;
+        self.visit_settings_page(page)
+    }
+    fn visit_settings_page(&mut self, page: SettingsPage) -> Result<(), CommandError> {
+        match page {
+            SettingsPage::Plugins => self.ensure_plugins_market(),
+            SettingsPage::Enhance => self.ensure_enhancements_probed(),
+            _ => {}
+        }
         Ok(())
     }
     fn open_url(&mut self, url: String) -> Result<(), CommandError> {
@@ -1767,6 +1786,7 @@ impl erika::Engine for ErikaEngine {
             self.chat_wake();
             self.peers_wake();
         }
+        self.take_probed_capabilities();
         self.take_kernel_results();
         self.plugins_wake();
         #[cfg(feature = "bern-module-account")]

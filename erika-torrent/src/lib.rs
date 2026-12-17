@@ -121,8 +121,8 @@ pub fn is_magnet(link: &str) -> bool {
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "tvos")))]
 pub use engine::{
-    add, delete, files, forget, has_persisted_tasks, is_started, pause, preview_file, preview_link,
-    resume, start, stream_url, tasks,
+    add, delete, files, forget, has_persisted_tasks, is_started, pause, persisted_torrents,
+    preview_file, preview_link, resume, start, stream_url, tasks,
 };
 
 /// Whether downloads run here.
@@ -146,6 +146,9 @@ mod unavailable {
     }
     pub fn has_persisted_tasks(_session: &Path) -> bool {
         false
+    }
+    pub fn persisted_torrents(_session: &Path) -> Option<Vec<(String, bool)>> {
+        Some(Vec::new())
     }
     pub fn preview_link(_link: &str) -> Result<Preview> {
         none()

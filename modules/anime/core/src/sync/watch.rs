@@ -3,47 +3,54 @@
 use super::*;
 use erika_catalog::Watched;
 
+pub(super) fn exact_episode_links_on_db(
+    db: &Db,
+    media: &MediaId,
+    provider: Provider,
+) -> Vec<(ProviderLink, Option<Watched>)> {
+    let Ok(Some(node)) = db.catalog_node(media) else {
+        return Vec::new();
+    };
+    let Ok(items) = content::items(db, &node) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .flat_map(|item| {
+            let previous = db.catalog_watched(&item.id).ok().flatten();
+            let candidates: Vec<_> = db
+                .catalog_links(&item.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(move |l| {
+                    l.confirmed
+                        && l.relation == Relation::Exact
+                        && l.reference.provider == provider
+                        && (l.reference.kind == Kind::Episode
+                            || (item.kind == Kind::Movie
+                                && provider == Provider::Bangumi
+                                && l.reference.kind == Kind::Subject))
+                })
+                .collect();
+            if candidates.len() == 1 {
+                candidates
+                    .into_iter()
+                    .map(|l| (l, previous.clone()))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
 impl AnimeEngine {
     pub(super) fn exact_episode_links(
         &self,
         media: &MediaId,
         provider: Provider,
     ) -> Vec<(ProviderLink, Option<Watched>)> {
-        let Ok(Some(node)) = self.db.catalog_node(media) else {
-            return Vec::new();
-        };
-        let Ok(items) = content::items(&self.db, &node) else {
-            return Vec::new();
-        };
-        items
-            .into_iter()
-            .flat_map(|item| {
-                let previous = self.db.catalog_watched(&item.id).ok().flatten();
-                let candidates: Vec<_> = self
-                    .db
-                    .catalog_links(&item.id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(move |l| {
-                        l.confirmed
-                            && l.relation == Relation::Exact
-                            && l.reference.provider == provider
-                            && (l.reference.kind == Kind::Episode
-                                || (item.kind == Kind::Movie
-                                    && provider == Provider::Bangumi
-                                    && l.reference.kind == Kind::Subject))
-                    })
-                    .collect();
-                if candidates.len() == 1 {
-                    candidates
-                        .into_iter()
-                        .map(|l| (l, previous.clone()))
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                }
-            })
-            .collect()
+        exact_episode_links_on_db(&self.db, media, provider)
     }
     /// Import only an account's positive evidence into an absent local record.
     /// An explicit local false (or any later revision) is never unioned away.

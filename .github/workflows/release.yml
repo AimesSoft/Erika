@@ -18,7 +18,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BERN_REV: 45cb21ae3a6d884df1959fcd124d03d118b621cf
+  BERN_REV: ad2a11ddacca3cdeeaac10016f3866105475782b
 
 jobs:
   # The browser half of playback, the same for every WebUI.
@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 90
     env:
       # liberika's checkout has no toolchain file of its own.
-      RUSTUP_TOOLCHAIN: "1.99.0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
       - uses: actions/checkout@v4
       # Checked first, so a tag without notes stops before the long builds.

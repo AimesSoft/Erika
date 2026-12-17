@@ -15,7 +15,7 @@
 播放全部交给自研内核 <a href="https://github.com/AimesSoft/liberika">liberika</a>，界面由 <a href="https://github.com/AimesSoft/Bern">Bern</a> 编译成每个平台自己的原生控件。</p>
 
 <p>
-<img alt="Rust" src="https://img.shields.io/badge/Rust-1.99-CE422B?style=for-the-badge&logo=rust&logoColor=white">
+<img alt="Rust" src="https://img.shields.io/badge/Rust-1.100-CE422B?style=for-the-badge&logo=rust&logoColor=white">
 <a href="https://github.com/AimesSoft/liberika"><img alt="Powered by liberika" src="https://img.shields.io/badge/Powered%20by-liberika-213A6B?style=for-the-badge"></a>
 <a href="https://github.com/AimesSoft/Bern"><img alt="Built with Bern" src="https://img.shields.io/badge/Built%20with-Bern-222222?style=for-the-badge"></a>
 </p>
@@ -266,7 +266,7 @@ Web 有两种形态：`web_app` 把引擎也编译进页面，纯静态部署；
 
 ## 从源码构建
 
-先装好 [Rust](https://rustup.rs/)，`rust-toolchain.toml` 固定了 Rust 1.99.0，第一次运行 Cargo 时会自动选择。然后装上 Bern 的构建工具 `bern`，版本和 Erika 用的 Bern 一致：
+先装好 [Rust](https://rustup.rs/)，`rust-toolchain.toml` 固定了 Rust 1.100.1，第一次运行 Cargo 时会自动选择。然后装上 Bern 的构建工具 `bern`，版本和 Erika 用的 Bern 一致：
 
 ```sh
 cargo install --locked --git https://github.com/AimesSoft/Bern --rev ccfe43fb53595252e34ed9e10e0ce95beaab1339 bern-cli

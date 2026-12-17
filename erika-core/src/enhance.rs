@@ -262,15 +262,65 @@ fn summarize_capabilities(caps: &KernelUpscalerCapabilities) -> String {
 impl ErikaEngine {
     pub(crate) fn init_enhancements(&mut self) {
         // Query the installed kernel directly (not `self.kernel()` which waits
-        // for the frontend's MediaHub attachment) so cold-start hardware
-        // probes populate Settings › Enhance before any video is opened.
+        // for the frontend's MediaHub attachment) so hardware probes populate
+        // Settings › Enhance before any video is opened.
         if let Some(kernel) = self.kernel.as_ref() {
             self.kernel_capabilities = kernel.upscaler_capabilities();
+            self.kernel_capabilities_probed = true;
+            self.kernel_capabilities_probing = false;
         }
         self.refresh_enhancements();
     }
 
+    pub(crate) fn ensure_enhancements_probed(&mut self) {
+        if self.kernel_capabilities_probed || self.kernel_capabilities_probing {
+            return;
+        }
+        let Some(kernel) = self.kernel.as_ref().map(std::sync::Arc::clone) else {
+            return;
+        };
+        if cfg!(target_arch = "wasm32") {
+            self.init_enhancements();
+            return;
+        }
+        self.kernel_capabilities_probing = true;
+        let inbox = std::sync::Arc::downgrade(&self.kernel_capabilities_inbox);
+        let wake = bern::wake::waker();
+        let spawned = std::thread::Builder::new()
+            .name("erika-upscaler-probe".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let caps = kernel.upscaler_capabilities();
+                if let Some(inbox) = inbox.upgrade() {
+                    *inbox
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(caps);
+                    if let Some(wake) = wake {
+                        wake.wake();
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.kernel_capabilities_probing = false;
+        }
+    }
+
+    pub(crate) fn take_probed_capabilities(&mut self) {
+        let probed = self
+            .kernel_capabilities_inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(caps) = probed {
+            self.kernel_capabilities_probing = false;
+            self.kernel_capabilities_probed = true;
+            self.update_kernel_capabilities(caps);
+        }
+    }
+
     pub(crate) fn update_kernel_capabilities(&mut self, caps: KernelUpscalerCapabilities) {
+        self.kernel_capabilities_probed = true;
+        self.kernel_capabilities_probing = false;
         if self.kernel_capabilities != caps {
             self.kernel_capabilities = caps;
             self.refresh_enhancements();
@@ -284,8 +334,8 @@ impl ErikaEngine {
         let plugin_upscalers = self.plugins_upscalers();
         let plugin_filters = self.plugins_filters();
         let picture_plugin_count = self.enabled_picture_plugin_count() as i64;
-        let kernel_known = self.kernel.is_some() || !caps.modes.is_empty();
-        let plugins_known = self.plugins.started;
+        let kernel_known = self.kernel_capabilities_probed || !caps.modes.is_empty();
+        let plugins_known = self.plugins.started && !self.plugins.scanning;
 
         let mut upscaler_entries: Vec<(String, String, String, String, bool)> = caps
             .modes

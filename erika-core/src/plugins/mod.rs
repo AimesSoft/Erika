@@ -33,7 +33,7 @@ use liberika_plugin::{Call, PlayerState, PlayerStatus};
 use pack::Pack;
 use runtime::{Purpose, Runtime};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -93,6 +93,276 @@ impl Saved {
 
 /// The plugins' part of the database's extensions.
 const EXTENSION: &str = "plugins";
+/// Cached lightweight plugin metadata (UI entries, block words, static
+/// extensions) persisted so cold start can project plugin capabilities without
+/// eagerly spawning a Boa JS context for every installed plugin.
+const CACHE_EXTENSION: &str = "plugins.cache.v1";
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Zero-Boa static capability hints scanned from `pack.json` and `main.js` on
+/// the background scan thread so even the very first cold boot (before
+/// `plugins.cache.v1` exists) knows which trigger wakes each plugin.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct StaticHints {
+    pub fingerprint: u64,
+    pub watched_button: bool,
+    pub hover_glow: bool,
+    pub quick_select: bool,
+    pub has_download_suggestions: bool,
+    pub has_resource_search: bool,
+    pub has_agent_tools: bool,
+    pub has_resolve_url: bool,
+    pub has_settings_ui: bool,
+}
+
+fn scan_static_hints(pack: &Pack, dir: &std::path::Path) -> StaticHints {
+    if pack.main.is_empty() {
+        return StaticHints::default();
+    }
+    let Ok(bytes) = std::fs::read(dir.join(&pack.main)) else {
+        return StaticHints::default();
+    };
+    let fingerprint = fnv1a64(&bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    let watched_button = pack.has("library.write")
+        && text.contains("episodeWatchedButton")
+        && !text.contains("episodeWatchedButton(false)");
+    let hover_glow = text.contains("hoverGlow") && !text.contains("hoverGlow(false)");
+    let quick_select = pack.has("library.read")
+        && text.contains("downloadQuickSelect")
+        && !text.contains("downloadQuickSelect(false)");
+    let has_download_suggestions = text.contains("pluginDownloadSuggestions");
+    let has_resource_search =
+        text.contains("resourceSearch") || text.contains("pluginSearchResources");
+    let has_agent_tools = text.contains("agentTools") || text.contains("pluginInvokeTool");
+    let has_resolve_url = pack.has("url.resolve") || text.contains("pluginResolveUrl");
+    let has_settings_ui = text.contains("pluginUIEntries")
+        && ((!text.contains("playerMenu") && !text.contains("danmakuMenu"))
+            || text.contains("textSetting"));
+    StaticHints {
+        fingerprint,
+        watched_button,
+        hover_glow,
+        quick_select,
+        has_download_suggestions,
+        has_resource_search,
+        has_agent_tools,
+        has_resolve_url,
+        has_settings_ui,
+    }
+}
+
+/// Persisted lightweight metadata snapshot for one JS plugin.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct CachedPluginMeta {
+    version: String,
+    fingerprint: u64,
+    entries: Vec<Value>,
+    block_words: Vec<String>,
+    extensions: Extensions,
+}
+
+impl CachedPluginMeta {
+    fn to_value(&self) -> Value {
+        let colors: Vec<Value> = self
+            .extensions
+            .colors
+            .iter()
+            .map(|(name, color)| json!({ "name": name, "color": color }))
+            .collect();
+        let resource_search = self.extensions.resource_search.as_ref().map(|p| {
+            let sources: Vec<Value> = p
+                .sources
+                .iter()
+                .map(|s| json!({ "id": s.id, "name": s.name }))
+                .collect();
+            json!({ "title": p.title, "sources": sources })
+        });
+        let agent_tools: Vec<Value> = self
+            .extensions
+            .agent_tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                })
+            })
+            .collect();
+        json!({
+            "version": self.version,
+            "fingerprint": self.fingerprint.to_string(),
+            "entries": self.entries,
+            "block_words": self.block_words,
+            "extensions": {
+                "speeds": self.extensions.speeds,
+                "colors": colors,
+                "hex_input": self.extensions.hex_input,
+                "watched_button": self.extensions.watched_button,
+                "hover_glow": self.extensions.hover_glow,
+                "quick_select": self.extensions.quick_select,
+                "opening": self.extensions.opening,
+                "strip": self.extensions.strip.as_ref().map(|c| overlays::color_name(c.clone())),
+                "density": self.extensions.density.as_ref().map(|c| overlays::color_name(c.clone())),
+                "resource_search": resource_search,
+                "agent_tools": agent_tools,
+            }
+        })
+    }
+
+    fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let version = obj.get("version")?.as_str()?.to_string();
+        let fingerprint = obj
+            .get("fingerprint")
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            })
+            .unwrap_or(0);
+        let entries = obj
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let block_words = strings(obj.get("block_words")).unwrap_or_default();
+        let mut extensions = Extensions::default();
+        if let Some(ext) = obj.get("extensions").and_then(Value::as_object) {
+            extensions.speeds = ext
+                .get("speeds")
+                .and_then(Value::as_array)
+                .map(|l| l.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
+            extensions.colors = ext
+                .get("colors")
+                .and_then(Value::as_array)
+                .map(|l| {
+                    l.iter()
+                        .filter_map(|c| {
+                            let color = text_of(c, "color");
+                            (!color.is_empty()).then(|| (text_of(c, "name"), color))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            extensions.hex_input = ext
+                .get("hex_input")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            extensions.watched_button = ext
+                .get("watched_button")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            extensions.hover_glow = ext
+                .get("hover_glow")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            extensions.quick_select = ext
+                .get("quick_select")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            extensions.opening = ext.get("opening").and_then(Value::as_f64).unwrap_or(0.0);
+            extensions.strip = ext
+                .get("strip")
+                .and_then(Value::as_str)
+                .and_then(overlays::color_named);
+            extensions.density = ext
+                .get("density")
+                .and_then(Value::as_str)
+                .and_then(overlays::color_named);
+            extensions.resource_search = ext
+                .get("resource_search")
+                .and_then(Value::as_object)
+                .map(|p| {
+                    let title = p
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let sources = p
+                        .get("sources")
+                        .and_then(Value::as_array)
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|s| {
+                                    let id = text_of(s, "id");
+                                    (!id.is_empty()).then(|| ResourceSearchSource {
+                                        name: text_of(s, "name"),
+                                        id,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    extensions::ResourceSearchProvider { title, sources }
+                });
+            extensions.agent_tools = ext
+                .get("agent_tools")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|t| {
+                            let name = text_of(t, "name");
+                            (!name.is_empty()).then(|| extensions::PluginAgentTool {
+                                name,
+                                description: text_of(t, "description"),
+                                parameters: t
+                                    .get("parameters")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        Some(CachedPluginMeta {
+            version,
+            fingerprint,
+            entries,
+            block_words,
+            extensions,
+        })
+    }
+}
+
+fn load_plugin_cache(db: &erika_store::Db) -> BTreeMap<String, CachedPluginMeta> {
+    let Some(text) = db.extension(CACHE_EXTENSION) else {
+        return BTreeMap::new();
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (id, value) in map {
+        if let Some(meta) = CachedPluginMeta::from_value(&value) {
+            out.insert(id, meta);
+        }
+    }
+    out
+}
+
+fn save_plugin_cache(db: &erika_store::Db, cache: &BTreeMap<String, CachedPluginMeta>) {
+    if cache.is_empty() {
+        db.set_extension(CACHE_EXTENSION, None);
+        return;
+    }
+    let mut map = Map::new();
+    for (id, meta) in cache {
+        map.insert(id.clone(), meta.to_value());
+    }
+    db.set_extension(CACHE_EXTENSION, Some(&Value::Object(map).to_string()));
+}
 
 /// How much of a video's opening `extend.openingProfile` measures when the
 /// plugin does not say.
@@ -148,11 +418,59 @@ struct Installed {
     /// Content-addressed local icon URL, refreshed on load and update so
     /// native image caches never hold onto a replaced icon.
     image: Option<MediaSource>,
+    /// Static capability hints scanned without starting Boa.
+    hints: StaticHints,
     /// `pluginUIEntries` and `pluginBlockWords` as the script left them.
     entries: Vec<Value>,
     block_words: Vec<String>,
     loaded: bool,
     error: String,
+}
+
+impl Installed {
+    /// Plugins with host-level background capabilities that must run before any
+    /// playback, download, search, or settings interaction.
+    fn is_eager_host(&self, has_valid_cache: bool) -> bool {
+        if self.pack.main.is_empty() {
+            return false;
+        }
+        self.pack.has("system.override")
+            || self.pack.has("library.sources")
+            || self.pack.has("agent.peers")
+            || self.pack.has("cli")
+            || (!has_valid_cache
+                && (self.hints.has_resource_search || self.hints.has_agent_tools))
+    }
+
+    /// Plugins that extend playback, danmaku, or player overlays and can stay
+    /// dormant until a video starts playing.
+    pub(super) fn is_playback_plugin(&self) -> bool {
+        !self.pack.main.is_empty()
+            && (self.pack.has("danmaku.modify")
+                || self.pack.has("player.control")
+                || self.pack.has("player.overlay")
+                || matches!(self.pack.category, PluginCategory::Danmaku))
+    }
+
+    /// Playback-only plugins whose Boa JS context can be safely recycled when
+    /// the player closes and re-created lazily on the next video.
+    fn is_playback_only(&self) -> bool {
+        self.is_playback_plugin()
+            && !self.pack.has("system.override")
+            && !self.pack.has("library.sources")
+            && !self.pack.has("agent.peers")
+            && !self.pack.has("cli")
+            && !self.pack.has("url.resolve")
+            && !self.hints.has_download_suggestions
+            && !self.hints.has_resource_search
+            && !self.hints.has_agent_tools
+    }
+
+    pub(super) fn wants_download_suggestions(&self) -> bool {
+        !self.pack.main.is_empty()
+            && (self.hints.has_download_suggestions
+                || (self.pack.has("library.read") && self.hints.quick_select))
+    }
 }
 
 fn installed_icon(pack: &Pack, dir: &std::path::Path) -> Option<MediaSource> {
@@ -162,8 +480,29 @@ fn installed_icon(pack: &Pack, dir: &std::path::Path) -> Option<MediaSource> {
         .map(MediaSource::new)
 }
 
+fn start_runtime_blocking(
+    pack: &Pack,
+    dir: &std::path::Path,
+    snapshot: &Value,
+) -> Result<Runtime, String> {
+    let script = std::fs::read_to_string(dir.join(&pack.main))
+        .map_err(|error| format!("读不到 {}：{error}", pack.main))?;
+    let requires: Vec<String> = if pack.has("script.external") {
+        (0..pack.requires.len())
+            .filter_map(|index| {
+                std::fs::read_to_string(dir.join(format!("requires/{index}.js"))).ok()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Runtime::start(pack, &script, &requires, snapshot)
+}
+
 /// Work done on other threads.
 enum Done {
+    Scanned(Vec<(Pack, PathBuf, Option<MediaSource>, StaticHints)>),
+    RuntimeStarted(String, Result<Runtime, String>),
     Market(Vec<store::Listing>, Vec<String>),
     Installed(String, Result<Pack, String>),
     Fetched(String, u64, u64, Result<Value, String>),
@@ -219,9 +558,25 @@ pub(crate) struct Plugins {
     error: String,
     busy: Vec<String>,
     pub(crate) started: bool,
+    /// True while the initial installed-plugin directory scan runs off-thread.
+    pub(crate) scanning: bool,
+    /// True once the plugin market has been requested (on Plugins page visit or refresh).
+    market_loaded: bool,
     /// Enabled plugins whose context could not start yet, as before the
     /// system's JavaScript host runs.
     waiting: Vec<String>,
+    /// Plugin IDs currently initializing their JS runtime on the startup worker.
+    starting_runtimes: HashSet<String>,
+    /// Number of plugin runtime initializations currently in flight on the worker.
+    starting_in_flight: usize,
+    /// Persisted metadata cache for lazy-started plugins (`plugins.cache.v1`).
+    cache: BTreeMap<String, CachedPluginMeta>,
+    /// Settings actions clicked while a dormant plugin's JS runtime is booting.
+    pending_actions: Vec<(String, String)>,
+    /// Download folder suggestion query waiting for dormant plugins to boot.
+    pending_suggest: Option<(u64, String, HashSet<String>)>,
+    /// `match_revision` for which `profile_opening()` was already triggered.
+    opening_profiled_revision: u64,
     /// What `danmaku.addFilter` added.
     filters: Vec<String>,
     /// The plugin whose settings are open.
@@ -271,7 +626,15 @@ impl Default for Plugins {
             error: String::new(),
             busy: Vec::new(),
             started: false,
+            scanning: false,
+            market_loaded: false,
             waiting: Vec::new(),
+            starting_runtimes: HashSet::new(),
+            starting_in_flight: 0,
+            cache: BTreeMap::new(),
+            pending_actions: Vec::new(),
+            pending_suggest: None,
+            opening_profiled_revision: 0,
             filters: Vec::new(),
             open: None,
             later: HashMap::new(),
@@ -335,12 +698,22 @@ impl Plugins {
         self.saved.enabled.iter().any(|enabled| enabled == id)
     }
 
-    /// The block-list entries of every running plugin, and what plugins
-    /// added since.
+    pub(super) fn is_enabled_active(&self, id: &str) -> bool {
+        self.enabled(id)
+            && self
+                .find(id)
+                .is_some_and(|plugin| plugin.pack.unsupported().is_empty())
+    }
+
+    /// The block-list entries of every enabled plugin (live or cached), and
+    /// what plugins added since.
     pub(crate) fn block_words(&self) -> Vec<String> {
         self.installed
             .iter()
-            .filter(|plugin| plugin.loaded && self.runtimes.contains_key(&plugin.pack.id))
+            .filter(|plugin| {
+                self.enabled(&plugin.pack.id)
+                    && (plugin.loaded || !plugin.block_words.is_empty())
+            })
             .flat_map(|plugin| plugin.block_words.iter().cloned())
             .chain(self.filters.iter().cloned())
             .collect()
@@ -878,37 +1251,28 @@ impl ErikaEngine {
         Some((entry.name.clone(), bytes))
     }
 
-    /// Read what is installed and start the enabled ones; read the market.
+    /// Kick off non-blocking installed-plugin discovery; the market list is
+    /// deferred until the user visits Settings › Plugins or taps Refresh.
     fn start_plugins(&mut self) {
         self.plugins.started = true;
+        self.plugins.scanning = true;
         self.plugins.saved = Saved::load(&self.db);
+        self.plugins.cache = load_plugin_cache(&self.db);
         let running = self.state.features.plugins;
         if running && self.plugins.saved.downloader {
             self.unlock_downloader(true);
         }
-        self.plugins.installed = store::installed()
-            .into_iter()
-            .map(|(pack, dir)| {
-                let image = installed_icon(&pack, &dir);
-                Installed {
-                    pack,
-                    dir,
-                    image,
-                    entries: Vec::new(),
-                    block_words: Vec::new(),
-                    loaded: false,
-                    error: String::new(),
-                }
-            })
-            .collect();
-        self.plugins.waiting = self
-            .plugins
-            .installed
-            .iter()
-            .map(|plugin| plugin.pack.id.clone())
-            .filter(|id| running && self.plugins.enabled(id))
-            .collect();
-        self.refresh_market();
+        in_background(&self.plugins.inbox, || {
+            let scanned = store::installed()
+                .into_iter()
+                .map(|(pack, dir)| {
+                    let image = installed_icon(&pack, &dir);
+                    let hints = scan_static_hints(&pack, &dir);
+                    (pack, dir, image, hints)
+                })
+                .collect();
+            vec![Done::Scanned(scanned)]
+        });
         // `--load-js <file>` or `--load-js=<file>`: install and turn on a
         // script, as NipaPlay's desktop builds do, for trying one out.
         for script in load_js_arguments(std::env::args()) {
@@ -919,10 +1283,19 @@ impl ErikaEngine {
         self.apply_filter();
     }
 
+    pub(crate) fn ensure_plugins_market(&mut self) {
+        if self.plugins.market_loaded || self.plugins.loading {
+            return;
+        }
+        self.refresh_market();
+        self.show_plugins();
+    }
+
     fn refresh_market(&mut self) {
         if self.plugins.loading {
             return;
         }
+        self.plugins.market_loaded = true;
         self.plugins.loading = true;
         self.plugins.error.clear();
         in_background(&self.plugins.inbox, || {
@@ -947,6 +1320,60 @@ impl ErikaEngine {
         );
         for done in done {
             match done {
+                Done::Scanned(items) => {
+                    self.plugins.scanning = false;
+                    let running = self.state.features.plugins;
+                    for (pack, dir, image, hints) in items {
+                        let id = pack.id.clone();
+                        if self.plugins.find(&id).is_some() {
+                            continue;
+                        }
+                        self.plugins.installed.push(Installed {
+                            pack,
+                            dir,
+                            image,
+                            hints,
+                            entries: Vec::new(),
+                            block_words: Vec::new(),
+                            loaded: false,
+                            error: String::new(),
+                        });
+                        if running && self.plugins.enabled(&id) {
+                            self.activate_scanned_plugin(&id);
+                        }
+                    }
+                    self.plugins.installed.sort_by(|a, b| {
+                        a.pack
+                            .priority
+                            .cmp(&b.pack.priority)
+                            .then(a.pack.id.cmp(&b.pack.id))
+                    });
+                    self.apply_extensions();
+                    self.refresh_enhancements();
+                    self.apply_enhancement();
+                    self.apply_filter();
+                }
+                Done::RuntimeStarted(id, result) => {
+                    self.plugins.starting_runtimes.remove(&id);
+                    self.plugins.starting_in_flight =
+                        self.plugins.starting_in_flight.saturating_sub(1);
+                    let still_active = self.state.features.plugins
+                        && self.plugins.enabled(&id)
+                        && self.plugins.find(&id).is_some();
+                    if still_active {
+                        match result {
+                            Ok(runtime) => {
+                                self.plugins.runtimes.insert(id, runtime);
+                            }
+                            Err(error) if error.contains("not running") => {
+                                if !self.plugins.waiting.contains(&id) {
+                                    self.plugins.waiting.push(id);
+                                }
+                            }
+                            Err(error) => self.plugin_failed(&id, error),
+                        }
+                    }
+                }
                 Done::Market(listings, errors) => {
                     self.plugins.loading = false;
                     self.plugins.listings = listings;
@@ -992,26 +1419,248 @@ impl ErikaEngine {
                 }
             }
         }
-        let waiting = std::mem::take(&mut self.plugins.waiting);
-        for id in waiting {
-            self.start_runtime(&id);
-        }
+        self.pump_plugin_starts();
         self.poll_plugins();
         self.drive_source_metadata();
         self.show_plugins();
     }
 
-    /// Start `id`'s context; it waits when the JavaScript host does not run
-    /// yet.
-    fn start_runtime(&mut self, id: &str) {
+    /// Hydrate an enabled plugin discovered on cold start without eagerly
+    /// booting a Boa JS context unless host-level background work requires it.
+    fn activate_scanned_plugin(&mut self, id: &str) {
         let Some(plugin) = self.plugins.find(id) else {
             return;
         };
         if !plugin.pack.unsupported().is_empty() {
             return;
         }
-        let pack = plugin.pack.clone();
-        if pack.main.is_empty() {
+        if plugin.pack.main.is_empty() {
+            if let Some(plugin) = self.plugins.find_mut(id) {
+                plugin.loaded = true;
+                plugin.error.clear();
+            }
+            return;
+        }
+        let version = plugin.pack.version.clone();
+        let fingerprint = plugin.hints.fingerprint;
+        let cached = self
+            .plugins
+            .cache
+            .get(id)
+            .filter(|meta| meta.version == version && meta.fingerprint == fingerprint)
+            .cloned();
+        let has_valid_cache = cached.is_some();
+        if let Some(meta) = cached {
+            if let Some(plugin) = self.plugins.find_mut(id) {
+                plugin.entries = meta.entries;
+                plugin.block_words = meta.block_words;
+            }
+            self.plugins.extensions.insert(id.to_string(), meta.extensions);
+        } else {
+            let hints = plugin.hints.clone();
+            let mut ext = Extensions::default();
+            ext.watched_button = hints.watched_button;
+            ext.hover_glow = hints.hover_glow;
+            ext.quick_select = hints.quick_select;
+            if ext != Extensions::default() {
+                self.plugins.extensions.insert(id.to_string(), ext);
+            }
+        }
+        let should_boot = self.plugins.find(id).is_some_and(|p| {
+            p.is_eager_host(has_valid_cache)
+                || (self.state.video && p.is_playback_plugin())
+                || self.plugins.open.as_deref() == Some(id)
+        });
+        if should_boot
+            && !self.plugins.runtimes.contains_key(id)
+            && !self.plugins.starting_runtimes.contains(id)
+            && !self.plugins.waiting.iter().any(|w| w == id)
+        {
+            self.plugins.waiting.push(id.to_string());
+        }
+    }
+
+    /// Persist a plugin's lightweight UI/extension metadata to `plugins.cache.v1`
+    /// so subsequent cold starts can project its controls with zero Boa VMs.
+    fn update_plugin_cache(&mut self, id: &str) {
+        let Some(plugin) = self.plugins.find(id) else {
+            return;
+        };
+        if plugin.pack.main.is_empty() || !plugin.loaded {
+            return;
+        }
+        let meta = CachedPluginMeta {
+            version: plugin.pack.version.clone(),
+            fingerprint: plugin.hints.fingerprint,
+            entries: plugin.entries.clone(),
+            block_words: plugin.block_words.clone(),
+            extensions: self.plugins.extensions.get(id).cloned().unwrap_or_default(),
+        };
+        if self.plugins.cache.get(id) != Some(&meta) {
+            self.plugins.cache.insert(id.to_string(), meta);
+            save_plugin_cache(&self.db, &self.plugins.cache);
+        }
+    }
+
+    /// Lazily start enabled playback/danmaku/overlay JS plugins when video
+    /// playback or danmaku loading begins.
+    pub(crate) fn ensure_playback_plugins(&mut self) {
+        if !self.state.features.plugins {
+            return;
+        }
+        let ids: Vec<String> = self
+            .plugins
+            .installed
+            .iter()
+            .filter(|plugin| {
+                self.plugins.enabled(&plugin.pack.id)
+                    && plugin.pack.unsupported().is_empty()
+                    && plugin.is_playback_plugin()
+                    && !self.plugins.runtimes.contains_key(&plugin.pack.id)
+                    && !self.plugins.starting_runtimes.contains(&plugin.pack.id)
+                    && !self.plugins.waiting.iter().any(|w| w == &plugin.pack.id)
+            })
+            .map(|plugin| plugin.pack.id.clone())
+            .collect();
+        for id in ids {
+            self.plugins.waiting.push(id);
+        }
+        self.pump_plugin_starts();
+    }
+
+    /// Release Boa JS contexts for playback-only plugins when playback closes,
+    /// keeping their cached UI/metadata intact so they restart cleanly next play.
+    pub(crate) fn recycle_playback_plugins(&mut self) {
+        let pending_waiting: Vec<String> = self
+            .plugins
+            .waiting
+            .iter()
+            .filter(|id| {
+                self.plugins.find(id).is_some_and(|p| p.is_playback_only())
+                    && self.plugins.open.as_deref() != Some(id.as_str())
+                    && !self.plugins.pending_actions.iter().any(|(pid, _)| pid == *id)
+            })
+            .cloned()
+            .collect();
+        if !pending_waiting.is_empty() {
+            self.plugins
+                .waiting
+                .retain(|id| !pending_waiting.contains(id));
+        }
+        let ids: Vec<String> = self
+            .plugins
+            .installed
+            .iter()
+            .filter(|plugin| {
+                let id = plugin.pack.id.as_str();
+                plugin.is_playback_only()
+                    && self.plugins.runtimes.contains_key(id)
+                    && self.plugins.open.as_deref() != Some(id)
+                    && !self.process_running(id)
+                    && !self.plugins.tool_calls.values().any(|t| t.plugin_id == id)
+                    && !self
+                        .plugins
+                        .active_resource_search
+                        .as_ref()
+                        .is_some_and(|s| s.pending_plugins.iter().any(|p| p == id))
+                    && !self
+                        .plugins
+                        .resolution
+                        .as_ref()
+                        .is_some_and(|r| r.plugin == id)
+                    && !self.plugins.pending_actions.iter().any(|(pid, _)| pid == id)
+            })
+            .map(|plugin| plugin.pack.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.update_plugin_cache(&id);
+            if let Some(mut runtime) = self.plugins.runtimes.remove(&id) {
+                runtime.invoke("onDestroy", None, &Value::Null, 0, Purpose::Event);
+            }
+            if let Some(plugin) = self.plugins.find_mut(&id) {
+                plugin.loaded = false;
+            }
+        }
+        self.show_plugin_menu();
+    }
+
+    /// Synchronously ensure a single enabled plugin's Boa context is started
+    /// and finished loading (used only on rare synchronous hooks like URL
+    /// link resolution).
+    pub(super) fn ensure_runtime_sync(&mut self, id: &str) -> bool {
+        if !self.state.features.plugins || !self.plugins.enabled(id) {
+            return false;
+        }
+        if self.plugins.runtimes.contains_key(id)
+            && self.plugins.find(id).is_some_and(|p| p.loaded)
+        {
+            return true;
+        }
+        let (pack, dir) = {
+            let Some(plugin) = self.plugins.find(id) else {
+                return false;
+            };
+            if !plugin.pack.unsupported().is_empty() || plugin.pack.main.is_empty() {
+                return false;
+            }
+            (plugin.pack.clone(), plugin.dir.clone())
+        };
+        if !self.plugins.runtimes.contains_key(id)
+            && !self.plugins.starting_runtimes.contains(id)
+        {
+            self.plugins.waiting.retain(|w| w != id);
+            let snapshot = self.plugin_snapshot(id);
+            match start_runtime_blocking(&pack, &dir, &snapshot) {
+                Ok(runtime) => {
+                    self.plugins.runtimes.insert(id.to_string(), runtime);
+                }
+                Err(error) => {
+                    self.plugin_failed(id, error);
+                    return false;
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.plugins_wake();
+            self.plugins.find(id).is_some_and(|p| p.loaded)
+                && self.plugins.runtimes.contains_key(id)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                self.plugins_wake();
+                if self.plugins.find(id).is_some_and(|p| p.loaded)
+                    && self.plugins.runtimes.contains_key(id)
+                {
+                    return true;
+                }
+                if self.plugins.find(id).is_some_and(|p| !p.error.is_empty()) {
+                    return false;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Queue `id`'s context for startup; declarative shader packs activate
+    /// immediately and JavaScript plugins initialize sequentially off-thread so
+    /// `engine.wake()` never blocks on script I/O or JS context creation.
+    pub(super) fn start_runtime(&mut self, id: &str) {
+        let Some(plugin) = self.plugins.find(id) else {
+            return;
+        };
+        if !plugin.pack.unsupported().is_empty() {
+            return;
+        }
+        if plugin.pack.main.is_empty() {
             // Pure declarative shader plugins need no JavaScript runtime.
             if let Some(plugin) = self.plugins.find_mut(id) {
                 plugin.loaded = true;
@@ -1022,31 +1671,102 @@ impl ErikaEngine {
             self.apply_filter();
             return;
         }
-        let script = match std::fs::read_to_string(plugin.dir.join(&pack.main)) {
-            Ok(script) => script,
-            Err(error) => {
-                self.plugin_failed(id, format!("读不到 {}：{error}", pack.main));
-                return;
+        if self.plugins.runtimes.contains_key(id)
+            || self.plugins.starting_runtimes.contains(id)
+            || self.plugins.waiting.iter().any(|w| w == id)
+        {
+            return;
+        }
+        self.plugins.waiting.push(id.to_string());
+        self.pump_plugin_starts();
+    }
+
+    /// Drain queued JS plugin starts onto a single background worker thread.
+    fn pump_plugin_starts(&mut self) {
+        if self.plugins.waiting.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.plugins.waiting);
+        let mut js_batch: Vec<(String, Pack, PathBuf, Value)> = Vec::new();
+        for id in queued {
+            let Some(plugin) = self.plugins.find(&id) else {
+                continue;
+            };
+            if !plugin.pack.unsupported().is_empty() {
+                continue;
             }
-        };
-        let requires: Vec<String> = if pack.has("script.external") {
-            (0..pack.requires.len())
-                .filter_map(|index| {
-                    std::fs::read_to_string(plugin.dir.join(format!("requires/{index}.js"))).ok()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let snapshot = self.plugin_snapshot(id);
-        match Runtime::start(&pack, &script, &requires, &snapshot) {
-            Ok(runtime) => {
-                self.plugins.runtimes.insert(id.to_string(), runtime);
+            if plugin.pack.main.is_empty() {
+                if let Some(plugin) = self.plugins.find_mut(&id) {
+                    plugin.loaded = true;
+                    plugin.error.clear();
+                }
+                self.refresh_enhancements();
+                self.apply_enhancement();
+                self.apply_filter();
+                continue;
             }
-            Err(error) if error.contains("not running") => {
-                self.plugins.waiting.push(id.to_string());
+            if self.plugins.runtimes.contains_key(&id)
+                || self.plugins.starting_runtimes.contains(&id)
+            {
+                continue;
             }
-            Err(error) => self.plugin_failed(id, error),
+            if cfg!(target_arch = "wasm32") {
+                let pack = plugin.pack.clone();
+                let dir = plugin.dir.clone();
+                let snapshot = self.plugin_snapshot(&id);
+                match start_runtime_blocking(&pack, &dir, &snapshot) {
+                    Ok(runtime) => {
+                        self.plugins.runtimes.insert(id, runtime);
+                    }
+                    Err(error) if error.contains("not running") => {
+                        self.plugins.waiting.push(id);
+                    }
+                    Err(error) => self.plugin_failed(&id, error),
+                }
+                continue;
+            }
+            if self.plugins.starting_in_flight > 0 {
+                self.plugins.waiting.push(id);
+                continue;
+            }
+            let pack = plugin.pack.clone();
+            let dir = plugin.dir.clone();
+            let snapshot = self.plugin_snapshot(&id);
+            js_batch.push((id, pack, dir, snapshot));
+        }
+        if js_batch.is_empty() {
+            return;
+        }
+        self.plugins.starting_in_flight += js_batch.len();
+        for (id, ..) in &js_batch {
+            self.plugins.starting_runtimes.insert(id.clone());
+        }
+        let inbox = Arc::downgrade(&self.plugins.inbox);
+        let waker = bern::wake::waker();
+        let batch_len = js_batch.len();
+        let spawned = std::thread::Builder::new()
+            .name("erika-plugins-init".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                for (id, pack, dir, snapshot) in js_batch {
+                    let result = start_runtime_blocking(&pack, &dir, &snapshot);
+                    if let Some(inbox) = inbox.upgrade() {
+                        inbox
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(Done::RuntimeStarted(id, result));
+                        if let Some(waker) = &waker {
+                            waker.wake();
+                        }
+                    } else {
+                        return;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.plugins.starting_in_flight =
+                self.plugins.starting_in_flight.saturating_sub(batch_len);
+            self.plugins.starting_runtimes.clear();
         }
     }
 
@@ -1088,6 +1808,11 @@ impl ErikaEngine {
             plugin.block_words.clear();
         }
         self.plugins.waiting.retain(|waiting| waiting != id);
+        self.plugins.starting_runtimes.remove(id);
+        self.plugins.pending_actions.retain(|(pid, _)| pid != id);
+        if let Some((_, _, waiting)) = self.plugins.pending_suggest.as_mut() {
+            waiting.remove(id);
+        }
         self.show_plugin_menu();
     }
 
@@ -1095,8 +1820,13 @@ impl ErikaEngine {
         eprintln!("erika: plugin {id}: {error}");
         if let Some(plugin) = self.plugins.find_mut(id) {
             plugin.loaded = false;
-            plugin.error = error;
+            plugin.error = error.clone();
         }
+        self.plugins.pending_actions.retain(|(pid, _)| pid != id);
+        if let Some((_, _, waiting)) = self.plugins.pending_suggest.as_mut() {
+            waiting.remove(id);
+        }
+        self.resource_search_plugin_failed(id, &error);
     }
 
     /// What a plugin may read, as its context sees it.
@@ -1337,6 +2067,65 @@ impl ErikaEngine {
                 .cloned()
                 .unwrap_or_default();
             self.apply_plugin_call(id, name, &args);
+        }
+        if purpose == Purpose::Load && error.is_none() {
+            self.update_plugin_cache(id);
+            let queued_actions: Vec<String> = {
+                let mut matched = Vec::new();
+                self.plugins.pending_actions.retain(|(pid, entry)| {
+                    if pid == id {
+                        matched.push(entry.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                matched
+            };
+            for entry in queued_actions {
+                self.invoke_action(id, &entry);
+            }
+            let queued_suggest = if let Some((tag, name, waiting)) =
+                self.plugins.pending_suggest.as_mut()
+            {
+                if *tag == self.plugins.suggesting && waiting.remove(id) {
+                    let result = Some((*tag, name.clone()));
+                    if waiting.is_empty() {
+                        self.plugins.pending_suggest = None;
+                    }
+                    result
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((tag, name)) = queued_suggest {
+                let torrent = json!({ "name": name });
+                let snapshot = self.plugin_snapshot(id);
+                self.plugins.invoke(
+                    id,
+                    "downloadSuggestions",
+                    Some(&torrent),
+                    &snapshot,
+                    tag,
+                    Purpose::Suggest(tag),
+                );
+            }
+            self.resource_search_plugin_loaded(id);
+            if self.state.video {
+                let media = self.plugin_media();
+                self.plugin_event_to(id, "videoLoaded", media);
+                if self
+                    .plugins
+                    .extensions
+                    .get(id)
+                    .is_some_and(|ext| ext.opening > 0.0)
+                    && self.plugins.opening_profiled_revision != self.match_revision
+                {
+                    self.profile_opening();
+                }
+            }
         }
         let pending = reply.get("pending").and_then(Value::as_bool) == Some(true);
         if pending && let Some(runtime) = self.plugins.runtimes.get_mut(id) {
@@ -1648,11 +2437,12 @@ impl ErikaEngine {
         for id in ids {
             self.stop_runtime(&id);
         }
+        self.plugins.extensions.clear();
         self.plugins.saved = saved;
         self.unlock_downloader(self.plugins.saved.downloader);
         for id in self.plugins.saved.enabled.clone() {
             if self.plugins.find(&id).is_some() {
-                self.start_runtime(&id);
+                self.activate_scanned_plugin(&id);
             } else if self
                 .plugins
                 .listings
@@ -1662,6 +2452,8 @@ impl ErikaEngine {
                 let _ = self.install_plugin_command(id);
             }
         }
+        self.pump_plugin_starts();
+        self.apply_extensions();
         self.rerun_plugin_danmaku();
         self.refresh_enhancements();
         self.apply_enhancement();
@@ -1681,19 +2473,30 @@ impl ErikaEngine {
                 self.unlock_downloader(true);
             }
             for id in self.plugins.saved.enabled.clone() {
-                self.start_runtime(&id);
+                self.activate_scanned_plugin(&id);
             }
+            self.pump_plugin_starts();
+            self.apply_extensions();
         } else {
+            self.plugins.waiting.clear();
+            self.plugins.starting_runtimes.clear();
+            self.plugins.pending_actions.clear();
+            self.plugins.pending_suggest = None;
             let ids: Vec<String> = self.plugins.runtimes.keys().cloned().collect();
             for id in ids {
                 self.stop_runtime(&id);
             }
+            self.plugins.extensions.clear();
             for plugin in &mut self.plugins.installed {
                 if plugin.pack.main.is_empty() {
                     plugin.loaded = false;
+                } else {
+                    plugin.entries.clear();
+                    plugin.block_words.clear();
                 }
             }
             self.plugins.waiting.clear();
+            self.apply_extensions();
             if self.plugins.saved.downloader {
                 self.unlock_downloader(false);
             }
@@ -1728,6 +2531,7 @@ impl ErikaEngine {
         let Some(url) = self.source.as_ref().map(|source| source.url.clone()) else {
             return;
         };
+        self.plugins.opening_profiled_revision = self.match_revision;
         #[cfg(liberika_kernel)]
         let revision = self.match_revision;
         #[cfg(liberika_kernel)]
@@ -1750,24 +2554,27 @@ impl ErikaEngine {
         })
     }
 
+    fn plugin_event_to(&mut self, id: &str, name: &str, mut data: Value) {
+        let snapshot = self.plugin_snapshot(id);
+        // Reuse the permission-filtered snapshot: the event and getMediaContext
+        // must not observe different catalogue commits or leak it without read access.
+        if matches!(
+            name,
+            "videoLoaded" | "play" | "pause" | "seek" | "mediaChanged"
+        ) {
+            catalog::attach_context(&mut data, &snapshot);
+        }
+        let event = json!({ "name": name, "data": data });
+        if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+            runtime.invoke("onEvent", Some(&event), &snapshot, 0, Purpose::Event);
+        }
+    }
+
     /// Send what happened to every running plugin: `pluginOnEvent`.
     pub(crate) fn plugin_event(&mut self, name: &str, data: Value) {
         let ids: Vec<String> = self.plugins.runtimes.keys().cloned().collect();
         for id in ids {
-            let snapshot = self.plugin_snapshot(&id);
-            // Reuse the permission-filtered snapshot: the event and getMediaContext
-            // must not observe different catalogue commits or leak it without read access.
-            let mut data = data.clone();
-            if matches!(
-                name,
-                "videoLoaded" | "play" | "pause" | "seek" | "mediaChanged"
-            ) {
-                catalog::attach_context(&mut data, &snapshot);
-            }
-            let event = json!({ "name": name, "data": data });
-            if let Some(runtime) = self.plugins.runtimes.get_mut(&id) {
-                runtime.invoke("onEvent", Some(&event), &snapshot, 0, Purpose::Event);
-            }
+            self.plugin_event_to(&id, name, data.clone());
         }
     }
 
@@ -1922,11 +2729,13 @@ impl ErikaEngine {
             .map(|folder| folder.join(&id))
             .unwrap_or_default();
         let image = installed_icon(&pack, &dir);
+        let hints = scan_static_hints(&pack, &dir);
         self.plugins.installed.retain(|plugin| plugin.pack.id != id);
         self.plugins.installed.push(Installed {
             pack,
             dir,
             image,
+            hints,
             entries: Vec::new(),
             block_words: Vec::new(),
             loaded: false,
@@ -2062,8 +2871,13 @@ impl ErikaEngine {
                 .map(|plugin| plugin.error.clone())
                 .unwrap_or_default(),
             // What goes in the danmaku menu is not on the plugin's page.
-            has_settings: installed
-                .is_some_and(|plugin| plugin.entries.iter().any(|entry| !overlays::in_menu(entry))),
+            has_settings: installed.is_some_and(|plugin| {
+                plugin.entries.iter().any(|entry| !overlays::in_menu(entry))
+                    || (plugin.entries.is_empty()
+                        && !plugin.loaded
+                        && self.plugins.enabled(&plugin.pack.id)
+                        && plugin.hints.has_settings_ui)
+            }),
             nipaplay: pack.nipaplay,
         }
     }
@@ -2137,20 +2951,29 @@ impl ErikaEngine {
     }
 
     fn invoke_action(&mut self, id: &str, entry: &str) {
-        let snapshot = self.plugin_snapshot(id);
-        if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
-            runtime.invoke(
-                "handleAction",
-                Some(&json!(entry)),
-                &snapshot,
-                0,
-                Purpose::Action(entry.to_string()),
-            );
+        if self.plugins.runtimes.contains_key(id)
+            && self.plugins.find(id).is_some_and(|p| p.loaded)
+        {
+            let snapshot = self.plugin_snapshot(id);
+            if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+                runtime.invoke(
+                    "handleAction",
+                    Some(&json!(entry)),
+                    &snapshot,
+                    0,
+                    Purpose::Action(entry.to_string()),
+                );
+            }
+            // Polled once now, the evaluation wakes the engine when it finishes;
+            // a command alone wakes nothing, and the answer would wait for
+            // whatever woke the engine next.
+            self.plugins_wake();
+        } else if self.state.features.plugins && self.plugins.enabled(id) {
+            self.plugins
+                .pending_actions
+                .push((id.to_string(), entry.to_string()));
+            self.start_runtime(id);
         }
-        // Polled once now, the evaluation wakes the engine when it finishes;
-        // a command alone wakes nothing, and the answer would wait for
-        // whatever woke the engine next.
-        self.plugins_wake();
     }
 
     // ---- Commands ----
@@ -2291,6 +3114,9 @@ impl ErikaEngine {
         saved.switches.remove(&id);
         saved.storage.remove(&id);
         saved.save(&self.db);
+        if self.plugins.cache.remove(&id).is_some() {
+            save_plugin_cache(&self.db, &self.plugins.cache);
+        }
         if self.plugins.open.as_deref() == Some(id.as_str()) {
             self.plugins.open = None;
         }
@@ -2351,8 +3177,14 @@ impl ErikaEngine {
                 format!("没有安装插件 {id}"),
             ));
         }
-        self.plugins.open = Some(id);
+        self.plugins.open = Some(id.clone());
         self.state.plugin_panel.has_message = false;
+        if self.state.features.plugins
+            && self.plugins.enabled(&id)
+            && !self.plugins.runtimes.contains_key(&id)
+        {
+            self.start_runtime(&id);
+        }
         self.show_plugins();
         Ok(())
     }

@@ -1,6 +1,8 @@
 //! Page projections use catalogue identities; service IDs are only source evidence.
 use bern::{CommandError, date::CalendarDate, media::MediaSource};
-use erika_anime_protocol::anime::{self, EpisodeNote, EpisodeTitle, Show, WatchStatus, Watching};
+use erika_anime_protocol::anime::{
+    self, EpisodeCaption, EpisodeNote, EpisodeTitle, Show, WatchStatus, Watching,
+};
 use erika_catalog::{Kind, MediaId, MediaNode};
 use erika_store::{
     Db,
@@ -135,6 +137,90 @@ pub(super) fn summary(
     tmdb.or(bgm).or(ddp).or(orig_root).unwrap_or_default()
 }
 
+/// Normalize legacy persisted TMDB backdrop URLs (`/t/p/w1920/`, `/t/p/w1280/`,
+/// `/t/p/original/`, and their proxy equivalents) down to `w780` when projecting
+/// the dimmed detail-page backdrop to the UI.
+pub(super) fn normalize_backdrop_url(url: String) -> String {
+    if url.is_empty() || url.ends_with(".svg") {
+        return url;
+    }
+    for prefix in ["/t/p/", "/erika/img/tmdb/"] {
+        for size in ["w1920/", "w1280/", "original/"] {
+            let needle = format!("{prefix}{size}");
+            if let Some(pos) = url.find(&needle) {
+                let mut out = String::with_capacity(url.len());
+                out.push_str(&url[..pos]);
+                out.push_str(prefix);
+                out.push_str("w780/");
+                out.push_str(&url[pos + needle.len()..]);
+                return out;
+            }
+        }
+    }
+    url
+}
+
+pub(super) fn normalize_backdrop_source(source: &mut MediaSource) {
+    if !source.url.is_empty() {
+        let normalized = normalize_backdrop_url(std::mem::take(&mut source.url));
+        source.url = normalized;
+    }
+}
+
+pub(super) fn episode_caption(note: &EpisodeNote, watched: bool) -> EpisodeCaption {
+    match (note, watched) {
+        (EpisodeNote::Left { minutes }, false) => EpisodeCaption::Left { minutes: *minutes },
+        (EpisodeNote::Left { minutes }, true) => EpisodeCaption::LeftWatched { minutes: *minutes },
+        (EpisodeNote::Length { minutes }, false) => EpisodeCaption::Length { minutes: *minutes },
+        (EpisodeNote::Length { minutes }, true) => {
+            EpisodeCaption::LengthWatched { minutes: *minutes }
+        }
+        (EpisodeNote::Unwatched, false) => EpisodeCaption::Unwatched,
+        (EpisodeNote::Unwatched, true) => EpisodeCaption::UnwatchedWatched,
+        (EpisodeNote::Missing, false) => EpisodeCaption::Missing,
+        (EpisodeNote::Missing, true) => EpisodeCaption::MissingWatched,
+        (EpisodeNote::Collection, false) => EpisodeCaption::Collection,
+        (EpisodeNote::Collection, true) => EpisodeCaption::CollectionWatched,
+        (EpisodeNote::File, false) => EpisodeCaption::File,
+        (EpisodeNote::File, true) => EpisodeCaption::FileWatched,
+    }
+}
+
+/// Lightweight header projection for `open()` / `show_opened()` when the caller
+/// immediately fills `summary`, `episodes`, `watched`, `rating` and `status`
+/// itself, avoiding redundant per-episode SQLite scans.
+pub(super) fn show_header(db: &Db, node: &MediaNode) -> Show {
+    let images = db.catalog_images();
+    let date = crate::clock::parse_date(&node.date);
+    let premiere = date.unwrap_or_else(|| CalendarDate::new(1970, 1, 1));
+    let display_title = if node.original_language.eq_ignore_ascii_case("ja")
+        && !node.original_title.trim().is_empty()
+    {
+        node.original_title.clone()
+    } else {
+        node.title.clone()
+    };
+    Show {
+        id: node.id.0.clone(),
+        title: display_title,
+        poster: MediaSource::new(images.url(node.artwork.poster.as_ref(), 500)),
+        poster_thumb: MediaSource::new(images.url(node.artwork.poster.as_ref(), 342)),
+        backdrop: MediaSource::new(normalize_backdrop_url(
+            images.url(node.artwork.backdrop.as_ref(), 780),
+        )),
+        logo: MediaSource::new(images.url(node.artwork.logo.as_ref(), 500)),
+        episodes: 0,
+        watched: 0,
+        rating: crate::reviews::cached_rating(db, &node.id),
+        movie: node.kind == Kind::Movie,
+        premiere,
+        has_premiere: date.is_some(),
+        tags: Vec::new(),
+        summary: String::new(),
+        status: WatchStatus::Unmarked,
+    }
+}
+
 pub(super) fn show(db: &Db, node: &MediaNode) -> erika_store::catalog::Result<Show> {
     let images = db.catalog_images();
     let items = items(db, node)?;
@@ -176,7 +262,9 @@ pub(super) fn show(db: &Db, node: &MediaNode) -> erika_store::catalog::Result<Sh
         title: display_title,
         poster: MediaSource::new(images.url(node.artwork.poster.as_ref(), 500)),
         poster_thumb: MediaSource::new(images.url(node.artwork.poster.as_ref(), 342)),
-        backdrop: MediaSource::new(images.url(node.artwork.backdrop.as_ref(), 1280)),
+        backdrop: MediaSource::new(normalize_backdrop_url(
+            images.url(node.artwork.backdrop.as_ref(), 780),
+        )),
         logo: MediaSource::new(images.url(node.artwork.logo.as_ref(), 500)),
         episodes: items.len() as i64,
         watched,
@@ -334,6 +422,63 @@ pub(super) fn film(
     merged: bool,
     remote_watched: &std::collections::HashSet<MediaId>,
 ) -> erika_store::catalog::Result<(Vec<anime::Episode>, String)> {
+    let (cells, next, _) = film_with_local_known(db, node, season, merged, remote_watched)?;
+    Ok((cells, next))
+}
+
+fn select_file(
+    db: &Db,
+    id: &MediaId,
+    files: &[MediaFile],
+    bindings: &mut std::collections::HashMap<i64, Option<erika_catalog::FileBinding>>,
+) -> erika_store::catalog::Result<Option<SelectedFile>> {
+    let mut collection = None;
+    for file in files {
+        let binding = if let Some(cached) = bindings.get(&file.file) {
+            cached.as_ref()
+        } else {
+            let loaded = db.catalog_binding(file.file)?;
+            bindings.insert(file.file, loaded);
+            bindings.get(&file.file).and_then(Option::as_ref)
+        };
+        let Some(binding) = binding else {
+            continue;
+        };
+        let Some(item) = binding.items.iter().find(|i| &i.media == id) else {
+            continue;
+        };
+        if !binding.has_item_positions() {
+            if collection.is_none() {
+                collection = Some(SelectedFile {
+                    file: file.clone(),
+                    span: None,
+                });
+            }
+            continue;
+        }
+        let start = item.start_seconds.unwrap_or(0.);
+        let end = binding
+            .item_end(item)
+            .or((file.duration > 0.).then_some(file.duration));
+        return Ok(Some(SelectedFile {
+            file: file.clone(),
+            span: Some((start, end)),
+        }));
+    }
+    Ok(collection)
+}
+
+pub(super) fn film_with_local_known(
+    db: &Db,
+    node: &MediaNode,
+    season: &str,
+    merged: bool,
+    remote_watched: &std::collections::HashSet<MediaId>,
+) -> erika_store::catalog::Result<(
+    Vec<anime::Episode>,
+    String,
+    std::collections::HashSet<MediaId>,
+)> {
     let images = db.catalog_images();
     let all_items = items(db, node)?;
     let has_regular = all_items
@@ -349,11 +494,20 @@ pub(super) fn film(
             }
         })
         .collect();
+    // Fetch all bound files for this work in one query instead of one 4-table JOIN per episode.
+    let mut files_by_media: std::collections::HashMap<MediaId, Vec<MediaFile>> =
+        std::collections::HashMap::new();
+    for mf in db.catalog_files(&node.id)? {
+        files_by_media.entry(mf.media.clone()).or_default().push(mf);
+    }
+    let mut bindings_cache: std::collections::HashMap<i64, Option<erika_catalog::FileBinding>> =
+        std::collections::HashMap::new();
     let distinct_seasons: std::collections::BTreeSet<Option<u32>> =
         filtered.iter().map(|i| i.season_number).collect();
     let show_markers = merged && distinct_seasons.len() > 1;
     let mut prev_season: Option<Option<u32>> = None;
     let mut cells = Vec::new();
+    let mut local_watched_known = std::collections::HashSet::new();
     for item in filtered {
         let season_marker = if show_markers && prev_season != Some(item.season_number) {
             prev_season = Some(item.season_number);
@@ -366,9 +520,15 @@ pub(super) fn film(
             prev_season = Some(item.season_number);
             String::new()
         };
-        let file = file(db, &item.id)?;
+        let file = match files_by_media.get(&item.id) {
+            Some(files) => select_file(db, &item.id, files, &mut bindings_cache)?,
+            None => None,
+        };
         let watched = match db.catalog_watched(&item.id)? {
-            Some(w) => w.watched,
+            Some(w) => {
+                local_watched_known.insert(item.id.clone());
+                w.watched
+            }
             None => remote_watched.contains(&item.id),
         };
         let (duration, position) = file.as_ref().map_or((0., 0.), |selected| {
@@ -390,23 +550,26 @@ pub(super) fn film(
             (Some(s), Some(e)) => format!("S{s:02}E{e:02} · {}", item.title),
             _ => item.title.clone(),
         };
+        let note = match &file {
+            None => EpisodeNote::Missing,
+            Some(selected) if selected.span.is_none() => EpisodeNote::Collection,
+            Some(_) if !watched && position > 0. && duration > 0. => EpisodeNote::Left {
+                minutes: ((duration - position).max(0.) / 60.).ceil() as i64,
+            },
+            Some(_) if duration > 0. => EpisodeNote::Length {
+                minutes: (duration / 60.).round() as i64,
+            },
+            Some(_) if watched => EpisodeNote::File,
+            _ => EpisodeNote::Unwatched,
+        };
+        let caption = episode_caption(&note, watched);
         cells.push(anime::Episode {
             id: item.id.0.clone(),
             number: item.episode_number.map_or(0, i64::from),
             season: item.season_number.map_or(-1, i64::from),
             title: EpisodeTitle::Content { label },
-            note: match &file {
-                None => EpisodeNote::Missing,
-                Some(selected) if selected.span.is_none() => EpisodeNote::Collection,
-                Some(_) if !watched && position > 0. && duration > 0. => EpisodeNote::Left {
-                    minutes: ((duration - position).max(0.) / 60.).ceil() as i64,
-                },
-                Some(_) if duration > 0. => EpisodeNote::Length {
-                    minutes: (duration / 60.).round() as i64,
-                },
-                Some(_) if watched => EpisodeNote::File,
-                _ => EpisodeNote::Unwatched,
-            },
+            note,
+            caption,
             pictured: item.artwork.still.is_some() || node.artwork.backdrop.is_some(),
             still: MediaSource::new(
                 images.url(
@@ -440,7 +603,7 @@ pub(super) fn film(
     for cell in &mut cells {
         cell.next = cell.id == next;
     }
-    Ok((cells, next))
+    Ok((cells, next, local_watched_known))
 }
 
 pub(super) fn results(

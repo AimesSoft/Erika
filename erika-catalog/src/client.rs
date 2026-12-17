@@ -335,7 +335,7 @@ impl Client {
                     &images,
                     artwork::ArtworkKind::Backdrop,
                     &preferred,
-                    1920,
+                    780,
                 ),
                 logo: artwork::choose(
                     &images,
@@ -407,12 +407,226 @@ async fn fetch(url: &str) -> Result<Value> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+mod pool {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type Task = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+    const MAX_WORKERS: usize = 4;
+    const WORKER_STACK_BYTES: usize = 512 * 1024;
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+    struct Pool {
+        state: Mutex<PoolState>,
+        wake: Condvar,
+    }
+
+    struct PoolState {
+        queue: VecDeque<Task>,
+        workers: usize,
+        idle: usize,
+    }
+
+    static POOL: OnceLock<Pool> = OnceLock::new();
+
+    fn pool() -> &'static Pool {
+        POOL.get_or_init(|| Pool {
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                workers: 0,
+                idle: 0,
+            }),
+            wake: Condvar::new(),
+        })
+    }
+
+    pub fn spawn(work: impl Future<Output = ()> + Send + 'static) {
+        let pool = pool();
+        let mut state = pool
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.queue.push_back(Box::pin(work));
+        if state.idle > 0 {
+            pool.wake.notify_one();
+            return;
+        }
+        if state.workers < MAX_WORKERS {
+            state.workers += 1;
+            drop(state);
+            let spawn_result = std::thread::Builder::new()
+                .name("erika-catalog".into())
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(worker_loop);
+            if spawn_result.is_err() {
+                let mut state = pool
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.workers = state.workers.saturating_sub(1);
+            }
+        }
+    }
+
+    fn worker_loop() {
+        let pool = pool();
+        loop {
+            let task = {
+                let mut state = pool
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    if let Some(task) = state.queue.pop_front() {
+                        break Some(task);
+                    }
+                    state.idle += 1;
+                    let (guard, timeout) = pool
+                        .wake
+                        .wait_timeout(state, IDLE_TIMEOUT)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = guard;
+                    state.idle = state.idle.saturating_sub(1);
+                    if let Some(task) = state.queue.pop_front() {
+                        break Some(task);
+                    }
+                    if timeout.timed_out() {
+                        state.workers = state.workers.saturating_sub(1);
+                        break None;
+                    }
+                }
+            };
+            let Some(task) = task else {
+                return;
+            };
+            futures_lite::future::block_on(task);
+        }
+    }
+
+    struct Delayed {
+        state: Mutex<DelayedState>,
+        wake: Condvar,
+    }
+
+    struct DelayedState {
+        pending: Vec<(Instant, Task)>,
+        running: bool,
+    }
+
+    static DELAYED: OnceLock<Delayed> = OnceLock::new();
+
+    fn delayed() -> &'static Delayed {
+        DELAYED.get_or_init(|| Delayed {
+            state: Mutex::new(DelayedState {
+                pending: Vec::new(),
+                running: false,
+            }),
+            wake: Condvar::new(),
+        })
+    }
+
+    pub fn spawn_after(delay: Duration, work: impl Future<Output = ()> + Send + 'static) {
+        if delay.is_zero() {
+            spawn(work);
+            return;
+        }
+        let d = delayed();
+        let mut state = d
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pending.push((Instant::now() + delay, Box::pin(work)));
+        if state.running {
+            d.wake.notify_one();
+            return;
+        }
+        state.running = true;
+        drop(state);
+        let spawn_result = std::thread::Builder::new()
+            .name("erika-catalog-timer".into())
+            .stack_size(256 * 1024)
+            .spawn(delay_loop);
+        if spawn_result.is_err() {
+            let mut state = d
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.running = false;
+        }
+    }
+
+    fn delay_loop() {
+        let d = delayed();
+        loop {
+            let ready = {
+                let mut state = d
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    let now = Instant::now();
+                    let mut due = Vec::new();
+                    let mut next: Option<Instant> = None;
+                    let mut i = 0;
+                    while i < state.pending.len() {
+                        if state.pending[i].0 <= now {
+                            due.push(state.pending.swap_remove(i).1);
+                        } else {
+                            let at = state.pending[i].0;
+                            next = Some(next.map_or(at, |cur| cur.min(at)));
+                            i += 1;
+                        }
+                    }
+                    if !due.is_empty() {
+                        break Some(due);
+                    }
+                    let Some(at) = next else {
+                        state.running = false;
+                        break None;
+                    };
+                    let wait = at.saturating_duration_since(now);
+                    let (guard, _) = d
+                        .wake
+                        .wait_timeout(state, wait)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = guard;
+                }
+            };
+            let Some(tasks) = ready else {
+                return;
+            };
+            for task in tasks {
+                spawn(task);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn spawn(work: impl std::future::Future<Output = ()> + Send + 'static) {
-    std::thread::spawn(move || futures_lite::future::block_on(work));
+    pool::spawn(work);
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub fn spawn_after(delay: Duration, work: impl std::future::Future<Output = ()> + Send + 'static) {
+    pool::spawn_after(delay, work);
 }
 #[cfg(target_arch = "wasm32")]
 pub fn spawn(work: impl std::future::Future<Output = ()> + 'static) {
     wasm_bindgen_futures::spawn_local(work);
+}
+#[cfg(target_arch = "wasm32")]
+pub fn spawn_after(delay: Duration, work: impl std::future::Future<Output = ()> + 'static) {
+    wasm_bindgen_futures::spawn_local(async move {
+        if !delay.is_zero() {
+            gloo_timers::future::TimeoutFuture::new(delay.as_millis().min(u32::MAX as u128) as u32)
+                .await;
+        }
+        work.await;
+    });
 }
 
 #[cfg(test)]

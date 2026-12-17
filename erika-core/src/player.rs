@@ -674,6 +674,7 @@ impl ErikaEngine {
                     self.seek_wanted = Some((start, 0));
                 }
                 self.source = Some(source.clone());
+                self.ensure_playback_plugins();
                 self.plugins_new_video();
                 if let Some((json, count)) = self.preloaded_danmaku.take() {
                     if self.load_danmaku(&kernel, "弹弹play", &json).is_ok() {

@@ -245,6 +245,36 @@ pub mod anime {
         File,
     }
 
+    /// Combined note + watched caption for one episode cell, avoiding a per-card
+    /// `if episode.watched` branch while preserving full zh-Hans / en i18n.
+    #[value]
+    pub enum EpisodeCaption {
+        #[label(tr! { "zh-Hans" => "剩 {minutes} 分钟", "en" => "{minutes} min left" })]
+        Left { minutes: i64 },
+        #[label(tr! { "zh-Hans" => "剩 {minutes} 分钟 · 已看", "en" => "{minutes} min left · Watched" })]
+        LeftWatched { minutes: i64 },
+        #[label(tr! { "zh-Hans" => "{minutes} 分钟", "en" => "{minutes} min" })]
+        Length { minutes: i64 },
+        #[label(tr! { "zh-Hans" => "{minutes} 分钟 · 已看", "en" => "{minutes} min · Watched" })]
+        LengthWatched { minutes: i64 },
+        #[label(tr! { "zh-Hans" => "未看", "en" => "Not watched" })]
+        Unwatched,
+        #[label(tr! { "zh-Hans" => "未看 · 已看", "en" => "Not watched · Watched" })]
+        UnwatchedWatched,
+        #[label(tr! { "zh-Hans" => "没有文件", "en" => "No file" })]
+        Missing,
+        #[label(tr! { "zh-Hans" => "没有文件 · 已看", "en" => "No file · Watched" })]
+        MissingWatched,
+        #[label(tr! { "zh-Hans" => "合辑 · 文件续播", "en" => "Collection · resume file" })]
+        Collection,
+        #[label(tr! { "zh-Hans" => "合辑 · 文件续播 · 已看", "en" => "Collection · resume file · Watched" })]
+        CollectionWatched,
+        #[label(tr! { "zh-Hans" => "本地文件", "en" => "Local file" })]
+        File,
+        #[label(tr! { "zh-Hans" => "本地文件 · 已看", "en" => "Local file · Watched" })]
+        FileWatched,
+    }
+
     /// One episode on the film of the details page.
     #[value]
     pub struct Episode {
@@ -254,6 +284,7 @@ pub mod anime {
         pub season: i64,
         pub title: EpisodeTitle,
         pub note: EpisodeNote,
+        pub caption: EpisodeCaption,
         /// The still for the episodes reached; the others show `numeral`.
         pub pictured: bool,
         pub still: MediaSource,
@@ -464,6 +495,9 @@ pub mod anime {
         pub later_count: i64,
         pub week: Vec<BroadcastDay>,
         pub selected_day: i64,
+        /// False for one frame beat after switching weekdays on desktop so the
+        /// accordion header opens before mounting the virtualized show list.
+        pub calendar_rows_ready: bool,
         pub opened_from_schedule: bool,
         /// The open work's canonical UUID, empty when closed.
         pub opened: String,
@@ -472,6 +506,18 @@ pub mod anime {
         /// Opaque lifetime of this details visit; changes even when reopening the same media.
         pub view_generation: String,
         pub show: Show,
+        /// False on Beat 1 (`open()`) so the details overlay mounts only its
+        /// solid canvas, poster hero flight, and title before Beat 2 (+16 ms)
+        /// mounts the detail toolbar and backdrop wash.
+        pub detail_wash_ready: bool,
+        /// False until Beat 3 (+32 ms) mounts metadata (kind, logo, rating,
+        /// tags, summary, fetch status).
+        pub detail_body_ready: bool,
+        /// False until Beat 4 (+48 ms) mounts the action bar, popovers,
+        /// assistant button, sync status, and hover glow.
+        pub detail_actions_ready: bool,
+        /// False until Beat 5 (+64 ms) mounts the episode strip shell.
+        pub detail_film_ready: bool,
         pub details_loading: bool,
         pub details_failed: bool,
         #[content]

@@ -112,7 +112,7 @@ impl AnimeEngine {
                         self.state.review_open = false;
                         self.state.review_error.clear();
                     }
-                    self.syncs.observed.insert(
+                    self.syncs.record_observed(
                         (job.media.clone(), job.subject.reference.provider),
                         Observation { job, remote },
                     );
@@ -122,6 +122,6 @@ impl AnimeEngine {
         }
         self.queue_subjects();
         self.show_opened();
-        self.show_watching();
+        self.defer_or_refresh_watching();
     }
 }

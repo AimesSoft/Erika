@@ -170,7 +170,8 @@ impl RemoteEngine {
     /// runtime may start it only once the engine is up.
     #[cfg(not(target_arch = "wasm32"))]
     fn apply(&mut self) {
-        if self.state.enabled && self.state.available {
+        let should_run = self.state.enabled && self.state.available;
+        if should_run {
             web_ui::set(Some(Options {
                 port: self.state.port as u16,
                 routes: Some(Arc::new(Share::new(Db::open(), Arc::clone(&self.receiver)))),
@@ -179,7 +180,7 @@ impl RemoteEngine {
             web_ui::set(None);
         }
         self.observe();
-        if let Some(waker) = bern::wake::waker() {
+        if should_run && let Some(waker) = bern::wake::waker() {
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(400));
                 waker.wake();

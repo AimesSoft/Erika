@@ -170,7 +170,7 @@ pub fn phone_tab_page(
     ui! {
         Stack(variant: phone_page, align: top_leading) {
             if build.modules.anime && anime.opened != "" && !window.unfolded && ((build.modules.library && draft.page == MainPage::Library && anime.back == BackTo::Library) || (draft.page == MainPage::Search && anime.back == BackTo::Search)) {
-                Stack(appear: detail_in, disappear: detail_out) {
+                Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
                     details(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
                 }
             } else if draft.page == MainPage::Search {

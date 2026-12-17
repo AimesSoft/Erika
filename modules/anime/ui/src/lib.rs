@@ -40,7 +40,7 @@ pub fn home_page(app: erika::Client, anime: anime::Client) -> impl View {
         // window with a sidebar covers it with them, leaving this page as it
         // is underneath.
         if anime.opened != "" && !anime.opened_from_schedule && anime.back == BackTo::Home && !window.unfolded && (window.compact || window.tv) {
-            Stack(appear: detail_in, disappear: detail_out) {
+            Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
                 details(app: app, anime: anime)
             }
         } else {
@@ -518,7 +518,7 @@ pub fn details(
     #[session] draft: AnimeDraft,
 ) -> impl View {
     ui! {
-        Stack(appearance: dark, tint: text.primary, align: top_leading) {
+        Stack(align: top_leading) {
             if anime.episode_jump_target != "" {
                 Watch(value: anime.episode_jump_seq) => draft.episode.set(anime.episode_jump_target)
             }
@@ -639,31 +639,23 @@ pub fn episode_list_row(anime: anime::Client, episode: anime::Episode) -> impl V
 pub fn episode_list_row_body(anime: anime::Client, episode: anime::Episode) -> impl View {
     ui! {
         Row(gap: 12, align: center) {
-            if episode.pictured {
-                Stack(align: bottom_leading, width: 96, height: 54, variant: phone_thumb) {
-                    Image(source: episode.still, width: 96, height: 54, fit: cover, corner: thumb, label: episode.title)
-                    Rail {
-                        Canvas(from: 0, to: episode.progress, height: 3) {
-                            Shape(kind: rect, fill: text.primary)
-                        }
-                    }
-                }
-            } else {
+            Stack(align: bottom_leading, width: 96, height: 54, variant: phone_thumb) {
                 Stack(align: center, width: 96, height: 54) {
                     Canvas(width: 96, height: 54) {
                         Shape(kind: rect, corner: thumb, fill: fill.subtle)
                     }
                     Text(content: episode.numeral, style: headline, emphasis: secondary)
                 }
+                Image(source: episode.still, width: 96, height: 54, fit: cover, corner: thumb, label: episode.title)
+                Rail {
+                    Canvas(from: 0, to: episode.progress, height: 3) {
+                        Shape(kind: rect, fill: text.primary)
+                    }
+                }
             }
             Column(gap: 3) {
                 Text(content: episode.title, style: headline, lines: 1)
-                Row(gap: 4, align: center) {
-                    Text(content: episode.note, style: caption, emphasis: secondary, lines: 1)
-                    if episode.watched {
-                        Text(content: tr! { "zh-Hans" => "· 已看", "en" => "· Watched" }, style: caption, emphasis: secondary, lines: 1)
-                    }
-                }
+                Text(content: episode.caption, style: caption, emphasis: secondary, lines: 1)
             }
             Spacer
             if anime.episode_jump_target == episode.id {
@@ -857,23 +849,27 @@ pub fn sync_status(anime: anime::Client) -> impl View {
 pub fn desktop_details(anime: anime::Client) -> impl View {
     ui! {
         if window.short || window.medium {
-            ScrollView(appear: page_in) {
+            ScrollView {
                 Column(gap: 0, padding_y: 12) {
                     Column(gap: 0, padding_x: if window.tv { 56 } else { 32 }) {
                         desktop_details_hero(anime: anime)
                     }
-                    Canvas(height: 24)
-                    desktop_details_film(anime: anime)
-                    Canvas(height: 20)
+                    if anime.detail_film_ready {
+                        Canvas(height: 24)
+                        desktop_details_film(anime: anime)
+                        Canvas(height: 20)
+                    }
                 }
             }
         } else {
-            Column(gap: 0, padding_y: 12, appear: page_in) {
+            Column(gap: 0, padding_y: 12) {
                 Column(gap: 0, padding_x: if window.tv { 56 } else { 32 }) {
                     desktop_details_hero(anime: anime)
                 }
                 Spacer
-                desktop_details_film(anime: anime)
+                if anime.detail_film_ready {
+                    desktop_details_film(anime: anime)
+                }
             }
         }
     }
@@ -883,73 +879,78 @@ pub fn desktop_details(anime: anime::Client) -> impl View {
 pub fn desktop_details_hero(anime: anime::Client) -> impl View {
     ui! {
         Row(gap: 36, align: top) {
-            if anime.hover_glow {
-                Stack(variant: detail_poster, width: 212, height: 318, glow: 1, glow_opacity: 0.35) {
-                    Image(source: anime.show.poster_thumb, width: 212, height: 318, fit: cover, corner: poster, label: anime.show.title)
-                    Image(source: anime.show.poster, width: 212, height: 318, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
-                }
-            } else {
-                Stack(variant: detail_poster, width: 212, height: 318) {
-                    Image(source: anime.show.poster_thumb, width: 212, height: 318, fit: cover, corner: poster, label: anime.show.title)
-                    Image(source: anime.show.poster, width: 212, height: 318, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
+            Stack(variant: detail_poster, width: 212, height: 318) {
+                Image(source: anime.show.poster, width: 212, height: 318, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
+                if anime.detail_actions_ready && anime.hover_glow {
+                    Stack(width: 212, height: 318, glow: 1, glow_opacity: 0.35) {
+                        Canvas(width: 212, height: 318)
+                    }
                 }
             }
-            Column(gap: 0, stagger: 0.03) {
+            Column(gap: 0) {
                 Canvas(height: 8)
-                detail_kind(anime: anime)
+                Stack(height: 16, align: leading) {
+                    if anime.detail_body_ready {
+                        detail_kind(anime: anime)
+                    }
+                }
                 Canvas(height: 8)
-                if anime.show.logo.url != "" {
+                if anime.detail_body_ready && anime.show.logo.url != "" {
                     Image(source: anime.show.logo, width: 320, height: 88, fit: contain, label: anime.show.title) {
                         Text(content: anime.show.title, style: title, lines: 2)
                     }
                 } else {
-                    Text(content: anime.show.title, style: title, lines: 2, appear: fade)
+                    Text(content: anime.show.title, style: title, lines: 2)
                 }
-                Canvas(height: 12)
-                Row(gap: 10, align: center, appear: fade) {
-                    if anime.show.rating > 0.0 {
-                        Text(content: tr! { "zh-Hans" => "★ {rating}", "en" => "★ {rating}"; rating: anime.show.rating }, style: callout)
-                    }
-                    if !window.medium {
-                        Row(gap: 6) {
-                            ForEach(items: anime.show.tags, key: name) |tag| {
-                                tag_chip(name: tag.name)
+                if anime.detail_body_ready {
+                    Canvas(height: 12)
+                    Row(gap: 10, align: center, appear: fade) {
+                        if anime.show.rating > 0.0 {
+                            Text(content: tr! { "zh-Hans" => "★ {rating}", "en" => "★ {rating}"; rating: anime.show.rating }, style: callout)
+                        }
+                        if !window.medium {
+                            Row(gap: 6) {
+                                ForEach(items: anime.show.tags, key: name) |tag| {
+                                    tag_chip(name: tag.name)
+                                }
                             }
                         }
                     }
-                }
-                // Upright on a tablet the tags and the summary
-                // have only what the poster leaves them.
-                if window.medium {
-                    Canvas(height: 10)
-                    ScrollView(axis: horizontal, indicators: mouse) {
-                        Row(gap: 6) {
-                            ForEach(items: anime.show.tags, key: name) |tag| {
-                                tag_chip(name: tag.name)
+                    // Upright on a tablet the tags and the summary
+                    // have only what the poster leaves them.
+                    if window.medium {
+                        Canvas(height: 10)
+                        ScrollView(axis: horizontal, indicators: mouse) {
+                            Row(gap: 6) {
+                                ForEach(items: anime.show.tags, key: name) |tag| {
+                                    tag_chip(name: tag.name)
+                                }
                             }
                         }
-                    }
-                    Canvas(height: 12)
-                    Column(appear: fade) {
-                        Text(content: anime.show.summary, lines: 5)
-                        detail_fetch_status(anime: anime)
-                    }
-                } else {
-                    Canvas(height: 12)
-                    Column(width: 600, appear: fade) {
-                        Text(content: anime.show.summary, lines: 5)
-                        detail_fetch_status(anime: anime)
+                        Canvas(height: 12)
+                        Column(appear: fade) {
+                            Text(content: anime.show.summary, lines: 5)
+                            detail_fetch_status(anime: anime)
+                        }
+                    } else {
+                        Canvas(height: 12)
+                        Column(width: 600, appear: fade) {
+                            Text(content: anime.show.summary, lines: 5)
+                            detail_fetch_status(anime: anime)
+                        }
                     }
                 }
-                Canvas(height: 18)
-                Row(gap: 12, align: center, appear: fade) {
-                    Row(width: 156) {
-                        Button(id: watch, label: anime.next, icon: "play.fill", shape: capsule, height: 36, width: fill, variant: watch_capsule) => anime.play_episode(anime.next_episode)
+                if anime.detail_actions_ready {
+                    Canvas(height: 18)
+                    Row(gap: 12, align: center, appear: fade) {
+                        Row(width: 156) {
+                            Button(id: watch, label: anime.next, icon: "play.fill", shape: capsule, height: 36, width: fill, variant: watch_capsule) => anime.play_episode(anime.next_episode)
+                        }
+                        detail_action_capsule(anime: anime)
                     }
-                    detail_action_capsule(anime: anime)
+                    Canvas(height: 8)
+                    sync_status(anime: anime)
                 }
-                Canvas(height: 8)
-                sync_status(anime: anime)
             }
         }
     }
@@ -1026,21 +1027,18 @@ pub fn film_entry(anime: anime::Client, episode: anime::Episode) -> impl View {
 #[component]
 pub fn film_cell_thumb(episode: anime::Episode) -> impl View {
     ui! {
-        if episode.pictured {
-            Stack(align: bottom_leading) {
-                Image(source: episode.still, width: if window.compact { 220.0 } else { 252.0 }, height: if window.compact { 124.0 } else { 142.0 }, fit: cover, label: episode.title)
-                Rail {
-                    Canvas(from: 0, to: episode.progress, height: 4) {
-                        Shape(kind: rect, fill: text.primary)
-                    }
-                }
-            }
-        } else {
-            Stack(align: center) {
+        Stack(align: bottom_leading, width: if window.compact { 220.0 } else { 252.0 }, height: if window.compact { 124.0 } else { 142.0 }) {
+            Stack(align: center, width: if window.compact { 220.0 } else { 252.0 }, height: if window.compact { 124.0 } else { 142.0 }) {
                 Canvas(width: if window.compact { 220.0 } else { 252.0 }, height: if window.compact { 124.0 } else { 142.0 }) {
                     Shape(kind: rect, fill: fill.subtle)
                 }
                 Text(content: episode.numeral, style: large_title, emphasis: tertiary)
+            }
+            Image(source: episode.still, width: if window.compact { 220.0 } else { 252.0 }, height: if window.compact { 124.0 } else { 142.0 }, fit: cover, label: episode.title)
+            Rail {
+                Canvas(from: 0, to: episode.progress, height: 4) {
+                    Shape(kind: rect, fill: text.primary)
+                }
             }
         }
     }
@@ -1076,12 +1074,7 @@ pub fn film_cell(anime: anime::Client, episode: anime::Episode) -> impl View {
             // `.et` and `.es`: the title's 14 / 19 and the caption's 11.5 / 15.
             Canvas(height: 8)
             Text(content: episode.title, style: headline, lines: 1, line_height: 19)
-            Row(gap: 4, align: center) {
-                Text(content: episode.note, style: caption, emphasis: secondary, line_height: 15)
-                if episode.watched {
-                    Text(content: tr! { "zh-Hans" => "· 已看", "en" => "· Watched" }, style: caption, emphasis: secondary, line_height: 15)
-                }
-            }
+            Text(content: episode.caption, style: caption, emphasis: secondary, lines: 1, line_height: 15)
         }
     }
 }
@@ -1106,7 +1099,7 @@ pub fn tag_chip(#[content] name: String) -> impl View {
 pub fn new_page(app: erika::Client, anime: anime::Client) -> impl View {
     ui! {
         if anime.opened != "" && anime.opened_from_schedule && !window.unfolded && (window.compact || window.tv) {
-            Stack(appear: detail_in, disappear: detail_out) {
+            Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
                 details(app: app, anime: anime)
             }
         } else if window.compact || window.medium {
@@ -1157,10 +1150,44 @@ pub fn calendar_page(app: erika::Client, anime: anime::Client) -> impl View {
                     Accordion(count: 7, selected: anime.selected_day, collapsed_width: 86, gap: 8, corner: card, animate: bouncy) {
                         ForEach(items: anime.week, key: id, stagger: 0.036) |day| {
                             Stack(align: top_leading, appear: calendar_column_in, appear_delay: 0.06) {
-                                if anime.selected_day == day.id {
+                                // Keep the collapsed preview column mounted at fixed width 86 so
+                                // switching weekdays flips opacity instead of tearing down and
+                                // synchronously rebuilding 5-7 PreviewList poster cards on every tap.
+                                Rail {
+                                    Column(gap: 0, from: 0, to: 1, opacity: if anime.selected_day == day.id { 0.0 } else { 1.0 }) {
+                                        Canvas {
+                                            Shape(kind: rounded, corner: card, fill: fill.subtle)
+                                        }
+                                    }
+                                }
+                                Column(gap: 0, width: 86, align: center, opacity: if anime.selected_day == day.id { 0.0 } else { 1.0 }) {
+                                    calendar_header_collapsed(day: day)
+                                    Canvas(height: 19)
+                                    PreviewList(items: day.shows, key: id, item_height: 97, gap: 10, more_height: 22) |show| {
+                                        Column(gap: 4, align: center) {
+                                            Image(source: show.poster, width: 52, height: 78, fit: cover, corner: poster)
+                                            Row(gap: 0, height: 15) {
+                                                if show.timed {
+                                                    Text(content: tr! { "zh-Hans" => "{time, duration, hh:mm}", "en" => "{time, duration, hh:mm}"; time: show.time }, style: caption, emphasis: secondary, lines: 1)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Keep the collapsed hit-target button mounted underneath the
+                                // expanded layer so collapsing a weekday flips `enabled`/`opacity`
+                                // instead of tearing down and rebuilding `Button(select_day)`.
+                                Rail {
+                                    Column(gap: 0, from: 0, to: 1, opacity: if anime.selected_day == day.id { 0.0 } else { 1.0 }) {
+                                        Button(id: select_day, label: tr! { "zh-Hans" => "展开{day, date, EEE} · {count} 部", "en" => "Expand {day, date, EEE} · {count, plural, one {# show} other {# shows}}"; day: day.date, count: day.count }, variant: calendar_day_hit, enabled: anime.selected_day != day.id) {
+                                            Canvas
+                                        } => anime.select_day(day.id)
+                                    }
+                                }
+                                if anime.selected_day == day.id && anime.calendar_rows_ready {
                                     Rail {
                                         Column(gap: 0, from: 0, to: 1) {
-                                            calendar_background(anime: anime, day: day)
+                                            calendar_background()
                                         }
                                     }
                                     Column(gap: 0) {
@@ -1170,23 +1197,6 @@ pub fn calendar_page(app: erika::Client, anime: anime::Client) -> impl View {
                                             calendar_rows(anime: anime, day: day)
                                         }
                                     }
-                                } else {
-                                    Button(id: select_day, label: tr! { "zh-Hans" => "展开{day, date, EEE} · {count} 部", "en" => "Expand {day, date, EEE} · {count, plural, one {# show} other {# shows}}"; day: day.date, count: day.count }, variant: calendar_day) {
-                                        Column(gap: 0, align: center) {
-                                            calendar_header_collapsed(day: day)
-                                            Canvas(height: 19)
-                                            PreviewList(items: day.shows, key: id, item_height: 97, gap: 10, more_height: 22) |show| {
-                                                Column(gap: 4, align: center) {
-                                                    Image(source: show.poster, width: 52, height: 78, fit: cover, corner: poster)
-                                                    Row(gap: 0, height: 15) {
-                                                        if show.timed {
-                                                            Text(content: tr! { "zh-Hans" => "{time, duration, hh:mm}", "en" => "{time, duration, hh:mm}"; time: show.time }, style: caption, emphasis: secondary, lines: 1)
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } => anime.select_day(day.id)
                                 }
                             }
                         }
@@ -1198,14 +1208,13 @@ pub fn calendar_page(app: erika::Client, anime: anime::Client) -> impl View {
     }
 }
 
-/// The expanded list has its own card background. Collapsed days wrap
-/// their visible content in a button so posters and labels remain clickable.
+/// The expanded list has its own card background.
 #[component]
-pub fn calendar_background(anime: anime::Client, day: anime::BroadcastDay) -> impl View {
+pub fn calendar_background() -> impl View {
     ui! {
-        Button(id: selected_day, label: tr! { "zh-Hans" => "{day, date, EEE} · {count} 部", "en" => "{day, date, EEE} · {count, plural, one {# show} other {# shows}}"; day: day.date, count: day.count }, variant: calendar_selected) {
-            Canvas
-        } => anime.select_day(day.id)
+        Canvas {
+            Shape(kind: rounded, corner: card, stroke: control.border)
+        }
     }
 }
 
@@ -1285,40 +1294,44 @@ pub fn calendar_more(count: i64) -> impl View {
 pub fn calendar_rows(anime: anime::Client, day: anime::BroadcastDay) -> impl View {
     ui! {
         // `.n-list` (16 from the column's edges) or the phone's `.n-vbody`
-        // (12, and 10 below the last).
+        // (12, and 10 below the last). Single-column `Grid` forces `LazyGridPanel`
+        // virtualization even though `calendar_rows` is shared between wide and
+        // narrow layouts, keeping weekday switching under the frame budget.
         Column(gap: 0, padding_x: if window.compact { 6 } else { 10 }) {
-            ForEach(items: day.shows, key: id, stagger: 0.03) |show| {
-                Button(id: open_scheduled, label: tr! { "zh-Hans" => "{time, duration, hh:mm} · {title}", "en" => "{time, duration, hh:mm} · {title}"; time: show.time, title: show.title }, variant: calendar_row, appear: calendar_row_in, appear_delay: 0.09) {
-                    Row(gap: 14, padding_x: 6, padding_y: 10, align: center) {
-                        // `.n-row`: the time and the title at 14 / 19, the
-                        // note at 11.5 / 15.
-                        // A television's times are 17 points (`--t-title`).
-                        Column(width: if window.tv { 52 } else { 44 }) {
-                            if !show.timed {
-                                Text(content: tr! { "zh-Hans" => "—", "en" => "—" }, style: headline, emphasis: tertiary, lines: 1, line_height: if window.tv { 22 } else { 19 })
-                            } else if show.aired {
-                                Text(content: tr! { "zh-Hans" => "{time, duration, hh:mm}", "en" => "{time, duration, hh:mm}"; time: show.time }, style: headline, emphasis: secondary, lines: 1, line_height: if window.tv { 22 } else { 19 })
-                            } else {
-                                Text(content: tr! { "zh-Hans" => "{time, duration, hh:mm}", "en" => "{time, duration, hh:mm}"; time: show.time }, style: headline, lines: 1, line_height: if window.tv { 22 } else { 19 })
+            Grid(min_width: 1000000, gap: 0) {
+                ForEach(items: day.shows, key: id) |show| {
+                    Button(id: open_scheduled, label: tr! { "zh-Hans" => "{time, duration, hh:mm} · {title}", "en" => "{time, duration, hh:mm} · {title}"; time: show.time, title: show.title }, variant: calendar_row) {
+                        Row(gap: 14, padding_x: 6, padding_y: 10, align: center) {
+                            // `.n-row`: the time and the title at 14 / 19, the
+                            // note at 11.5 / 15.
+                            // A television's times are 17 points (`--t-title`).
+                            Column(width: if window.tv { 52 } else { 44 }) {
+                                if !show.timed {
+                                    Text(content: tr! { "zh-Hans" => "—", "en" => "—" }, style: headline, emphasis: tertiary, lines: 1, line_height: if window.tv { 22 } else { 19 })
+                                } else if show.aired {
+                                    Text(content: tr! { "zh-Hans" => "{time, duration, hh:mm}", "en" => "{time, duration, hh:mm}"; time: show.time }, style: headline, emphasis: secondary, lines: 1, line_height: if window.tv { 22 } else { 19 })
+                                } else {
+                                    Text(content: tr! { "zh-Hans" => "{time, duration, hh:mm}", "en" => "{time, duration, hh:mm}"; time: show.time }, style: headline, lines: 1, line_height: if window.tv { 22 } else { 19 })
+                                }
                             }
-                        }
-                        Image(source: show.poster, width: 58, height: 87, fit: cover, corner: poster, hero: poster, hero_key: show.id)
-                        Column(gap: 0) {
-                            Text(content: show.title, style: headline, lines: 1, line_height: if window.tv { 22 } else { 19 })
-                            if show.aired {
-                                Text(content: tr! { "zh-Hans" => "第 {episode} 集 · 已更新", "en" => "Episode {episode} · Updated"; episode: show.episode }, style: caption, emphasis: secondary, lines: 1, line_height: if window.tv { 18 } else { 15 })
-                            } else if show.tonight && show.timed {
-                                Text(content: tr! { "zh-Hans" => "今晚更新", "en" => "Airing tonight" }, style: caption, emphasis: secondary, lines: 1, line_height: if window.tv { 18 } else { 15 })
-                            } else if !show.timed {
-                                Text(content: tr! { "zh-Hans" => "播出时刻未知", "en" => "Time unknown" }, style: caption, emphasis: secondary, lines: 1, line_height: if window.tv { 18 } else { 15 })
-                            } else {
-                                Text(content: tr! { "zh-Hans" => "等待更新", "en" => "Upcoming" }, style: caption, emphasis: secondary, lines: 1, line_height: if window.tv { 18 } else { 15 })
+                            Image(source: show.poster, width: 58, height: 87, fit: cover, corner: poster)
+                            Column(gap: 0) {
+                                Text(content: show.title, style: headline, lines: 1, line_height: if window.tv { 22 } else { 19 })
+                                if show.aired {
+                                    Text(content: tr! { "zh-Hans" => "第 {episode} 集 · 已更新", "en" => "Episode {episode} · Updated"; episode: show.episode }, style: caption, emphasis: secondary, lines: 1, line_height: if window.tv { 18 } else { 15 })
+                                } else if show.tonight && show.timed {
+                                    Text(content: tr! { "zh-Hans" => "今晚更新", "en" => "Airing tonight" }, style: caption, emphasis: secondary, lines: 1, line_height: if window.tv { 18 } else { 15 })
+                                } else if !show.timed {
+                                    Text(content: tr! { "zh-Hans" => "播出时刻未知", "en" => "Time unknown" }, style: caption, emphasis: secondary, lines: 1, line_height: if window.tv { 18 } else { 15 })
+                                } else {
+                                    Text(content: tr! { "zh-Hans" => "等待更新", "en" => "Upcoming" }, style: caption, emphasis: secondary, lines: 1, line_height: if window.tv { 18 } else { 15 })
+                                }
                             }
+                            Spacer
                         }
-                        Spacer
-                    }
-                    Hover(delay: 0.15) => anime.prefetch(show.id)
-                } => anime.open_scheduled(show.id)
+                        Hover(delay: 0.15) => anime.prefetch(show.id)
+                    } => anime.open_scheduled(show.id)
+                }
             }
             Canvas(height: if window.compact { 10 } else { 16 })
         }
@@ -1331,10 +1344,12 @@ pub fn calendar_rows(anime: anime::Client, day: anime::BroadcastDay) -> impl Vie
 pub fn calendar_vertical(anime: anime::Client, day: anime::BroadcastDay) -> impl View {
     ui! {
         Stack(align: top_leading, reflow: bouncy) {
-            if anime.selected_day == day.id {
+            if anime.selected_day == day.id && anime.calendar_rows_ready {
                 Rail {
                     Column(gap: 0, from: 0, to: 1) {
-                        calendar_background(anime: anime, day: day)
+                        Stack(variant: calendar_selected) {
+                            Canvas
+                        }
                     }
                 }
                 Column(gap: 0, reflow: bouncy) {
@@ -1488,31 +1503,33 @@ pub fn phone_home(app: erika::Client, anime: anime::Client) -> impl View {
 #[component]
 pub fn details_wash(anime: anime::Client) -> impl View {
     ui! {
-        Stack(align: top_leading, appear: fade) {
+        Stack(align: top_leading) {
             Canvas {
                 Shape(kind: rect, fill: surface.canvas)
             }
-            if anime.show.backdrop.url != "" {
-                if anime.show.poster_thumb.url != "" {
-                    Image(source: anime.show.poster_thumb, fit: cover, blur: 48)
-                }
-                Image(source: anime.show.backdrop, fit: cover)
-                Canvas {
-                    Shape(kind: rect, fill: surface.canvas, opacity: 0.2)
-                }
-                Rail(axis: horizontal) {
-                    Canvas(from: 0, to: 0.62) {
-                        Shape(kind: rect, fill: surface.canvas, fade: right, opacity: 0.56)
+            if anime.detail_wash_ready {
+                if anime.show.backdrop.url != "" {
+                    if anime.show.poster_thumb.url != "" {
+                        Image(source: anime.show.poster_thumb, fit: cover, blur: 48)
+                    }
+                    Image(source: anime.show.backdrop, fit: cover)
+                    Canvas {
+                        Shape(kind: rect, fill: surface.canvas, opacity: 0.2)
+                    }
+                    Rail(axis: horizontal) {
+                        Canvas(from: 0, to: 0.62) {
+                            Shape(kind: rect, fill: surface.canvas, fade: right, opacity: 0.56)
+                        }
+                    }
+                } else {
+                    Canvas {
+                        Shape(kind: rect, fill_from: anime.show.poster, opacity: 0.34)
                     }
                 }
-            } else {
-                Canvas {
-                    Shape(kind: rect, fill_from: anime.show.poster, opacity: 0.34)
-                }
-            }
-            Rail(axis: vertical) {
-                Canvas(from: 0.58, to: 1) {
-                    Shape(kind: rect, fill: surface.canvas, fade: up, opacity: 0.88)
+                Rail(axis: vertical) {
+                    Canvas(from: 0.58, to: 1) {
+                        Shape(kind: rect, fill: surface.canvas, fade: up, opacity: 0.88)
+                    }
                 }
             }
         }
@@ -1643,12 +1660,10 @@ pub fn phone_details(anime: anime::Client, #[session] draft: AnimeDraft) -> impl
                     Row(gap: 16, align: top) {
                         if anime.hover_glow {
                             Stack(variant: detail_poster, width: 118, height: 177, glow: 1, glow_opacity: 0.35) {
-                                Image(source: anime.show.poster_thumb, width: 118, height: 177, fit: cover, corner: poster, label: anime.show.title)
                                 Image(source: anime.show.poster, width: 118, height: 177, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
                             }
                         } else {
                             Stack(variant: detail_poster, width: 118, height: 177) {
-                                Image(source: anime.show.poster_thumb, width: 118, height: 177, fit: cover, corner: poster, label: anime.show.title)
                                 Image(source: anime.show.poster, width: 118, height: 177, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
                             }
                         }
@@ -1656,7 +1671,11 @@ pub fn phone_details(anime: anime::Client, #[session] draft: AnimeDraft) -> impl
                         // phones and foldable columns, not a prototype width.
                         Column(gap: 0) {
                             Canvas(height: 4)
-                            detail_kind(anime: anime)
+                            Stack(height: 16, align: leading) {
+                                if anime.detail_body_ready {
+                                    detail_kind(anime: anime)
+                                }
+                            }
                             Canvas(height: 6)
                             if anime.show.logo.url != "" {
                                 Image(source: anime.show.logo, height: 72, aspect: 3.0555555556, fit: contain, label: anime.show.title) {
@@ -1665,49 +1684,59 @@ pub fn phone_details(anime: anime::Client, #[session] draft: AnimeDraft) -> impl
                             } else {
                                 Text(content: anime.show.title, style: title3, font_size: 21, lines: 2)
                             }
-                            Canvas(height: 8)
-                            Row(gap: 10, align: center) {
-                                if anime.show.rating > 0.0 {
-                                    Text(content: tr! { "zh-Hans" => "★ {rating}", "en" => "★ {rating}"; rating: anime.show.rating }, style: headline, font_size: 16)
+                            if anime.detail_body_ready {
+                                Canvas(height: 8)
+                                Row(gap: 10, align: center) {
+                                    if anime.show.rating > 0.0 {
+                                        Text(content: tr! { "zh-Hans" => "★ {rating}", "en" => "★ {rating}"; rating: anime.show.rating }, style: headline, font_size: 16)
+                                    }
                                 }
-                            }
-                            Canvas(height: 8)
-                            ScrollView(axis: horizontal, indicators: mouse) {
-                                Row(gap: 6) {
-                                    ForEach(items: anime.show.tags, key: name) |tag| {
-                                        tag_chip(name: tag.name)
+                                Canvas(height: 8)
+                                ScrollView(axis: horizontal, indicators: mouse) {
+                                    Row(gap: 6) {
+                                        ForEach(items: anime.show.tags, key: name) |tag| {
+                                            tag_chip(name: tag.name)
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    Canvas(height: 16)
-                    Row(gap: 10, align: center) {
-                        Button(id: phone_watch, label: anime.next, icon: "play.fill", shape: capsule, height: 36, width: fill) => anime.play_episode(anime.next_episode)
-                        detail_action_capsule(anime: anime)
+                    if anime.detail_actions_ready {
+                        Canvas(height: 16)
+                        Row(gap: 10, align: center) {
+                            Button(id: phone_watch, label: anime.next, icon: "play.fill", shape: capsule, height: 36, width: fill) => anime.play_episode(anime.next_episode)
+                            detail_action_capsule(anime: anime)
+                        }
+                        Canvas(height: 6)
+                        sync_status(anime: anime)
                     }
-                    Canvas(height: 6)
-                    sync_status(anime: anime)
                     Canvas(height: 14)
                     Text(content: anime.show.summary, font_size: 13, line_height: 18, lines: 5)
-                    detail_fetch_status(anime: anime)
-                    Canvas(height: 24)
-                    Row(gap: 10, align: center) {
-                        Spacer
-                        ControlGroup(label: tr! { "zh-Hans" => "剧集翻页", "en" => "Page episodes" }, height: 36) {
-                            IconButton(id: phone_film_back, icon: "chevron.left", label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }) => draft.film_page.add(-1)
-                            IconButton(id: phone_film_on, icon: "chevron.right", label: tr! { "zh-Hans" => "下一页", "en" => "Next" }) => draft.film_page.add(1)
-                            IconButton(id: phone_film_list, icon: "list.bullet", label: tr! { "zh-Hans" => "剧集列表", "en" => "Episodes" }, anchor: episode_list) => anime.show_episode_list(true)
-                        }
+                    if anime.detail_body_ready {
+                        detail_fetch_status(anime: anime)
                     }
-                    Canvas(height: 6)
+                    if anime.detail_film_ready {
+                        Canvas(height: 24)
+                        Row(gap: 10, align: center) {
+                            Spacer
+                            ControlGroup(label: tr! { "zh-Hans" => "剧集翻页", "en" => "Page episodes" }, height: 36) {
+                                IconButton(id: phone_film_back, icon: "chevron.left", label: tr! { "zh-Hans" => "上一页", "en" => "Previous" }) => draft.film_page.add(-1)
+                                IconButton(id: phone_film_on, icon: "chevron.right", label: tr! { "zh-Hans" => "下一页", "en" => "Next" }) => draft.film_page.add(1)
+                                IconButton(id: phone_film_list, icon: "list.bullet", label: tr! { "zh-Hans" => "剧集列表", "en" => "Episodes" }, anchor: episode_list) => anime.show_episode_list(true)
+                            }
+                        }
+                        Canvas(height: 6)
+                    }
                 }
-                // `.d-strip`: 21.5 points above and below the cells; a
-                // scroll bar only for a mouse.
-                ScrollView(axis: horizontal, position: draft.episode, page: draft.film_page, wheel: cross, drag_scroll: true, indicators: mouse) {
-                    Row(gap: 30, padding_x: 16, padding_y: 21.5) {
-                        ForEach(items: anime.episodes, key: id) |episode| {
-                            film_entry(anime: anime, episode: episode)
+                if anime.detail_film_ready {
+                    // `.d-strip`: 21.5 points above and below the cells; a
+                    // scroll bar only for a mouse.
+                    ScrollView(axis: horizontal, position: draft.episode, page: draft.film_page, wheel: cross, drag_scroll: true, indicators: mouse) {
+                        Row(gap: 30, padding_x: 16, padding_y: 21.5) {
+                            ForEach(items: anime.episodes, key: id) |episode| {
+                                film_entry(anime: anime, episode: episode)
+                            }
                         }
                     }
                 }

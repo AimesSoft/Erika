@@ -33,7 +33,10 @@ pub(crate) struct PluginAgentTool {
 /// An in-flight asynchronous resource search fanned out to matching plugins.
 pub(crate) struct ActiveResourceSearch {
     pub tag: u64,
+    pub query: String,
+    pub source: String,
     pub pending_plugins: Vec<String>,
+    pub booting_plugins: HashSet<String>,
     pub items: Vec<ResourceSearchItem>,
     pub seen_magnets: HashSet<String>,
     pub errors: Vec<String>,
@@ -202,18 +205,20 @@ impl ErikaEngine {
     pub(super) fn sync_plugin_extensions_state(&mut self) {
         let mut has_provider = false;
         let mut sources: Vec<ResourceSearchSource> = Vec::new();
-        for plugin in &self.plugins.installed {
-            if !self.plugins.runtimes.contains_key(&plugin.pack.id) {
-                continue;
-            }
-            let Some(ext) = self.plugins.extensions.get(&plugin.pack.id) else {
-                continue;
-            };
-            if let Some(provider) = &ext.resource_search {
-                has_provider = true;
-                for source in &provider.sources {
-                    if !sources.iter().any(|existing| existing.id == source.id) {
-                        sources.push(source.clone());
+        if self.state.features.plugins {
+            for plugin in &self.plugins.installed {
+                if !self.plugins.is_enabled_active(&plugin.pack.id) {
+                    continue;
+                }
+                let Some(ext) = self.plugins.extensions.get(&plugin.pack.id) else {
+                    continue;
+                };
+                if let Some(provider) = &ext.resource_search {
+                    has_provider = true;
+                    for source in &provider.sources {
+                        if !sources.iter().any(|existing| existing.id == source.id) {
+                            sources.push(source.clone());
+                        }
                     }
                 }
             }
@@ -244,6 +249,30 @@ impl ErikaEngine {
                 "no_resource_search",
                 "当前没有启用资源搜索插件",
             ));
+        }
+        // Warm up any dormant enabled resource-search plugins in the background
+        // so they are ready by the time the user submits a query.
+        if self.state.features.plugins {
+            let dormant: Vec<String> = self
+                .plugins
+                .installed
+                .iter()
+                .filter(|plugin| {
+                    let id = &plugin.pack.id;
+                    self.plugins.is_enabled_active(id)
+                        && !self.plugins.runtimes.contains_key(id)
+                        && (plugin.hints.has_resource_search
+                            || self
+                                .plugins
+                                .extensions
+                                .get(id)
+                                .is_some_and(|ext| ext.resource_search.is_some()))
+                })
+                .map(|plugin| plugin.pack.id.clone())
+                .collect();
+            for id in dormant {
+                self.start_runtime(&id);
+            }
         }
         self.state.resource_search.open = true;
         self.state.resource_search.error.clear();
@@ -306,23 +335,33 @@ impl ErikaEngine {
             return Ok(());
         }
         let mut providers = Vec::new();
-        for plugin in &self.plugins.installed {
-            if !self.plugins.runtimes.contains_key(&plugin.pack.id) {
-                continue;
-            }
-            let Some(provider) = self
-                .plugins
-                .extensions
-                .get(&plugin.pack.id)
-                .and_then(|ext| ext.resource_search.as_ref())
-            else {
-                continue;
-            };
-            if source.is_empty()
-                || provider.sources.is_empty()
-                || provider.sources.iter().any(|s| s.id == source)
-            {
-                providers.push(plugin.pack.id.clone());
+        let mut ready_providers = Vec::new();
+        let mut booting_plugins = HashSet::new();
+        if self.state.features.plugins {
+            for plugin in &self.plugins.installed {
+                if !self.plugins.is_enabled_active(&plugin.pack.id) {
+                    continue;
+                }
+                let Some(provider) = self
+                    .plugins
+                    .extensions
+                    .get(&plugin.pack.id)
+                    .and_then(|ext| ext.resource_search.as_ref())
+                else {
+                    continue;
+                };
+                if source.is_empty()
+                    || provider.sources.is_empty()
+                    || provider.sources.iter().any(|s| s.id == source)
+                {
+                    let id = plugin.pack.id.clone();
+                    providers.push(id.clone());
+                    if plugin.loaded && self.plugins.runtimes.contains_key(&id) {
+                        ready_providers.push(id);
+                    } else {
+                        booting_plugins.insert(id);
+                    }
+                }
             }
         }
         if providers.is_empty() {
@@ -336,9 +375,13 @@ impl ErikaEngine {
             Done::ResourceSearchTimeout(tag)
         });
         let deadline = Some(Deadline::after(RESOURCE_SEARCH_TIMEOUT, move || expire(())));
+        let to_start: Vec<String> = booting_plugins.iter().cloned().collect();
         self.plugins.active_resource_search = Some(ActiveResourceSearch {
             tag,
-            pending_plugins: providers.clone(),
+            query: query.clone(),
+            source: source.clone(),
+            pending_plugins: providers,
+            booting_plugins,
             items: Vec::new(),
             seen_magnets: HashSet::new(),
             errors: Vec::new(),
@@ -350,7 +393,7 @@ impl ErikaEngine {
             "source": source,
             "page": 1,
         });
-        for id in providers {
+        for id in ready_providers {
             let snapshot = self.plugin_snapshot(&id);
             self.plugins.invoke(
                 &id,
@@ -361,8 +404,53 @@ impl ErikaEngine {
                 Purpose::ResourceSearch(tag),
             );
         }
+        for id in to_start {
+            self.start_runtime(&id);
+        }
         self.plugins_wake();
         Ok(())
+    }
+
+    pub(super) fn resource_search_plugin_loaded(&mut self, id: &str) {
+        let dispatch = self
+            .plugins
+            .active_resource_search
+            .as_mut()
+            .and_then(|active| {
+                active
+                    .booting_plugins
+                    .remove(id)
+                    .then(|| (active.tag, active.query.clone(), active.source.clone()))
+            });
+        let Some((tag, query, source)) = dispatch else {
+            return;
+        };
+        let payload = json!({
+            "query": query,
+            "source": source,
+            "page": 1,
+        });
+        let snapshot = self.plugin_snapshot(id);
+        self.plugins.invoke(
+            id,
+            "searchResources",
+            Some(&payload),
+            &snapshot,
+            tag,
+            Purpose::ResourceSearch(tag),
+        );
+    }
+
+    pub(super) fn resource_search_plugin_failed(&mut self, id: &str, error: &str) {
+        let Some(tag) = self
+            .plugins
+            .active_resource_search
+            .as_mut()
+            .and_then(|active| active.booting_plugins.remove(id).then_some(active.tag))
+        else {
+            return;
+        };
+        self.resource_search_answered(id, tag, None, Some(error.to_string()));
     }
 
     pub(super) fn resource_search_answered(
@@ -482,21 +570,23 @@ impl ErikaEngine {
     /// JSON array of all AI tools registered by enabled plugins (`erika.plugin_tools`).
     pub(crate) fn plugin_tools_json(&self) -> String {
         let mut list = Vec::new();
-        for plugin in &self.plugins.installed {
-            if !self.plugins.runtimes.contains_key(&plugin.pack.id) {
-                continue;
-            }
-            let Some(ext) = self.plugins.extensions.get(&plugin.pack.id) else {
-                continue;
-            };
-            for tool in &ext.agent_tools {
-                list.push(json!({
-                    "plugin_id": plugin.pack.id,
-                    "plugin_name": plugin.pack.name,
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                }));
+        if self.state.features.plugins {
+            for plugin in &self.plugins.installed {
+                if !self.plugins.is_enabled_active(&plugin.pack.id) {
+                    continue;
+                }
+                let Some(ext) = self.plugins.extensions.get(&plugin.pack.id) else {
+                    continue;
+                };
+                for tool in &ext.agent_tools {
+                    list.push(json!({
+                        "plugin_id": plugin.pack.id,
+                        "plugin_name": plugin.pack.name,
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }));
+                }
             }
         }
         Value::Array(list).to_string()
@@ -506,20 +596,22 @@ impl ErikaEngine {
     #[cfg(feature = "bern-agent")]
     pub(crate) fn plugin_tools_context_hint(&self) -> Option<String> {
         let mut lines = Vec::new();
-        for plugin in &self.plugins.installed {
-            if !self.plugins.runtimes.contains_key(&plugin.pack.id) {
-                continue;
-            }
-            let Some(ext) = self.plugins.extensions.get(&plugin.pack.id) else {
-                continue;
-            };
-            for tool in &ext.agent_tools {
-                let params = tool.parameters.to_string();
-                let params_preview: String = params.chars().take(240).collect();
-                lines.push(format!(
-                    "- plugin_id=\"{}\", tool=\"{}\" ({}): {} | parameters={}",
-                    plugin.pack.id, plugin.pack.name, tool.name, tool.description, params_preview
-                ));
+        if self.state.features.plugins {
+            for plugin in &self.plugins.installed {
+                if !self.plugins.is_enabled_active(&plugin.pack.id) {
+                    continue;
+                }
+                let Some(ext) = self.plugins.extensions.get(&plugin.pack.id) else {
+                    continue;
+                };
+                for tool in &ext.agent_tools {
+                    let params = tool.parameters.to_string();
+                    let params_preview: String = params.chars().take(240).collect();
+                    lines.push(format!(
+                        "- plugin_id=\"{}\", tool=\"{}\" ({}): {} | parameters={}",
+                        plugin.pack.id, plugin.pack.name, tool.name, tool.description, params_preview
+                    ));
+                }
             }
         }
         if lines.is_empty() {
@@ -546,11 +638,24 @@ impl ErikaEngine {
                 "plugin_id 与 tool 不能为空",
             ));
         }
-        if !self.plugins.runtimes.contains_key(&plugin_id) {
+        if !self.state.features.plugins || !self.plugins.is_enabled_active(&plugin_id) {
             return Err(CommandError::new(
                 "unknown_plugin",
                 format!("插件 {plugin_id} 未启用或未运行"),
             ));
+        }
+        if !self.plugins.runtimes.contains_key(&plugin_id)
+            || !self.plugins.find(&plugin_id).is_some_and(|p| p.loaded)
+        {
+            if !self.ensure_runtime_sync(&plugin_id) {
+                let reason = self
+                    .plugins
+                    .find(&plugin_id)
+                    .map(|p| p.error.clone())
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or_else(|| format!("插件 {plugin_id} 启动失败"));
+                return Err(CommandError::new("plugin_tool_failed", reason));
+            }
         }
         let declared = self
             .plugins

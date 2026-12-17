@@ -72,9 +72,15 @@ impl Db {
         Self::check_schema(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "cache_size", -1024)?;
+        conn.pragma_update(None, "cache_size", -256)?;
+        conn.pragma_update(None, "mmap_size", 0)?;
         conn.pragma_update(None, "journal_size_limit", 8_388_608)?;
         Self::ready(conn)
+    }
+
+    /// Ask SQLite to release unused page cache memory back to the allocator.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
     /// A database of its own in memory.
@@ -354,6 +360,103 @@ impl Db {
         logged(result, "save a setting");
     }
 
+    /// Apply multiple setting writes/deletes in a single SQLite transaction.
+    pub fn set_settings_batch(&self, pairs: &[(String, Option<String>)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        logged(
+            (|| -> Result<()> {
+                let tx = catalog::transaction(&self.conn).map_err(sql_error)?;
+                let mut upsert = tx.prepare(
+                    "INSERT INTO setting (key, value) VALUES (?1, ?2)
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                )?;
+                let mut delete = tx.prepare("DELETE FROM setting WHERE key = ?1")?;
+                for (key, value) in pairs {
+                    match value {
+                        Some(v) => {
+                            upsert.execute(params![key, v])?;
+                        }
+                        None => {
+                            delete.execute([key])?;
+                        }
+                    }
+                }
+                drop(upsert);
+                drop(delete);
+                tx.commit()?;
+                Ok(())
+            })(),
+            "save a batch of settings",
+        );
+    }
+
+    /// Apply multiple setting writes/deletes in a single SQLite transaction,
+    /// skipping keys whose stored value already matches and opening no write
+    /// transaction at all when nothing changed. Returns the keys that changed.
+    pub fn set_settings_if_changed(&self, pairs: &[(String, Option<String>)]) -> Vec<String> {
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        logged(
+            (|| -> Result<Vec<String>> {
+                let mut latest: Vec<(&str, Option<&str>)> = Vec::with_capacity(pairs.len());
+                let mut index: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::with_capacity(pairs.len());
+                for (key, value) in pairs {
+                    let k = key.as_str();
+                    if let Some(&pos) = index.get(k) {
+                        latest[pos].1 = value.as_deref();
+                    } else {
+                        index.insert(k, latest.len());
+                        latest.push((k, value.as_deref()));
+                    }
+                }
+                let mut select = self
+                    .conn
+                    .prepare("SELECT value FROM setting WHERE key = ?1")?;
+                let mut to_write: Vec<(&str, Option<&str>)> = Vec::new();
+                for (key, value) in latest {
+                    let current: Option<String> = select
+                        .query_row([key], |row| row.get(0))
+                        .optional()?;
+                    if current.as_deref() != value {
+                        to_write.push((key, value));
+                    }
+                }
+                drop(select);
+                if to_write.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let tx = catalog::transaction(&self.conn).map_err(sql_error)?;
+                let mut upsert = tx.prepare(
+                    "INSERT INTO setting (key, value) VALUES (?1, ?2)
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                )?;
+                let mut delete = tx.prepare("DELETE FROM setting WHERE key = ?1")?;
+                let mut changed = Vec::with_capacity(to_write.len());
+                for (key, value) in to_write {
+                    match value {
+                        Some(v) => {
+                            upsert.execute(params![key, v])?;
+                        }
+                        None => {
+                            delete.execute([key])?;
+                        }
+                    }
+                    changed.push(key.to_string());
+                }
+                drop(upsert);
+                drop(delete);
+                tx.commit()?;
+                Ok(changed)
+            })(),
+            "save changed settings",
+        )
+        .unwrap_or_default()
+    }
+
     /// Keep what the app knows of an anime, by its dandanplay id.
     pub fn remember_anime(&self, anime: &Anime) {
         logged(
@@ -366,6 +469,33 @@ impl Db {
                 params![anime.dandanplay_id, anime.title, anime.image, now()],
             ),
             "remember an anime",
+        );
+    }
+
+    /// Batch-insert or update multiple anime rows in a single SQLite transaction.
+    pub fn remember_animes(&self, animes: &[Anime]) {
+        if animes.is_empty() {
+            return;
+        }
+        logged(
+            (|| -> Result<()> {
+                let tx = catalog::transaction(&self.conn).map_err(sql_error)?;
+                let ts = now();
+                let mut stmt = tx.prepare(
+                    "INSERT INTO anime (dandanplay_id, title, image, updated_at) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (dandanplay_id) DO UPDATE SET
+                         title = excluded.title,
+                         image = excluded.image,
+                         updated_at = excluded.updated_at",
+                )?;
+                for anime in animes {
+                    stmt.execute(params![anime.dandanplay_id, anime.title, anime.image, ts])?;
+                }
+                drop(stmt);
+                tx.commit()?;
+                Ok(())
+            })(),
+            "remember a batch of anime",
         );
     }
 

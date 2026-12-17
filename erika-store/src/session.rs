@@ -208,6 +208,10 @@ impl Db {
                 .clone(),
         }
     }
+    pub fn try_open() -> std::result::Result<Db, std::convert::Infallible> {
+        Ok(Self::open())
+    }
+    pub fn shrink_memory(&self) {}
     pub fn in_memory() -> Db {
         Db {
             state: Arc::new(Mutex::new(State::default())),
@@ -343,20 +347,74 @@ impl Db {
             }
         });
     }
-    pub fn remember_anime(&self, anime: &Anime) {
+    pub fn set_settings_batch(&self, pairs: &[(String, Option<String>)]) {
+        if pairs.is_empty() {
+            return;
+        }
         self.write(|s| {
-            let old = s.anime.get(&anime.dandanplay_id);
-            let a = portable::Anime {
-                dandanplay_id: anime.dandanplay_id,
-                title: anime.title.clone(),
-                bangumi_id: old.and_then(|a| a.bangumi_id),
-                image: if anime.image.is_empty() {
-                    old.map(|a| a.image.clone()).unwrap_or_default()
+            for (key, value) in pairs {
+                if let Some(v) = value {
+                    s.settings.insert(key.clone(), v.clone());
                 } else {
-                    anime.image.clone()
-                },
-            };
-            s.anime.insert(a.dandanplay_id, a);
+                    s.settings.remove(key);
+                }
+            }
+        });
+    }
+    pub fn set_settings_if_changed(&self, pairs: &[(String, Option<String>)]) -> Vec<String> {
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        let mut latest: Vec<(&str, Option<&str>)> = Vec::with_capacity(pairs.len());
+        let mut index: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            let k = key.as_str();
+            if let Some(&pos) = index.get(k) {
+                latest[pos].1 = value.as_deref();
+            } else {
+                index.insert(k, latest.len());
+                latest.push((k, value.as_deref()));
+            }
+        }
+        let mut changed = Vec::new();
+        self.write(|s| {
+            for (key, value) in latest {
+                let current = s.settings.get(key).map(String::as_str);
+                if current != value {
+                    if let Some(v) = value {
+                        s.settings.insert(key.to_string(), v.to_string());
+                    } else {
+                        s.settings.remove(key);
+                    }
+                    changed.push(key.to_string());
+                }
+            }
+        });
+        changed
+    }
+    pub fn remember_anime(&self, anime: &Anime) {
+        self.remember_animes(std::slice::from_ref(anime));
+    }
+    pub fn remember_animes(&self, animes: &[Anime]) {
+        if animes.is_empty() {
+            return;
+        }
+        self.write(|s| {
+            for anime in animes {
+                let old = s.anime.get(&anime.dandanplay_id);
+                let a = portable::Anime {
+                    dandanplay_id: anime.dandanplay_id,
+                    title: anime.title.clone(),
+                    bangumi_id: old.and_then(|a| a.bangumi_id),
+                    image: if anime.image.is_empty() {
+                        old.map(|a| a.image.clone()).unwrap_or_default()
+                    } else {
+                        anime.image.clone()
+                    },
+                };
+                s.anime.insert(a.dandanplay_id, a);
+            }
         });
     }
     pub fn anime(&self, id: i64) -> Option<Anime> {

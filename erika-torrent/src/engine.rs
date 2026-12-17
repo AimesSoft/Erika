@@ -47,17 +47,34 @@ pub fn is_started() -> bool {
 
 /// Whether `session` holds persisted tasks from an earlier run.
 pub fn has_persisted_tasks(session: &Path) -> bool {
+    match persisted_torrents(session) {
+        Some(torrents) => !torrents.is_empty(),
+        None => true,
+    }
+}
+
+/// Summary of persisted torrents in `session.json`: `(info_hash, is_paused)`.
+/// Returns `Some(vec)` when `session.json` is absent (empty) or valid JSON, or
+/// `None` if an existing file could not be read/parsed.
+pub fn persisted_torrents(session: &Path) -> Option<Vec<(String, bool)>> {
     let path = session.join("session.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return false;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
     };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return true;
-    };
-    value
-        .get("torrents")
-        .and_then(|torrents| torrents.as_object())
-        .is_some_and(|torrents| !torrents.is_empty())
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let torrents = value.get("torrents")?.as_object()?;
+    let mut out = Vec::with_capacity(torrents.len());
+    for entry in torrents.values() {
+        let info_hash = entry.get("info_hash")?.as_str()?.to_string();
+        let is_paused = entry
+            .get("is_paused")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        out.push((info_hash, is_paused));
+    }
+    Some(out)
 }
 
 pub(crate) fn api() -> Result<Api> {

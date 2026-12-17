@@ -4,6 +4,7 @@ use super::{Pack, Resource};
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use url::Url;
@@ -55,14 +56,27 @@ fn limit_for(resource: Resource) -> u64 {
     }
 }
 
+pub(super) fn http_agent(https_only: bool) -> &'static ureq::Agent {
+    static HTTPS_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let slot = if https_only {
+        &HTTPS_AGENT
+    } else {
+        &HTTP_AGENT
+    };
+    slot.get_or_init(|| {
+        // No business cookies or authentication headers. Defaults retain system
+        // proxy discovery; redirects carry no application credentials.
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .https_only(https_only)
+            .build()
+            .into()
+    })
+}
+
 fn fetch_once(address: &str, limit: u64) -> Result<Vec<u8>, String> {
-    // No business cookies or authentication headers. Defaults retain system
-    // proxy discovery; redirects carry no application credentials.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .https_only(address.starts_with("https://"))
-        .build()
-        .into();
+    let agent = http_agent(address.starts_with("https://"));
     let mut response = agent.get(address).call().map_err(|e| e.to_string())?;
     if response
         .headers()
@@ -193,21 +207,26 @@ fn image_format(bytes: &[u8]) -> Result<&'static str, String> {
         .with_guessed_format()
         .map_err(|_| "图片格式无效".to_string())?;
     let format = reader.format().ok_or_else(|| "图片格式无效".to_string())?;
+    let extension = match format {
+        image::ImageFormat::Png => "png",
+        image::ImageFormat::Jpeg => "jpg",
+        image::ImageFormat::WebP => "webp",
+        image::ImageFormat::Gif => "gif",
+        image::ImageFormat::Bmp => "bmp",
+        image::ImageFormat::Ico => "ico",
+        _ => return Err("图片格式无效".into()),
+    };
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(64 << 20);
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     reader.limits(limits);
-    reader.decode().map_err(|_| "图片内容无效".to_string())?;
-    match format {
-        image::ImageFormat::Png => Ok("png"),
-        image::ImageFormat::Jpeg => Ok("jpg"),
-        image::ImageFormat::WebP => Ok("webp"),
-        image::ImageFormat::Gif => Ok("gif"),
-        image::ImageFormat::Bmp => Ok("bmp"),
-        image::ImageFormat::Ico => Ok("ico"),
-        _ => Err("图片格式无效".into()),
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|_| "图片内容无效".to_string())?;
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err("图片内容无效".into());
     }
+    Ok(extension)
 }
 
 /// Run from the market/README worker, never the UI thread. Only approved

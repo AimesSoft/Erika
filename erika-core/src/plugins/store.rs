@@ -131,11 +131,7 @@ pub fn indexes() -> Vec<String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn get(address: &str) -> Result<Vec<u8>, String> {
     if address.starts_with("https://") || address.starts_with("http://") {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(20)))
-            .build()
-            .into();
-        let mut response = agent
+        let mut response = download::http_agent(address.starts_with("https://"))
             .get(address)
             .call()
             .map_err(|error| format!("{address}：{error}"))?;

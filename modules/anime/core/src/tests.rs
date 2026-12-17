@@ -1088,3 +1088,334 @@ fn watch_history_lists_bound_and_unbound_and_supports_play_open_and_remove() {
     );
     assert_eq!(engine.db.catalog_files(&work.node.id).unwrap().len(), 2);
 }
+
+#[test]
+fn progressive_episode_staging_chunks_and_flushes_cleanly() {
+    let mut engine = engine();
+    engine.async_open = true;
+    engine.state.opened = "work-1".into();
+
+    let episodes: Vec<anime::Episode> = (1..=20)
+        .map(|n| anime::Episode {
+            id: format!("ep-{n}"),
+            number: n,
+            season: 1,
+            title: anime::EpisodeTitle::Content {
+                label: format!("S01E{n:02}"),
+            },
+            note: anime::EpisodeNote::Missing,
+            caption: anime::EpisodeCaption::Missing,
+            pictured: false,
+            still: MediaSource::new(String::new()),
+            numeral: format!("{n:02}"),
+            season_marker: String::new(),
+            watched: false,
+            next: n == 1,
+            progress: 0.0,
+        })
+        .collect();
+
+    // Beat 1: metadata arrives with `episodes` empty and `listed_episodes` deferred.
+    engine.stage_episodes(episodes, true);
+    engine.rebuild_listed_episodes();
+    assert!(engine.state.episodes.is_empty());
+    assert!(engine.state.listed_episodes.is_empty());
+    assert_eq!(engine.all_episodes.len(), 20);
+    let generation = engine.episode_chunk_gen;
+
+    // Stale generation chunks are ignored.
+    engine.take_episode_chunk(generation.wrapping_sub(1));
+    assert!(engine.state.episodes.is_empty());
+
+    // Progressive chunks append 3 per beat up to 15, then flush remaining (20).
+    for expected in [3, 6, 9, 12, 15, 20] {
+        engine.take_episode_chunk(generation);
+        assert_eq!(engine.state.episodes.len(), expected);
+    }
+    assert!(engine.pending_episodes.is_empty());
+
+    // Opening the episode list modal mid-staging immediately flushes all episodes
+    // and populates `listed_episodes`; closing it reclaims `listed_episodes`.
+    let episodes2 = engine.all_episodes.clone();
+    engine.stage_episodes(episodes2, true);
+    assert!(engine.state.episodes.is_empty());
+    engine.show_episode_list(true).unwrap();
+    assert_eq!(engine.state.episodes.len(), 20);
+    assert_eq!(engine.state.listed_episodes.len(), 20);
+    assert!(engine.state.has_listed_episodes);
+    engine.show_episode_list(false).unwrap();
+    assert!(engine.state.listed_episodes.is_empty());
+    assert!(!engine.state.has_listed_episodes);
+
+    // Closing the show cancels staging and reclaims buffers.
+    let episodes3 = engine.all_episodes.clone();
+    engine.stage_episodes(episodes3, true);
+    engine.close().unwrap();
+    assert!(engine.all_episodes.is_empty());
+    assert!(engine.pending_episodes.is_empty());
+}
+
+#[test]
+fn async_open_stages_lightweight_beat1_then_body_then_film_then_episodes() {
+    use erika_anime_protocol::anime::Commands;
+
+    let mut engine = engine();
+    let (work, _, regular) = series(&engine, 5);
+    let work_id = work.node.id.0.clone();
+
+    // Populate the LRU cache first via synchronous open.
+    engine.open(work_id.clone()).unwrap();
+    assert!(engine.state.detail_wash_ready);
+    assert!(engine.state.detail_body_ready);
+    assert!(engine.state.detail_actions_ready);
+    assert!(engine.state.detail_film_ready);
+    assert_eq!(engine.state.episodes.len(), 5);
+    engine.close().unwrap();
+    assert!(!engine.state.detail_wash_ready);
+    assert!(!engine.state.detail_body_ready);
+    assert!(!engine.state.detail_actions_ready);
+    assert!(!engine.state.detail_film_ready);
+
+    // Enable async_open and reopen from LRU cache: Beat 1 must be a lightweight
+    // shell (`detail_wash_ready == false`, `detail_body_ready == false`,
+    // `detail_actions_ready == false`, `detail_film_ready == false`, empty
+    // backdrop & episodes).
+    engine.async_open = true;
+    engine.open(work_id.clone()).unwrap();
+    assert_eq!(engine.state.opened, work_id);
+    assert!(!engine.state.detail_wash_ready);
+    assert!(!engine.state.detail_body_ready);
+    assert!(!engine.state.detail_actions_ready);
+    assert!(!engine.state.detail_film_ready);
+    assert!(engine.state.episodes.is_empty());
+    assert!(engine.state.show.backdrop.url.is_empty());
+    assert_eq!(engine.state.show.title, work.node.title);
+
+    // Beat 2: cached detail arrives -> mounts detail toolbar + backdrop wash,
+    // defers metadata body, actions, and film strip.
+    let open_gen = engine.open_generation;
+    let cached = engine
+        .find_cached_detail(&work_id, "")
+        .expect("cached detail still present");
+    engine.apply_cached_detail(cached);
+    assert!(engine.state.detail_wash_ready);
+    assert!(!engine.state.detail_body_ready);
+    assert!(!engine.state.detail_actions_ready);
+    assert!(!engine.state.detail_film_ready);
+    assert!(engine.state.episodes.is_empty());
+    assert_eq!(engine.state.selected_season, regular.node.id.0);
+
+    // Stale body-ready generation is ignored.
+    engine.take_detail_body_ready(open_gen.wrapping_sub(1));
+    assert!(!engine.state.detail_body_ready);
+
+    // Beat 3: metadata body mounts, actions and film strip remain deferred.
+    engine.take_detail_body_ready(open_gen);
+    assert!(engine.state.detail_body_ready);
+    assert!(!engine.state.detail_actions_ready);
+    assert!(!engine.state.detail_film_ready);
+    assert!(engine.state.episodes.is_empty());
+
+    // Stale actions-ready generation is ignored.
+    engine.take_detail_actions_ready(open_gen.wrapping_sub(1));
+    assert!(!engine.state.detail_actions_ready);
+
+    // Beat 4: action buttons & popovers mount, film strip remains deferred.
+    engine.take_detail_actions_ready(open_gen);
+    assert!(engine.state.detail_actions_ready);
+    assert!(!engine.state.detail_film_ready);
+    assert!(engine.state.episodes.is_empty());
+
+    // Stale film-ready generation is ignored.
+    engine.take_detail_film_ready(open_gen.wrapping_sub(1));
+    assert!(!engine.state.detail_film_ready);
+
+    // Beat 5: film strip mounts empty, ready for episode chunks on Beat 6+.
+    engine.take_detail_film_ready(open_gen);
+    assert!(engine.state.detail_film_ready);
+    assert!(engine.state.episodes.is_empty());
+
+    // Beat 6+: 3 episodes then remaining 2.
+    let chunk_gen = engine.episode_chunk_gen;
+    engine.take_episode_chunk(chunk_gen);
+    assert_eq!(engine.state.episodes.len(), 3);
+    engine.take_episode_chunk(chunk_gen);
+    assert_eq!(engine.state.episodes.len(), 5);
+    assert!(engine.pending_episodes.is_empty());
+}
+
+#[test]
+fn select_day_stages_calendar_rows_on_async_desktop_and_ignores_stale_generation() {
+    use erika_anime_protocol::anime::Commands;
+
+    let mut engine = engine();
+    assert!(engine.state.calendar_rows_ready);
+
+    // Synchronous / test / wasm mode keeps `calendar_rows_ready == true`.
+    engine.select_day(2).unwrap();
+    assert_eq!(engine.state.selected_day, 2);
+    assert!(engine.state.calendar_rows_ready);
+
+    // Async desktop mode mounts only the accordion header on Beat 1, then rows on Beat 2.
+    engine.async_open = true;
+    engine.select_day(4).unwrap();
+    assert_eq!(engine.state.selected_day, 4);
+    assert!(!engine.state.calendar_rows_ready);
+    let gen4 = engine.calendar_day_gen;
+
+    // Rapid switch to another day invalidates the previous Beat-2 timer.
+    engine.select_day(5).unwrap();
+    assert_eq!(engine.state.selected_day, 5);
+    assert!(!engine.state.calendar_rows_ready);
+    let gen5 = engine.calendar_day_gen;
+    assert_ne!(gen4, gen5);
+
+    engine.take_calendar_rows_ready(gen4);
+    assert!(!engine.state.calendar_rows_ready);
+
+    engine.take_calendar_rows_ready(gen5);
+    assert!(engine.state.calendar_rows_ready);
+
+    // Selecting the already-selected day is a no-op and does not hide rows.
+    engine.select_day(5).unwrap();
+    assert!(engine.state.calendar_rows_ready);
+}
+
+#[test]
+fn normalize_backdrop_url_downgrades_legacy_tmdb_sizes_to_w780() {
+    assert_eq!(
+        content::normalize_backdrop_url("https://image.tmdb.org/t/p/w1920/bg.jpg".into()),
+        "https://image.tmdb.org/t/p/w780/bg.jpg"
+    );
+    assert_eq!(
+        content::normalize_backdrop_url("https://image.tmdb.org/t/p/w1280/bg.jpg".into()),
+        "https://image.tmdb.org/t/p/w780/bg.jpg"
+    );
+    assert_eq!(
+        content::normalize_backdrop_url("https://image.tmdb.org/t/p/original/bg.jpg".into()),
+        "https://image.tmdb.org/t/p/w780/bg.jpg"
+    );
+    assert_eq!(
+        content::normalize_backdrop_url(
+            "http://43.142.85.190/erika/img/tmdb/w1920/bg.jpg".into()
+        ),
+        "http://43.142.85.190/erika/img/tmdb/w780/bg.jpg"
+    );
+    assert_eq!(
+        content::normalize_backdrop_url(
+            "http://43.142.85.190/erika/img/tmdb/original/bg.jpg".into()
+        ),
+        "http://43.142.85.190/erika/img/tmdb/w780/bg.jpg"
+    );
+    assert_eq!(
+        content::normalize_backdrop_url("https://example.com/custom/original/bg.jpg".into()),
+        "https://example.com/custom/original/bg.jpg"
+    );
+    assert_eq!(
+        content::normalize_backdrop_url("https://image.tmdb.org/t/p/original/logo.svg".into()),
+        "https://image.tmdb.org/t/p/original/logo.svg"
+    );
+
+    let mut engine = engine();
+    let mut show = shows::untitled();
+    show.backdrop = MediaSource::new("https://image.tmdb.org/t/p/w1920/legacy.jpg");
+    engine.set_opened_show(show);
+    assert_eq!(
+        engine.state.show.backdrop.url,
+        "https://image.tmdb.org/t/p/w780/legacy.jpg"
+    );
+}
+
+#[test]
+fn opened_details_defers_background_home_and_calendar_refreshes_until_close() {
+    use erika_anime_protocol::anime::Commands;
+
+    let mut engine = engine();
+    let (work, _, _) = series(&engine, 2);
+    let work_id = work.node.id.clone();
+
+    engine.open(work_id.0.clone()).unwrap();
+    assert!(!engine.state.opened.is_empty());
+
+    // While details overlay is open, background refreshes are deferred instead
+    // of touching Home/Calendar state in the same wake.
+    engine.defer_or_refresh_watching();
+    engine.defer_or_refresh_calendar_for_work(&work_id);
+    assert!(engine.pending_watching_refresh);
+    assert_eq!(engine.pending_calendar_works, vec![work_id.clone()]);
+
+    // In synchronous mode, closing flushes deferred refreshes immediately.
+    engine.close().unwrap();
+    assert!(!engine.pending_watching_refresh);
+    assert!(engine.pending_calendar_works.is_empty());
+
+    // In async desktop mode, closing arms a deferred flush instead of doing the
+    // work synchronously on the close frame.
+    engine.async_open = true;
+    engine.open(work_id.0.clone()).unwrap();
+    engine.defer_or_refresh_watching();
+    engine.defer_or_refresh_season();
+    assert!(engine.pending_watching_refresh);
+    assert!(engine.pending_season_refresh);
+    engine.close().unwrap();
+    assert!(engine.background_refresh_armed);
+    assert!(engine.pending_watching_refresh);
+    assert!(engine.pending_season_refresh);
+
+    engine.background_refresh_armed = false;
+    engine.flush_background_refreshes();
+    assert!(!engine.pending_watching_refresh);
+    assert!(!engine.pending_season_refresh);
+}
+
+#[test]
+fn detail_cache_is_bounded_to_two_and_close_arms_idle_cleanup_without_pending_refresh() {
+    use erika_anime_protocol::anime::Commands;
+
+    let mut engine = engine();
+    let mut ids = Vec::new();
+    for id in [42_u64, 43, 44] {
+        let work = tmdb::parse_work(
+            Kind::Tv,
+            id,
+            &json!({
+                "id": id,
+                "name": format!("作品 {id}"),
+                "overview": "简介",
+                "first_air_date": "2024-01-01",
+                "poster_path": "/poster.jpg",
+                "seasons": [{"id": id * 10, "season_number": 1, "name": "第一季"}]
+            }),
+        )
+        .unwrap();
+        let season = tmdb::parse_season(
+            &work,
+            1,
+            &json!({
+                "id": id * 10,
+                "name": "第一季",
+                "season_number": 1,
+                "episodes": [{"id": id * 100 + 1, "name": "第一话", "season_number": 1, "episode_number": 1}]
+            }),
+        )
+        .unwrap();
+        let mut nodes = vec![work.node.clone(), season.node.clone()];
+        nodes.extend(season.episodes.clone());
+        engine.db.catalog_save_nodes(&nodes).unwrap();
+        ids.push(work.node.id.0);
+    }
+
+    for id in &ids {
+        engine.open(id.clone()).unwrap();
+    }
+    assert_eq!(engine.detail_cache.len(), 2);
+    assert!(engine.find_cached_detail(&ids[0], "").is_none());
+    assert!(engine.find_cached_detail(&ids[1], "").is_some());
+    assert!(engine.find_cached_detail(&ids[2], "").is_some());
+
+    engine.async_open = true;
+    engine.background_refresh_armed = false;
+    assert!(!engine.has_pending_background_refresh());
+    engine.close().unwrap();
+    assert!(engine.background_refresh_armed);
+}

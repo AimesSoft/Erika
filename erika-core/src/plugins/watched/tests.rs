@@ -15,6 +15,7 @@ fn setup() -> (ErikaEngine, View, Vec<MediaNode>) {
         pack,
         dir: PathBuf::new(),
         image: None,
+        hints: Default::default(),
         entries: vec![],
         block_words: vec![],
         loaded: true,

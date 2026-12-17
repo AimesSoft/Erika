@@ -121,7 +121,7 @@ pub struct Liberika {
     sender: Sender<Message>,
     hub: Hub,
     playback: Arc<Mutex<Playback>>,
-    capabilities: Arc<Mutex<KernelUpscalerCapabilities>>,
+    capabilities: Arc<Mutex<Option<KernelUpscalerCapabilities>>>,
     results: Arc<Mutex<Vec<OperationResult>>>,
     frames: Arc<Frames>,
     /// Single-use private open packets, addressed by random handles in the hub.
@@ -196,9 +196,7 @@ impl Liberika {
         let (sender, receiver) = channel();
         let hub: Hub = Arc::default();
         let playback = Arc::new(Mutex::new(Playback::default()));
-        let capabilities = Arc::new(Mutex::new(convert_capabilities(
-            ::liberika::renderer::probe_default_upscalers(),
-        )));
+        let capabilities = Arc::new(Mutex::new(None));
         let results = Arc::new(Mutex::new(Vec::new()));
         let frames = Arc::new(Frames::default());
         let shared = (
@@ -366,7 +364,12 @@ impl Kernel for Liberika {
     }
 
     fn upscaler_capabilities(&self) -> KernelUpscalerCapabilities {
-        self.capabilities.lock().expect("capabilities lock").clone()
+        if let Some(caps) = self.capabilities.lock().expect("capabilities lock").clone() {
+            return caps;
+        }
+        let probed = convert_capabilities(::liberika::renderer::probe_default_upscalers());
+        let mut guard = self.capabilities.lock().expect("capabilities lock");
+        guard.get_or_insert(probed).clone()
     }
 
     fn set_enhancement(&self, target: UpscalerTarget) {
@@ -1276,7 +1279,7 @@ struct Worker {
     receiver: Receiver<Message>,
     hub: Hub,
     playback: Arc<Mutex<Playback>>,
-    capabilities: Arc<Mutex<KernelUpscalerCapabilities>>,
+    capabilities: Arc<Mutex<Option<KernelUpscalerCapabilities>>>,
     results: Arc<Mutex<Vec<OperationResult>>>,
     frames: Arc<Frames>,
     players: HashMap<String, Session>,
@@ -1869,7 +1872,7 @@ impl Worker {
             if id == PLAYER {
                 let snap = session.playback(&observation);
                 if let Some(caps) = &snap.capabilities {
-                    *self.capabilities.lock().expect("capabilities lock") = caps.clone();
+                    *self.capabilities.lock().expect("capabilities lock") = Some(caps.clone());
                 }
                 *self.playback.lock().expect("playback lock") = snap;
             }

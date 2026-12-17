@@ -15,7 +15,7 @@
 Playback belongs to our own kernel, <a href="https://github.com/AimesSoft/liberika">liberika</a>; <a href="https://github.com/AimesSoft/Bern">Bern</a> compiles the interface into each platform's own native controls.</p>
 
 <p>
-<img alt="Rust" src="https://img.shields.io/badge/Rust-1.99-CE422B?style=for-the-badge&logo=rust&logoColor=white">
+<img alt="Rust" src="https://img.shields.io/badge/Rust-1.100-CE422B?style=for-the-badge&logo=rust&logoColor=white">
 <a href="https://github.com/AimesSoft/liberika"><img alt="Powered by liberika" src="https://img.shields.io/badge/Powered%20by-liberika-213A6B?style=for-the-badge"></a>
 <a href="https://github.com/AimesSoft/Bern"><img alt="Built with Bern" src="https://img.shields.io/badge/Built%20with-Bern-222222?style=for-the-badge"></a>
 </p>
@@ -266,7 +266,7 @@ The web comes in two forms: `web_app` compiles the engine into the page and depl
 
 ## Build from source
 
-Install [Rust](https://rustup.rs/) first. `rust-toolchain.toml` pins Rust 1.99.0, and the first Cargo run selects it. Then install Bern's build tool, `bern`, at the version of the Bern Erika uses:
+Install [Rust](https://rustup.rs/) first. `rust-toolchain.toml` pins Rust 1.100.1, and the first Cargo run selects it. Then install Bern's build tool, `bern`, at the version of the Bern Erika uses:
 
 ```sh
 cargo install --locked --git https://github.com/AimesSoft/Bern --rev ccfe43fb53595252e34ed9e10e0ce95beaab1339 bern-cli
