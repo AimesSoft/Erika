@@ -79,6 +79,6 @@ struct DockNativeView: View {
                 }
             }.modifier(ChatCard())
         }
-        .onChange(of: props.sent) { _ in actions.setMessage("") }
+        .onChange(of: props.sent) { actions.setMessage("") }
     }
 }
