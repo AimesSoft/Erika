@@ -86,7 +86,7 @@ fn engine() -> ErikaEngine {
     e.state.preferences.auto_match = true;
     e.plugins.saved.enabled.push(OWNER.into());
     let pack = e.plugins.find(OWNER).unwrap().pack.clone();
-    let runtime = Runtime::start(&pack, "", &[], &e.plugin_snapshot(OWNER)).unwrap();
+    let runtime = Runtime::start(&pack, "", &e.plugin_snapshot(OWNER)).unwrap();
     e.plugins.runtimes.insert(OWNER.into(), runtime);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !e.plugins.find(OWNER).unwrap().loaded {

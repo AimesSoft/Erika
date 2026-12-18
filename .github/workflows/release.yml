@@ -18,7 +18,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BERN_REV: d0dd83931fce72b9ce43c80ec626c4636ddf8af5
+  BERN_REV: fee656688c2a136b186b8a868e38e45cf41c3aa8
 
 jobs:
   # The browser half of playback, the same for every WebUI.

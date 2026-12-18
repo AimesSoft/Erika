@@ -830,6 +830,9 @@ pub fn settings_danmaku(app: erika::Client, #[session] draft: SettingsDraft) -> 
             Watch(value: app.danmaku_settings.font_family) => draft.danmaku_font_family.set(app.danmaku_settings.font_family)
             Section(title: tr! { "zh-Hans" => "显示", "en" => "Display" }) {
                 Switch(id: show_danmaku, label: tr! { "zh-Hans" => "显示弹幕", "en" => "Show danmaku" }, checked: app.preferences.show_danmaku, style: switch) => app.set_preference("show_danmaku", app.preferences.show_danmaku)
+                if app.has_danmaku_engines {
+                    Picker(id: danmaku_engine_picker, label: tr! { "zh-Hans" => "弹幕引擎", "en" => "Danmaku Engine" }, items: app.danmaku_engines, key: id, item_label: name, selected: app.danmaku_engine, style: menu) => app.set_danmaku_engine(app.danmaku_engine)
+                }
                 Column(gap: 4) {
                     Row(align: center) {
                         Text(content: tr! { "zh-Hans" => "不透明度", "en" => "Opacity" }) Spacer
@@ -1730,11 +1733,11 @@ pub fn settings_plugins(app: erika::Client, #[session] draft: PluginsDraft) -> i
                     } else {
                         Canvas(height: 12)
                         Column(gap: 8) {
-                            Text(content: tr! { "zh-Hans" => "可以导入 Erika 插件包（.epk）、插件文件夹，或 NipaPlay 的 .js 插件。", "en" => "Import an Erika plugin package (.epk), a plugin folder, or a NipaPlay .js plugin." }, style: caption, emphasis: secondary, lines: 2)
+                            Text(content: tr! { "zh-Hans" => "可以导入 Erika 插件包（.epk）或插件文件夹。", "en" => "Import an Erika plugin package (.epk) or a plugin folder." }, style: caption, emphasis: secondary, lines: 2)
                             // A television has no files to pick from.
                             if !window.tv {
                                 Row(gap: 10, align: center) {
-                                    Button(id: import_plugin_script, label: tr! { "zh-Hans" => "导入文件", "en" => "Import File" }, icon: "plus", prominence: plain, pick: draft.script, files: ".epk .js") => app.import_plugin(draft.script)
+                                    Button(id: import_plugin_script, label: tr! { "zh-Hans" => "导入文件", "en" => "Import File" }, icon: "plus", prominence: plain, pick: draft.script, files: ".epk") => app.import_plugin(draft.script)
                                     Button(id: import_plugin_folder, label: tr! { "zh-Hans" => "导入文件夹", "en" => "Import Folder" }, icon: "folder", prominence: plain, pick: draft.folder, files: "folder") => app.import_plugin(draft.folder)
                                 }
                             }

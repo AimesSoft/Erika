@@ -249,6 +249,12 @@ impl Default for ErikaEngine {
             player: player::initial(),
             matching: matching::initial(),
             danmaku_settings: danmaku::initial(),
+            danmaku_engines: vec![DanmakuEngineOption {
+                id: String::new(),
+                name: "默认（liberika 原生）".into(),
+            }],
+            has_danmaku_engines: false,
+            danmaku_engine: String::new(),
             playing: false,
             expanded: false,
             paused: false,
@@ -583,7 +589,13 @@ impl erika::Commands for ErikaEngine {
             .set_setting("danmaku.area", Some(&format!("{value:?}")));
         self.state.preferences.danmaku_area = value;
         self.apply_danmaku();
+        if self.active_danmaku_engine().is_some() {
+            self.reapply_active_danmaku_engine();
+        }
         Ok(())
+    }
+    fn set_danmaku_engine(&mut self, id: String) -> Result<(), CommandError> {
+        self.set_danmaku_engine_command(id)
     }
     fn set_hdr_output(&mut self, mode: HdrOutputMode) -> Result<(), CommandError> {
         self.set_hdr_output_mode(mode);

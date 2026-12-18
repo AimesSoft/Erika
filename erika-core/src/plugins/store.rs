@@ -1,14 +1,12 @@
 //! The market: the plugins its indexes list, and fetching one into the
-//! plugins folder. NipaPlay's market lists single scripts; Erika's lists
-//! folders of `pack.json`, the script and `icon.png`. Until Erika's market
-//! is published its index answers nothing, and only NipaPlay's shows; a
-//! debug build lists the local `erika_plugins` folder's plugins first
-//! (`build.rs`).
+//! plugins folder. Erika's market lists folders of `pack.json`, the script
+//! and `icon.png`; a debug build lists the local `erika_plugins` folder's
+//! plugins first (`build.rs`).
 //!
 //! A plugin handed around on its own is a package, `.epk`: a zip archive of
 //! its folder, `pack.json` at its root. Installed, it is that folder again.
 
-use super::pack::{Pack, PackMedia};
+use super::pack::{Pack, PackMedia, PackRequire};
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use sha2::{Digest, Sha256};
@@ -33,6 +31,21 @@ fn short_digest_hex(bytes: &[u8]) -> String {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod download;
+#[cfg(not(target_arch = "wasm32"))]
+mod external;
+
+#[cfg(not(target_arch = "wasm32"))]
+use aimes_plugin_mirror_client::{DecodedIcon, TrustedFileHashes, verify_sha256};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeMap;
+
+#[allow(dead_code)]
+pub(super) enum PackageFetchError {
+    /// The `.epk` file does not exist (HTTP 404 or local NotFound).
+    NotFound(String),
+    /// Security, integrity, corrupt archive, or transport failure.
+    Hard(String),
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Resource {
@@ -68,6 +81,23 @@ fn resource(address: &str, kind: Resource) -> Result<Vec<u8>, String> {
     }
 }
 
+fn read_package(
+    address: &str,
+    explicit_sha256: Option<&str>,
+) -> Result<Vec<u8>, PackageFetchError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        download::read_package(address, explicit_sha256)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (address, explicit_sha256);
+        Err(PackageFetchError::Hard(
+            "网页版暂时连不上插件市场".into(),
+        ))
+    }
+}
+
 pub(super) fn readme(address: &str) -> Result<Vec<u8>, String> {
     resource(address, Resource::Readme)
 }
@@ -84,10 +114,7 @@ pub(super) fn cached_image(address: &str) -> Option<String> {
     }
 }
 
-/// NipaPlay's market.
-pub const NIPAPLAY_INDEX: &str =
-    "https://raw.githubusercontent.com/AimesSoft/Nipaplay-plugins/refs/heads/main/plugins.json";
-/// Erika's own market, once it is published.
+/// Erika's own plugin market.
 pub const ERIKA_INDEX: &str =
     "https://raw.githubusercontent.com/AimesSoft/erika_plugins/refs/heads/main/plugins.json";
 /// More indexes, separated by `;`: addresses or local `plugins.json` files,
@@ -112,6 +139,11 @@ mod local {
 pub struct Listing {
     pub pack: Pack,
     pub files: Files,
+    /// Optional single-package (`.epk`) address/URL preferred on install,
+    /// with `files` (`Files::Folder`) retained as fallback.
+    pub package: Option<String>,
+    /// Optional explicit SHA-256 hex digest declared for `package`.
+    pub package_sha256: Option<String>,
     /// Its icon, where the market keeps it.
     pub image: Option<String>,
     /// Declared gallery screenshots / GIFs (`pack.json` `media`).
@@ -120,8 +152,6 @@ pub struct Listing {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Files {
-    /// A NipaPlay script.
-    Script(String),
     /// An Erika folder: its address, holding `pack.json`.
     Folder(String),
     /// A package of the local `erika_plugins` folder this build carries.
@@ -130,7 +160,7 @@ pub enum Files {
 
 /// The indexes to read.
 pub fn indexes() -> Vec<String> {
-    let mut indexes = vec![ERIKA_INDEX.to_string(), NIPAPLAY_INDEX.to_string()];
+    let mut indexes = vec![ERIKA_INDEX.to_string()];
     if let Ok(more) = std::env::var(INDEX_VARIABLE) {
         if more.trim() == "-" {
             return Vec::new();
@@ -252,69 +282,187 @@ pub fn beside(base: &str, relative: &str) -> String {
     format!("{folder}/{}", relative.trim_start_matches("./"))
 }
 
-/// The permissions a NipaPlay script declares, read from its text: its
-/// index does not list them, and the market tags plugins by them.
-pub fn declared_permissions(script: &str) -> Vec<String> {
-    let Some(start) = script.find("permissions") else {
-        return Vec::new();
-    };
-    let rest = &script[start..];
-    let (Some(open), Some(close)) = (rest.find('['), rest.find(']')) else {
-        return Vec::new();
-    };
-    if close < open {
-        return Vec::new();
-    }
-    rest[open + 1..close]
-        .split(',')
-        .map(|item| {
-            item.trim()
-                .trim_matches(|c| c == '\'' || c == '"' || c == '`')
-        })
-        .filter(|item| !item.is_empty())
-        .map(String::from)
-        .collect()
+fn is_remote_http_url(address: &str) -> bool {
+    address.starts_with("https://") || address.starts_with("http://")
 }
 
-/// The plugins one index lists.
-pub fn read_index(address: &str) -> Result<Vec<Listing>, String> {
-    let bytes = resource(address, Resource::Index)?;
+fn is_safe_relative_package_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    trimmed
+        .split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn derive_package_address(
+    index_address: &str,
+    entry: &Value,
+    pack_id: &str,
+    is_official: bool,
+    has_official_epk: Option<bool>,
+) -> Option<String> {
+    if let Some(raw) = entry
+        .get("package")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if is_remote_http_url(raw) {
+            return Some(raw.to_string());
+        }
+        let rel = raw.trim_start_matches("./");
+        if is_safe_relative_package_path(rel) {
+            return Some(beside(index_address, rel));
+        }
+        return None;
+    }
+
+    if !is_official {
+        return None;
+    }
+
+    let epk_rel = format!("dist/{pack_id}.{PACKAGE_EXTENSION}");
+    match has_official_epk {
+        Some(false) => None,
+        Some(true) | None => Some(beside(index_address, &epk_rel)),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn find_inline_icon<'a>(
+    pack_id: &str,
+    icon_address: &str,
+    inline_icons: &'a BTreeMap<String, DecodedIcon>,
+    trusted_files: &TrustedFileHashes,
+) -> Option<&'a DecodedIcon> {
+    let expected_rel = download::official_rel_path(icon_address);
+    let candidate = inline_icons
+        .get(pack_id)
+        .filter(|icon| {
+            expected_rel
+                .as_deref()
+                .is_none_or(|rel| rel == icon.path.as_str())
+        })
+        .or_else(|| {
+            expected_rel
+                .as_deref()
+                .and_then(|rel| inline_icons.values().find(|icon| icon.path == rel))
+        })?;
+    if let Some(expected_sha) = trusted_files.lookup_sha256(&candidate.path)
+        && verify_sha256(&candidate.bytes, expected_sha).is_err()
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_index_listings(
+    address: &str,
+    bytes: &[u8],
+    is_official: bool,
+    inline_icons: &BTreeMap<String, DecodedIcon>,
+    trusted_files: &TrustedFileHashes,
+    mut cache_inline: impl FnMut(&str, &[u8]) -> Option<String>,
+    mut cache_remote: impl FnMut(&str) -> Option<String>,
+) -> Result<Vec<Listing>, String> {
     let index: Value =
-        serde_json::from_slice(&bytes).map_err(|error| format!("{address}：{error}"))?;
+        serde_json::from_slice(bytes).map_err(|error| format!("{address}：{error}"))?;
     let entries = index
         .get("plugins")
         .and_then(Value::as_array)
         .ok_or_else(|| format!("{address} 里没有 plugins"))?;
     let mut listings = Vec::new();
     for entry in entries {
-        // NipaPlay lists a script by `file`; Erika a folder by `path`.
-        if let Some(file) = entry.get("file").and_then(Value::as_str) {
-            let Ok(mut pack) = Pack::from_manifest(entry) else {
+        let Some(path) = entry.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(mut pack) = Pack::from_pack(entry) else {
+            continue;
+        };
+        let folder = beside(address, path.trim_end_matches('/'));
+        if pack.github.trim().is_empty() {
+            if let Some(url) = github_url_for_raw(&folder, false) {
+                pack.github = url;
+            }
+        }
+        let epk_rel = format!("dist/{}.{PACKAGE_EXTENSION}", pack.id);
+        let has_official_epk = if is_official && !trusted_files.is_empty() {
+            Some(trusted_files.has_file(&epk_rel))
+        } else {
+            None
+        };
+        let package = derive_package_address(address, entry, &pack.id, is_official, has_official_epk);
+        let package_sha256 = entry
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let image = pack.image.as_ref().map(|image| {
+            let icon_address = format!("{folder}/{image}");
+            if let Some(decoded) =
+                find_inline_icon(&pack.id, &icon_address, inline_icons, trusted_files)
+                && let Some(cached) = cache_inline(&icon_address, &decoded.bytes)
+            {
+                return cached;
+            }
+            cache_remote(&icon_address).unwrap_or(icon_address)
+        });
+        let media = pack.media.clone();
+        listings.push(Listing {
+            pack,
+            files: Files::Folder(folder),
+            package,
+            package_sha256,
+            image,
+            media,
+        });
+    }
+    Ok(listings)
+}
+
+/// The plugins one index lists.
+pub fn read_index(address: &str) -> Result<Vec<Listing>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let fetched = download::read_index(address)?;
+        parse_index_listings(
+            address,
+            &fetched.bytes,
+            fetched.is_official,
+            &fetched.inline_icons,
+            &fetched.trusted_files,
+            download::cache_inline_icon,
+            cached_image,
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = resource(address, Resource::Index)?;
+        let index: Value =
+            serde_json::from_slice(&bytes).map_err(|error| format!("{address}：{error}"))?;
+        let entries = index
+            .get("plugins")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{address} 里没有 plugins"))?;
+        let mut listings = Vec::new();
+        for entry in entries {
+            let Some(path) = entry.get("path").and_then(Value::as_str) else {
                 continue;
             };
-            let script = beside(address, file);
-            if let Ok(text) = resource(&script, Resource::Script)
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            {
-                pack = Pack::from_manifest(&serde_json::json!({
-                    "id": pack.id, "name": pack.name, "version": pack.version,
-                    "description": pack.description, "author": pack.author,
-                    "github": pack.github, "permissions": declared_permissions(&text),
-                }))
-                .unwrap_or(pack);
-            }
-            if pack.github.trim().is_empty() {
-                if let Some(url) = github_url_for_raw(&script, true) {
-                    pack.github = url;
-                }
-            }
-            listings.push(Listing {
-                pack,
-                files: Files::Script(script),
-                image: None,
-                media: Vec::new(),
-            });
-        } else if let Some(path) = entry.get("path").and_then(Value::as_str) {
             let Ok(mut pack) = Pack::from_pack(entry) else {
                 continue;
             };
@@ -324,6 +472,13 @@ pub fn read_index(address: &str) -> Result<Vec<Listing>, String> {
                     pack.github = url;
                 }
             }
+            let package = derive_package_address(address, entry, &pack.id, false, None);
+            let package_sha256 = entry
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             let image = pack.image.as_ref().map(|image| {
                 let address = format!("{folder}/{image}");
                 cached_image(&address).unwrap_or(address)
@@ -332,12 +487,14 @@ pub fn read_index(address: &str) -> Result<Vec<Listing>, String> {
             listings.push(Listing {
                 pack,
                 files: Files::Folder(folder),
+                package,
+                package_sha256,
                 image,
                 media,
             });
         }
+        Ok(listings)
     }
-    Ok(listings)
 }
 
 /// Every index's plugins, the first index's where two list the same one,
@@ -394,6 +551,8 @@ fn local_listings() -> Vec<Listing> {
             Some(Listing {
                 pack,
                 files: Files::Local(package),
+                package: None,
+                package_sha256: None,
                 image,
                 media,
             })
@@ -471,59 +630,99 @@ pub fn folder() -> Option<PathBuf> {
     bern::storage::data_dir().map(|dir| dir.join("plugins"))
 }
 
+fn verify_package_matches_listing(package: &[u8], expected: &Pack) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(package))
+        .map_err(|_| "这不是 Erika 插件包".to_string())?;
+    let declared: Value = serde_json::from_slice(&read_entry(&mut archive, "pack.json")?)
+        .map_err(|error| format!("插件包内 pack.json 无效：{error}"))?;
+    let pack = Pack::from_pack(&declared)?;
+    if pack.id != expected.id {
+        return Err(format!(
+            "插件包 id 不匹配：期望「{}」，实际「{}」",
+            expected.id, pack.id
+        ));
+    }
+    if !expected.version.is_empty() && pack.version != expected.version {
+        return Err(format!(
+            "插件包版本不匹配：期望「{}」，实际「{}」",
+            expected.version, pack.version
+        ));
+    }
+    Ok(())
+}
+
 /// Fetch `listing` and install it, in place of an installed version.
 pub fn install(listing: &Listing) -> Result<Pack, String> {
+    let root = folder().ok_or("没有可以安装插件的地方")?;
+    install_into(&root, listing)
+}
+
+fn install_into(root: &Path, listing: &Listing) -> Result<Pack, String> {
     match &listing.files {
-        Files::Script(address) => {
-            let script = resource(address, Resource::Script)?;
-            let readme = readme(&beside(address, "README.md")).ok();
-            install_script(&listing.pack, &script, readme.as_deref())
-        }
-        Files::Local(package) => unpack(package),
+        Files::Local(package) => unpack_into(root, package),
         Files::Folder(address) => {
-            let pack_json = resource(&format!("{address}/pack.json"), Resource::Pack)?;
-            let declared: Value = serde_json::from_slice(&pack_json)
-                .map_err(|error| format!("pack.json：{error}"))?;
-            let pack = Pack::from_pack(&declared)?;
-            let script = if pack.main.is_empty() {
-                None
-            } else {
-                Some(resource(
-                    &format!("{address}/{}", pack.main),
-                    Resource::Script,
-                )?)
-            };
-            let image = match &pack.image {
-                Some(image) => Some(resource(&format!("{address}/{image}"), Resource::Image)?),
-                None => None,
-            };
-            let readme = readme(&format!("{address}/README.md")).ok();
-            let mut assets = Vec::new();
-            for file in pack.shader_files() {
-                let bytes = resource(&format!("{address}/{file}"), Resource::Script)?;
-                assets.push((file, bytes));
-            }
-            for file in pack.media_files() {
-                if let Ok(bytes) = resource(&format!("{address}/{file}"), Resource::Image) {
-                    assets.push((file, bytes));
+            if let Some(package_address) = listing.package.as_deref() {
+                match read_package(package_address, listing.package_sha256.as_deref()) {
+                    Ok(bytes) => {
+                        verify_package_matches_listing(&bytes, &listing.pack)?;
+                        return unpack_into(root, &bytes);
+                    }
+                    Err(PackageFetchError::NotFound(_)) => {
+                        // Single package does not exist on this source: fall back to folder files.
+                    }
+                    Err(PackageFetchError::Hard(err)) => {
+                        return Err(err);
+                    }
                 }
             }
-            validate_pack_shaders(&pack, |name| {
-                assets
-                    .iter()
-                    .find(|(file, _)| file == name)
-                    .map(|(_, bytes)| bytes.clone())
-                    .ok_or_else(|| format!("插件里没有 {name}"))
-            })?;
-            place(
-                &pack,
-                script.as_deref(),
-                image.as_deref(),
-                readme.as_deref(),
-                &assets,
-            )
+            install_from_folder_into(root, address)
         }
     }
+}
+
+fn install_from_folder_into(root: &Path, address: &str) -> Result<Pack, String> {
+    let pack_json = resource(&format!("{address}/pack.json"), Resource::Pack)?;
+    let declared: Value =
+        serde_json::from_slice(&pack_json).map_err(|error| format!("pack.json：{error}"))?;
+    let pack = Pack::from_pack(&declared)?;
+    let script = if pack.main.is_empty() {
+        None
+    } else {
+        Some(resource(
+            &format!("{address}/{}", pack.main),
+            Resource::Script,
+        )?)
+    };
+    let image = match &pack.image {
+        Some(image) => Some(resource(&format!("{address}/{image}"), Resource::Image)?),
+        None => None,
+    };
+    let readme = readme(&format!("{address}/README.md")).ok();
+    let mut assets = Vec::new();
+    for file in pack.shader_files() {
+        let bytes = resource(&format!("{address}/{file}"), Resource::Script)?;
+        assets.push((file, bytes));
+    }
+    for file in pack.media_files() {
+        if let Ok(bytes) = resource(&format!("{address}/{file}"), Resource::Image) {
+            assets.push((file, bytes));
+        }
+    }
+    validate_pack_shaders(&pack, |name| {
+        assets
+            .iter()
+            .find(|(file, _)| file == name)
+            .map(|(_, bytes)| bytes.clone())
+            .ok_or_else(|| format!("插件里没有 {name}"))
+    })?;
+    place_into(
+        root,
+        &pack,
+        script.as_deref(),
+        image.as_deref(),
+        readme.as_deref(),
+        &assets,
+    )
 }
 
 /// Validates every upscaler network and post-process shader declared in `pack`
@@ -553,17 +752,7 @@ fn validate_pack_shaders(
     Ok(())
 }
 
-/// Install a NipaPlay script under the declaration it was listed with,
-/// which its own `pluginManifest` replaces when it loads, with the README
-/// beside it.
-pub fn install_script(pack: &Pack, script: &[u8], readme: Option<&[u8]>) -> Result<Pack, String> {
-    let mut pack = pack.clone();
-    pack.main = "main.js".into();
-    place(&pack, Some(script), None, readme, &[])
-}
-
-/// Install a plugin the user picked: a folder with `pack.json`, or a
-/// NipaPlay script whose declaration `declared` read from it.
+/// Install a plugin folder containing `pack.json`.
 pub fn import_folder(path: &Path) -> Result<Pack, String> {
     let declared: Value = serde_json::from_slice(
         &std::fs::read(path.join("pack.json")).map_err(|_| "文件夹里没有 pack.json".to_string())?,
@@ -680,6 +869,17 @@ fn place(
     assets: &[(String, Vec<u8>)],
 ) -> Result<Pack, String> {
     let root = folder().ok_or("没有可以安装插件的地方")?;
+    place_into(&root, pack, script, image, readme, assets)
+}
+
+fn place_into(
+    root: &Path,
+    pack: &Pack,
+    script: Option<&[u8]>,
+    image: Option<&[u8]>,
+    readme: Option<&[u8]>,
+    assets: &[(String, Vec<u8>)],
+) -> Result<Pack, String> {
     let staging = root.join(format!(".{}.new", pack.id));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
@@ -747,6 +947,40 @@ pub fn remove(id: &str) {
     if let Some(root) = folder() {
         let _ = std::fs::remove_dir_all(root.join(id));
     }
+}
+
+/// Load a SHA-256-verified external JavaScript bundle declared in `pack.json`.
+///
+/// Always checks the SHA-256 digest of any cached file on disk before returning
+/// it; if the cache is missing or tampered, fetches the bundle over HTTPS,
+/// verifies its digest, and atomically writes the cache.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_verified_external(plugin_folder: &Path, req: &PackRequire) -> Result<String, String> {
+    let expected = req.sha256.trim().to_ascii_lowercase();
+    let cache_dir = plugin_folder.join("requires");
+    let cache_path = cache_dir.join(format!("{}.js", req.id));
+    if let Ok(bytes) = std::fs::read(&cache_path) {
+        let actual = format!("{:x}", Sha256::digest(&bytes));
+        if actual == expected {
+            return String::from_utf8(bytes)
+                .map_err(|_| format!("外部脚本缓存「{}」不是有效的 UTF-8 文本", req.id));
+        }
+        let _ = std::fs::remove_file(&cache_path);
+    }
+    let bytes = external::fetch_verified_external(&req.url, &expected)?;
+    if std::fs::create_dir_all(&cache_dir).is_ok() {
+        let tmp = cache_dir.join(format!(".{}.js.tmp", req.id));
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &cache_path);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| format!("外部脚本「{}」不是有效的 UTF-8 文本", req.id))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_verified_external(_plugin_folder: &Path, req: &PackRequire) -> Result<String, String> {
+    Err(format!("当前平台不支持外部脚本「{}」的离线校验加载", req.id))
 }
 
 #[cfg(test)]
@@ -894,16 +1128,6 @@ mod tests {
     }
 
     #[test]
-    fn scripts_declare_their_permissions() {
-        let script = "const pluginManifest = {\n  id: 'x',\n  permissions: ['danmaku.modify', \"ui.dialog\"],\n};";
-        assert_eq!(
-            declared_permissions(script),
-            vec!["danmaku.modify", "ui.dialog"]
-        );
-        assert!(declared_permissions("const a = 1;").is_empty());
-    }
-
-    #[test]
     fn raw_github_urls_convert_to_web_urls() {
         assert_eq!(
             github_url_for_raw(
@@ -914,10 +1138,10 @@ mod tests {
         );
         assert_eq!(
             github_url_for_raw(
-                "https://raw.githubusercontent.com/AimesSoft/Nipaplay-plugins/main/plugins/foo/bar.js",
+                "https://raw.githubusercontent.com/AimesSoft/erika_plugins/main/plugins/foo/main.js",
                 true
             ),
-            Some("https://github.com/AimesSoft/Nipaplay-plugins/blob/main/plugins/foo/bar.js".into())
+            Some("https://github.com/AimesSoft/erika_plugins/blob/main/plugins/foo/main.js".into())
         );
     }
 
@@ -934,6 +1158,385 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.ends_with("icon.png"));
         assert!(second.ends_with("icon.png"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn official_index_derives_epk_paths_and_uses_inline_icons() {
+        use aimes_plugin_mirror_client::{BootstrapFileEntry, sha256_hex};
+
+        let index_bytes = br#"{
+            "version": 1,
+            "plugins": [
+                {
+                    "id": "demo.a",
+                    "name": "Demo A",
+                    "version": "1.0.0",
+                    "category": "tools",
+                    "icon": "icon.svg",
+                    "main": "main.js",
+                    "path": "plugins/demo.a"
+                },
+                {
+                    "id": "demo.b",
+                    "name": "Demo B",
+                    "version": "1.0.0",
+                    "category": "tools",
+                    "icon": "icon.svg",
+                    "main": "main.js",
+                    "path": "plugins/demo.b"
+                }
+            ]
+        }"#;
+
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+        let mut files_map = BTreeMap::new();
+        files_map.insert(
+            "dist/demo.a.epk".to_string(),
+            BootstrapFileEntry {
+                size: 128,
+                sha256: "a".repeat(64),
+            },
+        );
+        files_map.insert(
+            "plugins/demo.a/icon.svg".to_string(),
+            BootstrapFileEntry {
+                size: svg.len() as u64,
+                sha256: sha256_hex(svg),
+            },
+        );
+        let trusted = TrustedFileHashes::from_map(files_map);
+
+        let mut inline_icons = BTreeMap::new();
+        inline_icons.insert(
+            "demo.a".to_string(),
+            DecodedIcon {
+                path: "plugins/demo.a/icon.svg".to_string(),
+                mime: "image/svg+xml".to_string(),
+                bytes: svg.to_vec(),
+            },
+        );
+
+        let mut inline_hits = Vec::new();
+        let mut remote_hits = Vec::new();
+        let listings = parse_index_listings(
+            ERIKA_INDEX,
+            index_bytes,
+            true,
+            &inline_icons,
+            &trusted,
+            |addr, _| {
+                inline_hits.push(addr.to_string());
+                Some(format!("file:///inline/{}", inline_hits.len()))
+            },
+            |addr| {
+                remote_hits.push(addr.to_string());
+                None
+            },
+        )
+        .unwrap();
+
+        assert_eq!(listings.len(), 2);
+        // `demo.a` has `dist/demo.a.epk` in trusted files -> derived `.epk` URL;
+        // `demo.b` is absent from trusted files -> skips `.epk` directly to folder.
+        assert_eq!(
+            listings[0].package.as_deref(),
+            Some("https://raw.githubusercontent.com/AimesSoft/erika_plugins/refs/heads/main/dist/demo.a.epk")
+        );
+        assert_eq!(listings[1].package, None);
+
+        // `demo.a` icon came from inline cache (no remote fetch); `demo.b` fell through to remote cache.
+        assert_eq!(inline_hits.len(), 1);
+        assert!(inline_hits[0].ends_with("/plugins/demo.a/icon.svg"));
+        assert_eq!(listings[0].image.as_deref(), Some("file:///inline/1"));
+        assert_eq!(remote_hits.len(), 1);
+        assert!(remote_hits[0].ends_with("/plugins/demo.b/icon.svg"));
+
+        // Without bootstrap hashes on official index, both default to trying `dist/<id>.epk`.
+        let fallback_listings = parse_index_listings(
+            ERIKA_INDEX,
+            index_bytes,
+            true,
+            &BTreeMap::new(),
+            &TrustedFileHashes::new(),
+            |_, _| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_listings[0].package.as_deref(),
+            Some("https://raw.githubusercontent.com/AimesSoft/erika_plugins/refs/heads/main/dist/demo.a.epk")
+        );
+        assert_eq!(
+            fallback_listings[1].package.as_deref(),
+            Some("https://raw.githubusercontent.com/AimesSoft/erika_plugins/refs/heads/main/dist/demo.b.epk")
+        );
+
+        // Third-party index: explicit safe `package` is honored, traversal is rejected, absent stays None.
+        let third_party = br#"{
+            "plugins": [
+                {
+                    "id": "third.a",
+                    "name": "Third A",
+                    "version": "1.0.0",
+                    "category": "tools",
+                    "main": "main.js",
+                    "path": "plugins/third.a",
+                    "package": "dist/third.a.epk"
+                },
+                {
+                    "id": "third.bad",
+                    "name": "Third Bad",
+                    "version": "1.0.0",
+                    "category": "tools",
+                    "main": "main.js",
+                    "path": "plugins/third.bad",
+                    "package": "../../evil.epk"
+                },
+                {
+                    "id": "third.folder",
+                    "name": "Third Folder",
+                    "version": "1.0.0",
+                    "category": "tools",
+                    "main": "main.js",
+                    "path": "plugins/third.folder"
+                }
+            ]
+        }"#;
+        let third_listings = parse_index_listings(
+            "https://example.com/store/plugins.json",
+            third_party,
+            false,
+            &BTreeMap::new(),
+            &TrustedFileHashes::new(),
+            |_, _| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            third_listings[0].package.as_deref(),
+            Some("https://example.com/store/dist/third.a.epk")
+        );
+        assert_eq!(third_listings[1].package, None);
+        assert_eq!(third_listings[2].package, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_mock_http_server(
+        routes: Vec<(String, u16, &'static str, Vec<u8>)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let max_requests = routes.len().max(1) + 8;
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(max_requests) {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                seen_clone.lock().unwrap().push(path.clone());
+
+                let matched = routes.iter().find(|(p, _, _, _)| *p == path);
+                let (status, content_type, body): (u16, &str, &[u8]) = match matched {
+                    Some((_, s, ct, b)) => (*s, ct, b.as_slice()),
+                    None => (404, "text/plain", b"not found"),
+                };
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://{addr}"), seen)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn install_prefers_epk_falls_back_on_404_and_rejects_tampered_packages() {
+        use aimes_plugin_mirror_client::sha256_hex;
+
+        let root = std::env::temp_dir().join(format!("erika-epk-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let valid_epk = package(&[
+            ("pack.json", PACK),
+            ("main.js", "// from epk"),
+            ("extra/data.txt", "ok"),
+        ]);
+        let valid_sha = sha256_hex(&valid_epk);
+
+        let wrong_id_pack = r#"{"id": "other.pack", "name": "测试", "version": "1.0.0", "category": "tools", "main": "main.js"}"#;
+        let wrong_id_epk = package(&[("pack.json", wrong_id_pack), ("main.js", "1;")]);
+
+        let wrong_ver_pack = r#"{"id": "test.pack", "name": "测试", "version": "9.9.9", "category": "tools", "main": "main.js"}"#;
+        let wrong_ver_epk = package(&[("pack.json", wrong_ver_pack), ("main.js", "1;")]);
+
+        let (base, seen) = spawn_mock_http_server(vec![
+            (
+                "/dist/test.pack.epk".into(),
+                200,
+                "application/octet-stream",
+                valid_epk,
+            ),
+            (
+                "/dist/wrong_id.epk".into(),
+                200,
+                "application/octet-stream",
+                wrong_id_epk,
+            ),
+            (
+                "/dist/wrong_ver.epk".into(),
+                200,
+                "application/octet-stream",
+                wrong_ver_epk,
+            ),
+            (
+                "/dist/html.epk".into(),
+                200,
+                "text/html",
+                b"<!doctype html><html>error</html>".to_vec(),
+            ),
+            (
+                "/plugins/test.pack/pack.json".into(),
+                200,
+                "application/json",
+                PACK.as_bytes().to_vec(),
+            ),
+            (
+                "/plugins/test.pack/main.js".into(),
+                200,
+                "application/javascript",
+                b"// from folder".to_vec(),
+            ),
+        ]);
+
+        let pack = Pack::from_pack(&serde_json::from_str(PACK).unwrap()).unwrap();
+
+        // 1. Prefers `.epk` with valid SHA-256 and never downloads folder files.
+        let listing_epk = Listing {
+            pack: pack.clone(),
+            files: Files::Folder(format!("{base}/plugins/test.pack")),
+            package: Some(format!("{base}/dist/test.pack.epk")),
+            package_sha256: Some(valid_sha),
+            image: None,
+            media: Vec::new(),
+        };
+        let installed = install_into(&root, &listing_epk).unwrap();
+        assert_eq!(installed.id, "test.pack");
+        assert_eq!(
+            std::fs::read_to_string(root.join("test.pack/main.js")).unwrap(),
+            "// from epk"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("test.pack/extra/data.txt")).unwrap(),
+            "ok"
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/plugins/test.pack/"))
+        );
+
+        // 2. HTTP 404 on `.epk` smoothly falls back to `Files::Folder`.
+        let listing_404 = Listing {
+            pack: pack.clone(),
+            files: Files::Folder(format!("{base}/plugins/test.pack")),
+            package: Some(format!("{base}/dist/missing.epk")),
+            package_sha256: None,
+            image: None,
+            media: Vec::new(),
+        };
+        let installed = install_into(&root, &listing_404).unwrap();
+        assert_eq!(installed.id, "test.pack");
+        assert_eq!(
+            std::fs::read_to_string(root.join("test.pack/main.js")).unwrap(),
+            "// from folder"
+        );
+
+        // Reset installed dir before security rejection checks.
+        let _ = std::fs::remove_dir_all(root.join("test.pack"));
+
+        // 3. SHA-256 mismatch MUST fail hard and NOT fall back to folder.
+        let listing_bad_sha = Listing {
+            pack: pack.clone(),
+            files: Files::Folder(format!("{base}/plugins/test.pack")),
+            package: Some(format!("{base}/dist/test.pack.epk")),
+            package_sha256: Some("0".repeat(64)),
+            image: None,
+            media: Vec::new(),
+        };
+        assert!(install_into(&root, &listing_bad_sha).is_err());
+        assert!(!root.join("test.pack").exists());
+
+        // 4. HTML error response on `.epk` MUST fail hard and NOT fall back.
+        let listing_html = Listing {
+            pack: pack.clone(),
+            files: Files::Folder(format!("{base}/plugins/test.pack")),
+            package: Some(format!("{base}/dist/html.epk")),
+            package_sha256: None,
+            image: None,
+            media: Vec::new(),
+        };
+        assert!(install_into(&root, &listing_html).is_err());
+        assert!(!root.join("test.pack").exists());
+
+        // 5. Mismatched `pack.json` id MUST fail hard and NOT fall back.
+        let listing_wrong_id = Listing {
+            pack: pack.clone(),
+            files: Files::Folder(format!("{base}/plugins/test.pack")),
+            package: Some(format!("{base}/dist/wrong_id.epk")),
+            package_sha256: None,
+            image: None,
+            media: Vec::new(),
+        };
+        let err = install_into(&root, &listing_wrong_id).unwrap_err();
+        assert!(err.contains("id 不匹配"), "{err}");
+        assert!(!root.join("test.pack").exists());
+        assert!(!root.join("other.pack").exists());
+
+        // 6. Mismatched `pack.json` version MUST fail hard and NOT fall back.
+        let listing_wrong_ver = Listing {
+            pack,
+            files: Files::Folder(format!("{base}/plugins/test.pack")),
+            package: Some(format!("{base}/dist/wrong_ver.epk")),
+            package_sha256: None,
+            image: None,
+            media: Vec::new(),
+        };
+        let err = install_into(&root, &listing_wrong_ver).unwrap_err();
+        assert!(err.contains("版本不匹配"), "{err}");
+        assert!(!root.join("test.pack").exists());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

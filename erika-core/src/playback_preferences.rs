@@ -235,6 +235,11 @@ impl ErikaEngine {
             Some("Full") => DanmakuArea::Full,
             _ => DanmakuArea::Half,
         };
+        self.state.danmaku_engine = self
+            .db
+            .setting("danmaku.engine")
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default();
         self.state.player.enhancement = crate::enhance::migrate_saved_enhancement(
             self.db.setting("player.enhancement").as_deref(),
         );

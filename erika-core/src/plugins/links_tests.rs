@@ -93,7 +93,7 @@ fn add_plugin(e: &mut ErikaEngine, id: &str, script: &str) {
         error: String::new(),
     });
     e.plugins.saved.enabled.push(id.into());
-    let runtime = Runtime::start(&pack, script, &[], &e.plugin_snapshot(id)).unwrap();
+    let runtime = Runtime::start(&pack, script, &e.plugin_snapshot(id)).unwrap();
     e.plugins.runtimes.insert(id.into(), runtime);
     settle(e, |e| e.plugins.find(id).unwrap().loaded);
 }
@@ -427,7 +427,7 @@ fn source_references_are_owner_scoped_and_never_recursively_resolved() {
 
 fn replace_script(e: &mut ErikaEngine, script: &str) {
     let pack = e.plugins.find(OWNER).unwrap().pack.clone();
-    let runtime = Runtime::start(&pack, script, &[], &e.plugin_snapshot(OWNER)).unwrap();
+    let runtime = Runtime::start(&pack, script, &e.plugin_snapshot(OWNER)).unwrap();
     e.plugins.runtimes.insert(OWNER.into(), runtime);
     e.plugins.find_mut(OWNER).unwrap().loaded = false;
     settle(e, |e| e.plugins.find(OWNER).unwrap().loaded);

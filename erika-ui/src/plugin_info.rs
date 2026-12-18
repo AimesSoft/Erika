@@ -1,6 +1,5 @@
 //! A plugin's page: who made it and what it may do, what can be done with
-//! it, and its `README.md` — NipaPlay's from beside its script, Erika's
-//! from its folder — shown block by block in the platform's own text.
+//! it, and its `README.md`, shown block by block in the platform's own text.
 use crate::settings::{plugin_icon, plugin_icon_props};
 use bern::prelude::*;
 use erika_protocol::erika::{self, *};

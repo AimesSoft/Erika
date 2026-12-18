@@ -276,6 +276,11 @@ impl ErikaEngine {
             .set_setting(&format!("danmaku.{key}"), Some(&persisted.to_string()));
         update_readouts(settings);
         self.apply_danmaku();
+        if matches!(key, "opacity" | "font_size" | "speed" | "track_gap_ratio")
+            && self.active_danmaku_engine().is_some()
+        {
+            self.reapply_active_danmaku_engine();
+        }
         Ok(())
     }
 
@@ -308,6 +313,11 @@ impl ErikaEngine {
             Some(if value { "true" } else { "false" }),
         );
         self.apply_danmaku();
+        if matches!(key, "block_top" | "block_bottom" | "block_scroll")
+            && self.active_danmaku_engine().is_some()
+        {
+            self.reapply_active_danmaku_engine();
+        }
         Ok(())
     }
 
@@ -334,6 +344,9 @@ impl ErikaEngine {
             Some(&max_lines_per_mode.to_string()),
         );
         self.apply_danmaku();
+        if self.active_danmaku_engine().is_some() {
+            self.reapply_active_danmaku_engine();
+        }
     }
 
     pub(super) fn set_danmaku_font_family(&mut self, family: String) {
@@ -380,6 +393,9 @@ impl ErikaEngine {
             self.state.danmaku_settings.has_block_words = !words.is_empty();
             self.save_block_words();
             self.apply_danmaku();
+            if self.active_danmaku_engine().is_some() {
+                self.reapply_active_danmaku_engine();
+            }
         }
     }
 
@@ -392,6 +408,9 @@ impl ErikaEngine {
             self.state.danmaku_settings.has_block_words = !words.is_empty();
             self.save_block_words();
             self.apply_danmaku();
+            if self.active_danmaku_engine().is_some() {
+                self.reapply_active_danmaku_engine();
+            }
         }
     }
 

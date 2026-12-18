@@ -172,6 +172,9 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
         player,
         matching,
         danmaku_settings,
+        danmaku_engines,
+        has_danmaku_engines,
+        danmaku_engine,
         playing,
         expanded,
         paused,
@@ -323,6 +326,19 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
         F::DANMAKU_SETTINGS,
         dirty,
     );
+    sync_vec(
+        danmaku_engines,
+        &src.danmaku_engines,
+        F::DANMAKU_ENGINES,
+        dirty,
+    );
+    sync_copy(
+        has_danmaku_engines,
+        src.has_danmaku_engines,
+        F::HAS_DANMAKU_ENGINES,
+        dirty,
+    );
+    sync_eq(danmaku_engine, &src.danmaku_engine, F::DANMAKU_ENGINE, dirty);
     sync_eq(title, &src.title, F::TITLE, dirty);
     sync_eq(subtitle, &src.subtitle, F::SUBTITLE, dirty);
     sync_eq(still, &src.still, F::STILL, dirty);

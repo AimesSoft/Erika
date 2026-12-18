@@ -540,8 +540,7 @@ pub mod erika {
         pub page: SettingsPage,
         pub item: SettingItem,
     }
-    /// What a plugin declares it may do, by NipaPlay's permission names,
-    /// with the network Erika's plugins may use.
+    /// What a plugin declares it may do.
     #[value]
     pub enum PluginPermission {
         #[label(tr! { "zh-Hans" => "链接解析", "en" => "Link resolution" })]
@@ -550,10 +549,8 @@ pub mod erika {
         PlayerControl,
         #[label(tr! { "zh-Hans" => "弹幕修改", "en" => "Modify danmaku" })]
         ModifyDanmaku,
-        #[label(tr! { "zh-Hans" => "弹幕渲染层", "en" => "Danmaku renderer" })]
+        #[label(tr! { "zh-Hans" => "弹幕引擎", "en" => "Danmaku engine" })]
         DanmakuRenderer,
-        #[label(tr! { "zh-Hans" => "外部脚本", "en" => "External scripts" })]
-        ExternalScript,
         #[label(tr! { "zh-Hans" => "媒体库读取", "en" => "Read library" })]
         LibraryRead,
         #[label(tr! { "zh-Hans" => "媒体库写入", "en" => "Modify library" })]
@@ -590,6 +587,9 @@ pub mod erika {
         /// access tokens, and paired remote Erika assistants.
         #[label(tr! { "zh-Hans" => "局域网助手互联", "en" => "LAN assistant interop" })]
         AgentPeers,
+        /// Load SHA-256-verified external JavaScript bundles declared in `requires`.
+        #[label(tr! { "zh-Hans" => "外部脚本", "en" => "External scripts" })]
+        ExternalScript,
     }
     #[value]
     pub struct PluginTag {
@@ -659,8 +659,6 @@ pub mod erika {
         #[content]
         pub error: String,
         pub has_settings: bool,
-        /// A NipaPlay plugin, whose version requirement Erika ignores.
-        pub nipaplay: bool,
     }
 
     #[value]
@@ -687,8 +685,7 @@ pub mod erika {
     }
 
     /// A setting a running plugin puts in playback settings: its
-    /// `pluginUIEntries` item with `placement: 'playerMenu'` (or the legacy
-    /// `danmakuMenu` spelling).
+    /// `pluginUIEntries` item with `placement: 'playerMenu'`.
     #[value]
     pub struct PluginMenuRow {
         /// `plugin/id`: what tells the rows apart.
@@ -1265,6 +1262,15 @@ pub mod erika {
         pub has_block_words: bool,
     }
 
+    /// One selectable danmaku engine: `""` is built-in liberika native, and
+    /// `"{plugin_id}:{engine_id}"` is registered by a `danmaku.renderer` plugin.
+    #[value]
+    pub struct DanmakuEngineOption {
+        pub id: String,
+        #[content]
+        pub name: String,
+    }
+
     /// A built-in danmaku block word entry.
     #[value]
     pub struct DanmakuBlockWord {
@@ -1757,6 +1763,9 @@ pub mod erika {
         pub player: PlayerState,
         pub matching: PlayerMatching,
         pub danmaku_settings: DanmakuSettings,
+        pub danmaku_engines: Vec<DanmakuEngineOption>,
+        pub has_danmaku_engines: bool,
+        pub danmaku_engine: String,
         pub playing: bool,
         /// Whether the player fills the window; otherwise it has shrunk into
         /// the mini player at the foot of the sidebar.
@@ -1922,6 +1931,9 @@ pub mod erika {
         #[errors("invalid_rate")]
         fn set_rate(&mut self, rate: f64) -> Result<(), CommandError>;
         fn set_danmaku_area(&mut self, value: DanmakuArea) -> Result<(), CommandError>;
+        /// Select the active danmaku layout engine (`""` for built-in liberika native).
+        #[errors("unknown_danmaku_engine")]
+        fn set_danmaku_engine(&mut self, id: String) -> Result<(), CommandError>;
         fn set_hdr_output(&mut self, mode: HdrOutputMode) -> Result<(), CommandError>;
         fn set_decode_backend(&mut self, backend: DecodeBackend) -> Result<(), CommandError>;
         fn set_renderer_backend(&mut self, backend: RendererBackend) -> Result<(), CommandError>;
@@ -1941,7 +1953,7 @@ pub mod erika {
         /// Download and install a plugin of the market, or its update.
         #[errors("unknown_plugin")]
         fn install_plugin(&mut self, id: String) -> Result<(), CommandError>;
-        /// Install the plugin package (`.epk`), plugin folder or NipaPlay `.js` file the user picked.
+        /// Install the plugin package (`.epk`) or plugin folder the user picked.
         fn import_plugin(&mut self, source: MediaSource) -> Result<(), CommandError>;
         #[errors("unknown_plugin")]
         fn uninstall_plugin(&mut self, id: String) -> Result<(), CommandError>;

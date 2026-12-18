@@ -146,7 +146,7 @@ pub fn help_dialog(app: erika::Client) -> impl View {
                                 Row(gap: 0) {
                                     Column(gap: 3) {
                                         Text(content: tr! { "zh-Hans" => "插件", "en" => "Plugins" }, style: headline)
-                                        Text(content: tr! { "zh-Hans" => "从插件市场安装小功能，或导入 Erika 插件包（.epk）与 NipaPlay 的 .js 插件。", "en" => "Install small extras from the plugin market, or import an Erika plugin package (.epk) or a NipaPlay .js plugin." }, emphasis: secondary, lines: 4)
+                                        Text(content: tr! { "zh-Hans" => "从插件市场安装小功能，或导入 Erika 插件包（.epk）与插件文件夹。", "en" => "Install small extras from the plugin market, or import an Erika plugin package (.epk) or plugin folder." }, emphasis: secondary, lines: 4)
                                     }
                                     Spacer
                                 }

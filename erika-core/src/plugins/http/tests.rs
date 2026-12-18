@@ -197,3 +197,69 @@ fn timeout_and_cancel_do_not_deliver_a_late_completion() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn danmaku_decompression_supports_raw_deflate_zlib_gzip_and_plain_xml() {
+    use flate2::{
+        Compression,
+        write::{DeflateEncoder, GzEncoder, ZlibEncoder},
+    };
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><i><d p="1.0,1,25,16777215,1700000000,0,0,1">测试</d></i>"#;
+
+    // 1. Plain XML
+    assert_eq!(decompress_danmaku_bytes(xml.as_bytes(), None).unwrap(), xml);
+
+    // 2. Raw RFC 1951 deflate (Bilibili comment.bilibili.com/{cid}.xml format)
+    let mut raw = DeflateEncoder::new(Vec::new(), Compression::default());
+    raw.write_all(xml.as_bytes()).unwrap();
+    let raw_bytes = raw.finish().unwrap();
+    assert_eq!(
+        decompress_danmaku_bytes(&raw_bytes, Some("deflate")).unwrap(),
+        xml
+    );
+    assert_eq!(decompress_danmaku_bytes(&raw_bytes, None).unwrap(), xml);
+
+    // 3. Zlib RFC 1950
+    let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+    zlib.write_all(xml.as_bytes()).unwrap();
+    let zlib_bytes = zlib.finish().unwrap();
+    assert_eq!(
+        decompress_danmaku_bytes(&zlib_bytes, Some("deflate")).unwrap(),
+        xml
+    );
+    assert_eq!(decompress_danmaku_bytes(&zlib_bytes, None).unwrap(), xml);
+
+    // 4. Gzip
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(xml.as_bytes()).unwrap();
+    let gz_bytes = gz.finish().unwrap();
+    assert_eq!(
+        decompress_danmaku_bytes(&gz_bytes, Some("gzip")).unwrap(),
+        xml
+    );
+    assert_eq!(decompress_danmaku_bytes(&gz_bytes, None).unwrap(), xml);
+
+    // 5. End-to-end native HTTP with Cookie/Referer/User-Agent & lowercase Location header
+    let (url, worker) = server(response(
+        "302 Found",
+        "Location: https://www.bilibili.com/video/BV1xx\r\n",
+        b"",
+    ));
+    let ans = execute(
+        Request::resolver(
+            &url,
+            &json!({
+                "Cookie": "SESSDATA=abc",
+                "Referer": "https://www.bilibili.com/",
+                "User-Agent": "ErikaTest/1.0",
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ans["headers"]["location"], "https://www.bilibili.com/video/BV1xx");
+    let incoming = worker.join().unwrap().to_ascii_lowercase();
+    assert!(incoming.contains("cookie: sessdata=abc"), "{incoming}");
+    assert!(incoming.contains("referer: https://www.bilibili.com/"), "{incoming}");
+    assert!(incoming.contains("user-agent: erikatest/1.0"), "{incoming}");
+}

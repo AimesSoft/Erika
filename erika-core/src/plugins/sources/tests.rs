@@ -172,7 +172,7 @@ fn actual_js_source_scan_waits_for_commits_and_keeps_previous_catalogue_on_cance
         item = item()
     );
     let pack = e.plugins.installed[0].pack.clone();
-    let runtime = Runtime::start(&pack, &script, &[], &e.plugin_snapshot(&pack.id)).unwrap();
+    let runtime = Runtime::start(&pack, &script, &e.plugin_snapshot(&pack.id)).unwrap();
     e.plugins.runtimes.insert(pack.id.clone(), runtime);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !e

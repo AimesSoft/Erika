@@ -219,7 +219,7 @@ fn playback_events_use_the_same_permission_filtered_context_as_the_js_snapshot()
             }
         "#;
         let pack = e.plugins.installed[0].pack.clone();
-        let runtime = Runtime::start(&pack, script, &[], &e.plugin_snapshot(&pack.id)).unwrap();
+        let runtime = Runtime::start(&pack, script, &e.plugin_snapshot(&pack.id)).unwrap();
         e.plugins.runtimes.insert(pack.id.clone(), runtime);
         e.plugin_event("mediaChanged", json!({"title":"Movie"}));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -282,7 +282,7 @@ fn actual_js_bridge_waits_for_storage_and_propagates_structured_errors() {
         media = json!(node.id)
     );
     let pack = e.plugins.installed[0].pack.clone();
-    let runtime = Runtime::start(&pack, &script, &[], &e.plugin_snapshot(&pack.id)).unwrap();
+    let runtime = Runtime::start(&pack, &script, &e.plugin_snapshot(&pack.id)).unwrap();
     e.plugins.runtimes.insert(pack.id.clone(), runtime);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

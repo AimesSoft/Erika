@@ -9,10 +9,8 @@ use bern::CommandError;
 use erika_protocol::erika::{PluginColor, PluginEntryKind, PluginMenuRow};
 use serde_json::Value;
 
-/// The current placement and its legacy spelling. Both go to playback
-/// settings; installed plugins do not have to be repackaged.
+/// Placement for settings shown in the playback settings menu.
 const PLAYER_MENU: &str = "playerMenu";
-const LEGACY_DANMAKU_MENU: &str = "danmakuMenu";
 
 /// How finely the progress line moves: the share played, in steps.
 const STRIP_STEPS: usize = 400;
@@ -30,7 +28,7 @@ pub(super) fn in_menu(entry: &Value) -> bool {
     } else {
         raw
     };
-    matches!(placement.trim(), PLAYER_MENU | LEGACY_DANMAKU_MENU)
+    placement.trim() == PLAYER_MENU
 }
 
 /// The theme color a plugin names: `accent`, `red`, `orange` or `green`.
@@ -353,10 +351,9 @@ mod tests {
     }
 
     #[test]
-    fn current_and_legacy_placements_share_playback_settings() {
-        for placement in ["playerMenu", "danmakuMenu"] {
-            assert!(in_menu(&serde_json::json!({ "placement": placement })));
-        }
+    fn player_menu_placement_routes_to_playback_settings() {
+        assert!(in_menu(&serde_json::json!({ "placement": "playerMenu" })));
+        assert!(!in_menu(&serde_json::json!({ "placement": "danmakuMenu" })));
         assert!(!in_menu(&serde_json::json!({ "id": "about" })));
     }
 

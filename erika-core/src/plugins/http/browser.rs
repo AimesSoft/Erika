@@ -116,6 +116,80 @@ async fn fetch(request: &Request) -> Result<Value, String> {
     request.response(status, headers, bytes)
 }
 
+pub(super) async fn execute_bytes(request: &Request) -> Result<(Vec<u8>, Option<String>), String> {
+    let timeout = async {
+        gloo_timers::future::TimeoutFuture::new(request.timeout.as_millis() as u32).await;
+        Err("弹幕网络请求超时".into())
+    };
+    futures_lite::future::or(timeout, fetch_bytes(request)).await
+}
+
+async fn fetch_bytes(request: &Request) -> Result<(Vec<u8>, Option<String>), String> {
+    let abort = AbortOnDrop(AbortController::new().map_err(|_| "浏览器无法创建请求".to_string())?);
+    let mut outgoing = gloo_net::http::RequestBuilder::new(&request.url)
+        .method(
+            request
+                .method
+                .parse()
+                .map_err(|_| "插件请求方法格式不正确".to_string())?,
+        )
+        .credentials(RequestCredentials::Omit)
+        .redirect(RequestRedirect::Follow)
+        .abort_signal(Some(&abort.0.signal()));
+    for (key, value) in &request.headers {
+        if forbidden_header(key, value) {
+            continue;
+        }
+        outgoing = outgoing.header(key, value);
+    }
+    let outgoing = outgoing
+        .build()
+        .map_err(|_| "浏览器无法创建请求".to_string())?;
+    let response = outgoing
+        .send()
+        .await
+        .map_err(|_| "弹幕网络请求失败".to_string())?;
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        return Err(format!("弹幕请求返回状态码 {status}"));
+    }
+    let content_encoding = response.headers().get("content-encoding");
+    let mut bytes = Vec::new();
+    if let Some(stream) = response.body() {
+        let reader = Reader(
+            stream
+                .get_reader()
+                .dyn_into::<ReadableStreamDefaultReader>()
+                .map_err(|_| "浏览器无法读取响应流".to_string())?,
+        );
+        loop {
+            let chunk = JsFuture::from(reader.0.read())
+                .await
+                .map_err(|_| "弹幕响应读取失败".to_string())?;
+            if js_sys::Reflect::get(&chunk, &JsValue::from_str("done"))
+                .ok()
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                break;
+            }
+            let value = js_sys::Reflect::get(&chunk, &JsValue::from_str("value"))
+                .map_err(|_| "弹幕响应流格式不正确".to_string())?;
+            let data = value
+                .dyn_into::<js_sys::Uint8Array>()
+                .map_err(|_| "弹幕响应流格式不正确".to_string())?;
+            let length = data.length() as usize;
+            if length > request.limit.saturating_sub(bytes.len()) {
+                return Err("弹幕响应过大".into());
+            }
+            let start = bytes.len();
+            bytes.resize(start + length, 0);
+            data.copy_to(&mut bytes[start..]);
+        }
+    }
+    Ok((bytes, content_encoding))
+}
+
 fn forbidden_header(key: &str, value: &str) -> bool {
     let key = key.to_ascii_lowercase();
     key.starts_with("proxy-")

@@ -520,7 +520,7 @@ impl ErikaEngine {
         }
     }
 
-    /// `{ type: 'play', url, title, searchTitle, headers, expiresAt }`.
+    /// `{ type: 'play', url, title, searchTitle, headers, expiresAt, danmakuUrl, danmakuHeaders, danmakuName, danmakuXml }`.
     fn play_resolved(&mut self, value: &Value) {
         if let Some(reference) = value.get("sourceItem") {
             self.play_source_reference(reference);
@@ -545,6 +545,20 @@ impl ErikaEngine {
                 return;
             }
         };
+        let danmaku_name = {
+            let raw = text_of(value, "danmakuName").trim().to_string();
+            if raw.is_empty() {
+                "弹幕".to_string()
+            } else {
+                raw
+            }
+        };
+        let danmaku_xml = text_of(value, "danmakuXml");
+        let danmaku_url = text_of(value, "danmakuUrl").trim().to_string();
+        let danmaku_headers = value
+            .get("danmakuHeaders")
+            .cloned()
+            .unwrap_or(Value::Null);
         let entry = self.plugins.resolution.as_ref().and_then(|r| r.entry);
         if let Some(source) = self
             .plugins
@@ -557,6 +571,7 @@ impl ErikaEngine {
             // were already selected against this immutable source snapshot.
             self.load_transport(Some(MediaSource::new(media)), source.start, headers, entry);
             self.refresh_playing_catalog();
+            self.attach_resolved_danmaku(danmaku_name, danmaku_xml, danmaku_url, danmaku_headers);
             return;
         }
         let title = Some(text_of(value, "title"))
@@ -566,9 +581,61 @@ impl ErikaEngine {
         let search = text_of(value, "searchTitle");
         self.end_resolution();
         self.play_link_from(&media, title, headers, entry);
+        self.attach_resolved_danmaku(danmaku_name, danmaku_xml, danmaku_url, danmaku_headers);
         if !search.trim().is_empty() {
             let _ = erika::Commands::show_matching(self, true);
             let _ = erika::Commands::search_matching(self, search);
+        }
+    }
+
+    fn attach_resolved_danmaku(
+        &mut self,
+        name: String,
+        xml: String,
+        url: String,
+        headers: Value,
+    ) {
+        if !self.state.video {
+            return;
+        }
+        if !xml.trim().is_empty() {
+            self.add_plugin_danmaku_track(&name, &xml);
+        }
+        if !url.is_empty() {
+            let revision = self.match_revision;
+            let track_name = name;
+            let pending = http::start_danmaku(
+                http::Request::danmaku(&url, &headers),
+                completion(&self.plugins.inbox, move |result| {
+                    Done::ResolvedDanmaku {
+                        revision,
+                        name: track_name,
+                        result,
+                    }
+                }),
+            );
+            self.plugins.pending_danmaku_fetch = Some(pending);
+        }
+    }
+
+    pub(super) fn resolved_danmaku_fetched(
+        &mut self,
+        revision: u64,
+        name: String,
+        result: Result<String, String>,
+    ) {
+        if !self.state.video || self.match_revision != revision {
+            return;
+        }
+        self.plugins.pending_danmaku_fetch = None;
+        match result {
+            Ok(xml) if !xml.trim().is_empty() => {
+                self.add_plugin_danmaku_track(&name, &xml);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("erika: resolved danmaku fetch failed: {error}");
+            }
         }
     }
 }

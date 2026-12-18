@@ -9,7 +9,7 @@ fn setup() -> (ErikaEngine, View, Vec<MediaNode>) {
     e.state.features.plugins = true;
     e.plugins.saved.enabled.push(OWNER.into());
     let pack = Pack::from_pack(&json!({"id":OWNER,"name":"观看测试","version":"1","category":"tools","permissions":["library.write"]})).unwrap();
-    let runtime = Runtime::start(&pack, "", &[], &json!({})).unwrap();
+    let runtime = Runtime::start(&pack, "", &json!({})).unwrap();
     e.plugins.runtimes.insert(OWNER.into(), runtime);
     e.plugins.installed.push(super::super::Installed {
         pack,
@@ -176,7 +176,7 @@ fn navigation_permission_revocation_disable_and_restarted_runtime_drop_old_work(
             }
             _ => {
                 let pack = &e.plugins.installed[0].pack;
-                let runtime = Runtime::start(pack, "", &[], &json!({})).unwrap();
+                let runtime = Runtime::start(pack, "", &json!({})).unwrap();
                 e.plugins.runtimes.insert(OWNER.into(), runtime);
             }
         }

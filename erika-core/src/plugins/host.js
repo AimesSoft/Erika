@@ -87,7 +87,7 @@ var storage = {
   },
 };
 
-// NipaPlay's, with an optional value for what the user never set.
+// Plugin text/switch settings with optional fallback values.
 var settings = {
   getText: function (entry, fallback) {
     var value = __erikaPart('text')[String(entry)];
@@ -125,9 +125,9 @@ var system = {
 };
 
 var process = {
-  start: function (executable, args, env) {
+  start: function (executable, args, env, options) {
     if (!__host.has('system.override')) return false;
-    __host.call('processStart', [String(executable), args || [], env || {}]);
+    __host.call('processStart', [String(executable), args || [], env || {}, options || {}]);
     return true;
   },
   stop: function () {
@@ -151,6 +151,25 @@ var net = {
     return new Promise(function (resolve, reject) {
       __erika.waiting[id] = { resolve: resolve, reject: reject, kind: 'network' };
       __host.call('netFetch', [id, String(url), options || {}]);
+    });
+  },
+};
+
+// Load a SHA-256-verified external bundle declared under `pack.json`'s
+// `requires`. Requires the `script.external` permission.
+var external = {
+  load: function (id) {
+    if (!__host.has('script.external')) {
+      return Promise.reject(new Error('插件没有声明 script.external 权限'));
+    }
+    var key = String(id == null ? '' : id).trim();
+    if (!key) {
+      return Promise.reject(new Error('缺少外部脚本 id'));
+    }
+    var reqId = __erika.next++;
+    return new Promise(function (resolve, reject) {
+      __erika.waiting[reqId] = { resolve: resolve, reject: reject, kind: 'external' };
+      __host.call('externalLoad', [reqId, key]);
     });
   },
 };
@@ -284,7 +303,23 @@ var extend = {
     __host.call('extendAgentTools', [Array.isArray(tools) ? tools : []]);
     return true;
   },
+  // Register a JavaScript danmaku layout engine (`danmaku.renderer`):
+  // `{ id: string, name: string }`, or `false` / `null` to unregister.
+  danmakuEngine: function (spec) {
+    if (!__host.has('danmaku.renderer')) return false;
+    __host.call('extendDanmakuEngine', [spec === undefined ? null : spec]);
+    return true;
+  },
 };
+
+function __erikaAttachDanmakuExtras() {
+  if (typeof danmaku !== 'object' || !danmaku) return;
+  danmaku.addTrack = function (name, payload) {
+    if (!__host.has('danmaku.modify')) return false;
+    __host.call('danmakuAddTrack', [String(name == null ? '' : name), payload == null ? '' : payload]);
+    return true;
+  };
+}
 
 function __erikaDrain() {
   var calls = __erika.outbox;
@@ -360,6 +395,8 @@ function __erikaSettle(id, response, error, snapshot) {
     } else if (waiting.kind === 'library') {
       try { waiting.resolve(__erikaCatalogueValue(response)); }
       catch (failure) { waiting.reject(failure); }
+    } else if (waiting.kind === 'external') {
+      waiting.resolve(!!response);
     } else {
       response.json = function () {
         return JSON.parse(response.body);
@@ -376,10 +413,8 @@ function __erikaSettle(id, response, error, snapshot) {
 function __erikaLoad(snapshot) {
   __erikaSee(snapshot);
   var exports = globalThis.__erikaPlugin || {};
-  var reply = __erikaRun(0, function () {
+  return __erikaRun(0, function () {
     if (typeof exports.onInitialize === 'function') return exports.onInitialize();
     return null;
   });
-  reply.manifest = exports.manifest || null;
-  return reply;
 }

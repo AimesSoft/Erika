@@ -31,6 +31,13 @@ impl Request {
         Ok(request)
     }
 
+    pub fn danmaku(url: &str, headers: &Value) -> Result<Self, String> {
+        let mut request = Self::fetch(url, &json!({"headers":headers}))?;
+        request.timeout = Duration::from_secs(20);
+        request.limit = 16 << 20;
+        Ok(request)
+    }
+
     pub fn fetch(url: &str, options: &Value) -> Result<Self, String> {
         if !super::links::valid_media_url(url) {
             return Err("插件请求地址格式不正确".into());
@@ -136,6 +143,132 @@ pub(super) fn start(
                 async {
                     Some(match request {
                         Ok(request) => browser::execute(&request).await,
+                        Err(error) => Err(error),
+                    })
+                },
+            )
+            .await;
+            if let Some(answer) = answer
+                && !active.load(Ordering::Acquire)
+            {
+                complete(answer);
+            }
+        });
+        Pending {
+            cancelled,
+            _cancel: send,
+        }
+    }
+}
+
+pub(super) fn decompress_danmaku_bytes(
+    bytes: &[u8],
+    content_encoding: Option<&str>,
+) -> Result<String, String> {
+    use std::io::Read;
+    const MAX_DECOMPRESSED: u64 = 64 << 20;
+    if bytes.is_empty() {
+        return Err("弹幕内容为空".into());
+    }
+    let looks_plain = |data: &[u8]| -> bool {
+        let trimmed = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+        let first = trimmed.iter().copied().find(|b| !b.is_ascii_whitespace());
+        matches!(first, Some(b'<' | b'{' | b'['))
+    };
+    if looks_plain(bytes) {
+        return Ok(String::from_utf8_lossy(bytes).into_owned());
+    }
+    let read_limited = |reader: Box<dyn Read + '_>| -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        reader
+            .take(MAX_DECOMPRESSED + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("弹幕解压失败：{e}"))?;
+        if out.len() as u64 > MAX_DECOMPRESSED {
+            return Err("弹幕解压后体积过大".into());
+        }
+        if out.is_empty() {
+            return Err("弹幕解压结果为空".into());
+        }
+        Ok(out)
+    };
+    let try_gzip = || read_limited(Box::new(flate2::read::GzDecoder::new(bytes)));
+    let try_raw_deflate = || read_limited(Box::new(flate2::read::DeflateDecoder::new(bytes)));
+    let try_zlib = || read_limited(Box::new(flate2::read::ZlibDecoder::new(bytes)));
+
+    let encoding = content_encoding
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let decoded = if bytes.starts_with(&[0x1f, 0x8b]) || encoding.contains("gzip") {
+        try_gzip()
+            .or_else(|_| try_raw_deflate())
+            .or_else(|_| try_zlib())
+    } else if encoding.contains("deflate") {
+        // Bilibili comment.bilibili.com/{cid}.xml returns raw RFC 1951 deflate;
+        // fallback covers RFC 1950 zlib streams also labeled `deflate`.
+        if bytes.len() >= 2 && bytes[0] == 0x78 {
+            try_zlib().or_else(|_| try_raw_deflate())
+        } else {
+            try_raw_deflate().or_else(|_| try_zlib())
+        }
+    } else {
+        if bytes.len() >= 2 && bytes[0] == 0x78 {
+            try_zlib()
+                .or_else(|_| try_raw_deflate())
+                .or_else(|_| try_gzip())
+        } else {
+            try_raw_deflate()
+                .or_else(|_| try_zlib())
+                .or_else(|_| try_gzip())
+        }
+        .or_else(|_| {
+            std::str::from_utf8(bytes)
+                .map(|_| bytes.to_vec())
+                .map_err(|_| "无法识别或解压弹幕响应".to_string())
+        })
+    }?;
+    Ok(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+pub(super) fn start_danmaku(
+    request: Result<Request, String>,
+    complete: impl FnOnce(Result<String, String>) + Send + 'static,
+) -> Pending {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let active = cancelled.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::spawn(move || {
+            if active.load(Ordering::Acquire) {
+                return;
+            }
+            let answer = request.and_then(|request| {
+                let (bytes, encoding) = native::execute_bytes(&request, &active)?;
+                decompress_danmaku_bytes(&bytes, encoding.as_deref())
+            });
+            if !active.load(Ordering::Acquire) {
+                complete(answer);
+            }
+        });
+        Pending { cancelled }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (send, receive) = futures_channel::oneshot::channel::<()>();
+        wasm_bindgen_futures::spawn_local(async move {
+            let answer = futures_lite::future::or(
+                async {
+                    let _ = receive.await;
+                    None
+                },
+                async {
+                    Some(match request {
+                        Ok(request) => browser::execute_bytes(&request)
+                            .await
+                            .and_then(|(bytes, encoding)| {
+                                decompress_danmaku_bytes(&bytes, encoding.as_deref())
+                            }),
                         Err(error) => Err(error),
                     })
                 },

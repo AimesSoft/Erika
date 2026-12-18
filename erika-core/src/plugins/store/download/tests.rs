@@ -1,13 +1,71 @@
 use super::*;
+use aimes_plugin_mirror_client::BootstrapIconEntry;
 
 const INDEX: &[u8] = br#"{"plugins":[]}"#;
 const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
 
+fn test_base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 #[test]
 fn only_public_official_repository_urls_are_mirrored() {
-    assert!(eligible(super::super::NIPAPLAY_INDEX));
+    assert_eq!(
+        official_rel_path(super::super::ERIKA_INDEX).as_deref(),
+        Some("plugins.json")
+    );
     assert!(eligible(super::super::ERIKA_INDEX));
+    assert!(is_official_index(super::super::ERIKA_INDEX));
+
+    // Official mirrors and raw URLs are recognized and mapped to repo-relative paths.
+    assert_eq!(
+        official_rel_path(
+            "https://raw.githubusercontent.com/AimesSoft/erika_plugins/main/dist/foo.epk"
+        )
+        .as_deref(),
+        Some("dist/foo.epk")
+    );
+    assert_eq!(
+        official_rel_path("https://plugins.aimes-soft.com/erika/dist/foo.epk").as_deref(),
+        Some("dist/foo.epk")
+    );
+    assert_eq!(
+        official_rel_path("http://43.142.85.190/plugins/erika/dist/foo.epk").as_deref(),
+        Some("dist/foo.epk")
+    );
+    assert_eq!(
+        official_rel_path(
+            "https://cdn.jsdelivr.net/gh/AimesSoft/erika_plugins@main/plugins/foo/icon.png"
+        )
+        .as_deref(),
+        Some("plugins/foo/icon.png")
+    );
+    assert!(is_official_index(
+        "https://plugins.aimes-soft.com/erika/v1/bootstrap.json"
+    ));
+
     for url in [
+        "https://raw.githubusercontent.com/AimesSoft/Nipaplay-plugins/refs/heads/main/plugins.json",
         "http://raw.githubusercontent.com/AimesSoft/erika_plugins/main/a",
         "https://raw.githubusercontent.com.evil/AimesSoft/erika_plugins/main/a",
         "https://user:secret@raw.githubusercontent.com/AimesSoft/erika_plugins/main/a",
@@ -22,74 +80,47 @@ fn only_public_official_repository_urls_are_mirrored() {
         "https://gh-proxy.com/https://raw.githubusercontent.com/AimesSoft/erika_plugins/main/a",
         "https://bgm.tv/login",
         "file:///tmp/plugins.json",
+        "/tmp/plugins.json",
     ] {
         assert!(!eligible(url), "{url}");
-        assert_eq!(candidates(url), vec![url]);
+        assert!(official_rel_path(url).is_none(), "{url}");
     }
 }
 
 #[test]
-fn original_first_and_success_stops_without_mirror_requests() {
-    let mut calls = Vec::new();
-    let bytes = read_with(super::super::ERIKA_INDEX, Resource::Index, |url| {
-        calls.push(url.to_string());
-        Ok(INDEX.to_vec())
-    })
-    .unwrap();
-    assert_eq!(bytes, INDEX);
-    assert_eq!(calls, vec![super::super::ERIKA_INDEX]);
-}
+fn official_mirror_priority_and_http_gating() {
+    aimes_plugin_mirror_client::set_preferred_origin("erika", None);
+    let spec = mirror_spec();
+    let origins = desktop_origins();
+    assert!(origins.len() >= 5);
+    assert_eq!(origins[0].base_url, "http://43.142.85.190/plugins/erika/");
+    assert!(origins[0].supports_bootstrap);
+    assert_eq!(origins[1].base_url, "https://plugins.aimes-soft.com/erika/");
+    assert!(origins[1].supports_bootstrap);
+    assert_eq!(
+        origins[2].base_url,
+        "https://cdn.jsdelivr.net/gh/AimesSoft/erika_plugins@main/"
+    );
+    assert_eq!(
+        origins[3].base_url,
+        "https://raw.githubusercontent.com/AimesSoft/erika_plugins/main/"
+    );
 
-#[test]
-fn invalid_responses_advance_in_order_once_each() {
-    let mut calls = Vec::new();
-    let bytes = read_with(super::super::ERIKA_INDEX, Resource::Index, |url| {
-        calls.push(url.to_string());
-        match calls.len() {
-            1 => Err("DNS".into()),
-            2 => Ok(b"<!doctype html><html>error</html>".to_vec()),
-            3 => Ok(br#"{"error":"rate limited"}"#.to_vec()),
-            _ => Ok(INDEX.to_vec()),
-        }
-    })
-    .unwrap();
-    assert_eq!(bytes, INDEX);
-    assert_eq!(calls, candidates(super::super::ERIKA_INDEX));
-}
+    // Without SHA-256 (`allow_http = false`), plaintext CN HTTP is strictly excluded.
+    let https_only = spec.asset_candidates_for_origins(&origins, "dist/demo.epk", false);
+    assert!(!https_only.is_empty());
+    assert!(https_only.iter().all(|u| u.starts_with("https://")));
+    assert_eq!(
+        https_only[0],
+        "https://plugins.aimes-soft.com/erika/dist/demo.epk"
+    );
 
-#[test]
-fn all_failures_report_resource_and_sources() {
-    let mut count = 0;
-    let error = read_with(super::super::ERIKA_INDEX, Resource::Pack, |_| {
-        count += 1;
-        Err("unavailable".into())
-    })
-    .unwrap_err();
-    assert_eq!(count, 4);
-    assert!(error.contains("插件声明"));
-    assert!(error.contains("原站"));
-    for mirror in MIRRORS {
-        assert!(error.contains(mirror));
-    }
-}
-
-#[test]
-fn non_market_requests_never_reach_a_mirror() {
-    for address in [
-        "https://bgm.tv/login",
-        "https://example.com/private?token=secret",
-        "/tmp/index.json",
-    ] {
-        let mut calls = Vec::new();
-        assert!(
-            read_with(address, Resource::Index, |url| {
-                calls.push(url.to_string());
-                Err("offline".into())
-            })
-            .is_err()
-        );
-        assert_eq!(calls, vec![address]);
-    }
+    // With verified SHA-256 (`allow_http = true`), CN HTTP mirror is tried first.
+    let with_http = spec.asset_candidates_for_origins(&origins, "dist/demo.epk", true);
+    assert_eq!(
+        with_http[0],
+        "http://43.142.85.190/plugins/erika/dist/demo.epk"
+    );
 }
 
 #[test]
@@ -123,24 +154,28 @@ fn validates_each_resource_without_executing_scripts() {
 }
 
 #[test]
-fn oversized_candidate_is_rejected_before_next_attempt() {
-    let mut count = 0;
-    let bytes = read_with(super::super::ERIKA_INDEX, Resource::Index, |_| {
-        count += 1;
-        if count == 1 {
-            Ok(vec![b' '; LIMIT as usize + 1])
-        } else {
-            Ok(INDEX.to_vec())
-        }
-    })
-    .unwrap();
-    assert_eq!(count, 2);
-    assert_eq!(bytes, INDEX);
+fn package_not_found_classification_never_masks_integrity_errors() {
+    assert!(is_package_not_found_error(
+        "failed to download asset 'dist/a.epk' from all origins: https://example/a.epk: unexpected HTTP status 404"
+    ));
+    assert!(!is_package_not_found_error(
+        "failed to download asset 'dist/a.epk' from all origins: http://43.142.85.190/plugins/erika/dist/a.epk: SHA-256 mismatch: expected aaa, got bbb; https://plugins.aimes-soft.com/erika/dist/a.epk: unexpected HTTP status 404"
+    ));
+    assert!(!is_package_not_found_error(
+        "failed to download asset 'dist/a.epk' from all origins: https://example/a.epk: rejected HTML body for non-HTML asset"
+    ));
+    assert!(!is_package_not_found_error(
+        "failed to download asset 'dist/a.epk' from all origins: https://example/a.epk: response body exceeds maximum size 33554432 bytes"
+    ));
+    assert!(!is_package_not_found_error(
+        "failed to download asset 'dist/a.epk' from all origins: https://example/a.epk: HTTP request failed: timeout"
+    ));
 }
 
 #[test]
 fn cache_validates_reuses_recovers_and_repairs_images() {
     let root = std::env::temp_dir().join(format!("erika-market-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let address = "https://raw.githubusercontent.com/AimesSoft/erika_plugins/main/icon.svg";
     let first = cache_image_with(&root, address, |_| Ok(SVG.to_vec())).unwrap();
@@ -172,8 +207,51 @@ fn cache_validates_reuses_recovers_and_repairs_images() {
 }
 
 #[test]
+fn inline_icon_decode_and_trusted_hash_cache_hit() {
+    let root =
+        std::env::temp_dir().join(format!("erika-inline-icon-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut raw_icons = BTreeMap::new();
+    raw_icons.insert(
+        "erika.demo".to_string(),
+        BootstrapIconEntry {
+            path: "plugins/erika.demo/icon.svg".to_string(),
+            mime: "image/svg+xml".to_string(),
+            base64: test_base64_encode(SVG),
+        },
+    );
+    let decoded = decode_inline_icons(&raw_icons, IMAGE_LIMIT as usize);
+    let icon = decoded.get("erika.demo").expect("decoded inline icon");
+    assert_eq!(icon.path, "plugins/erika.demo/icon.svg");
+    assert_eq!(icon.bytes, SVG);
+
+    let address = "https://raw.githubusercontent.com/AimesSoft/erika_plugins/refs/heads/main/plugins/erika.demo/icon.svg";
+    let cached = write_validated_image_cache(&root, address, &icon.bytes).unwrap();
+    assert!(cached.is_file());
+
+    let expected_sha = sha256_hex(SVG);
+    assert_eq!(
+        find_cached_image_by_hash(&root, address, &expected_sha),
+        Some(cached.clone())
+    );
+    assert_eq!(
+        find_cached_image_by_hash(&root, address, &"0".repeat(64)),
+        None
+    );
+
+    // Corrupting the cached file invalidates the hash-verified hit.
+    std::fs::write(&cached, b"corrupted").unwrap();
+    assert_eq!(find_cached_image_by_hash(&root, address, &expected_sha), None);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn concurrent_cache_writers_publish_complete_images() {
     let root = std::env::temp_dir().join(format!("erika-market-parallel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let paths: Vec<_> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..8)
@@ -207,22 +285,8 @@ fn live_market_mirror_resources_and_isolated_install() {
             .starts_with("erika-market-verify-")
     );
     std::fs::create_dir_all(&root).unwrap();
-    for address in [super::super::ERIKA_INDEX, super::super::NIPAPLAY_INDEX] {
-        let bytes = read_with(address, Resource::Index, |candidate| {
-            if candidate == address {
-                Err("simulated original outage".into())
-            } else {
-                fetch_once(candidate, LIMIT)
-            }
-        })
-        .unwrap();
-        let index: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        println!(
-            "mirror fallback: {address}, {} plugins",
-            index["plugins"].as_array().unwrap().len()
-        );
-    }
     let listings = super::super::read_index(super::super::ERIKA_INDEX).unwrap();
+    assert!(!listings.is_empty());
     let listing = listings
         .iter()
         .find(|listing| matches!(listing.files, super::super::Files::Folder(_)))
@@ -230,14 +294,15 @@ fn live_market_mirror_resources_and_isolated_install() {
     let pack = super::super::install(listing).unwrap();
     let folder = root.join(&pack.id);
     assert!(folder.join("pack.json").is_file());
-    assert!(folder.join(&pack.main).is_file());
+    if !pack.main.is_empty() {
+        assert!(folder.join(&pack.main).is_file());
+    }
     if let Some(image) = pack.image {
         image_format(&std::fs::read(folder.join(image)).unwrap()).unwrap();
     }
-    assert!(folder.join("README.md").is_file());
     println!(
-        "isolated install: {}, script downloaded but never executed",
-        pack.id
+        "isolated install: {}, package={:?}, script downloaded but never executed",
+        pack.id, listing.package
     );
 }
 
@@ -248,10 +313,8 @@ fn relative_addresses_keep_the_original_repository_base() {
         super::super::beside(base, "tools/icon.png"),
         "https://raw.githubusercontent.com/AimesSoft/erika_plugins/refs/heads/main/tools/icon.png"
     );
-    assert!(
-        candidates(base)
-            .iter()
-            .skip(1)
-            .all(|url| url.ends_with(base))
+    assert_eq!(
+        super::super::beside(base, "dist/demo.epk"),
+        "https://raw.githubusercontent.com/AimesSoft/erika_plugins/refs/heads/main/dist/demo.epk"
     );
 }

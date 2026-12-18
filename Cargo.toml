@@ -18,6 +18,8 @@ codegen-units = 1
 # All native HTTP callers inherit Windows Internet Settings as well as proxy
 # environment variables. Keep this here so independently built modules do too.
 ureq = { version = "3", features = ["win-system-proxy"] }
+# Shared plugin store mirror discovery, Ed25519 verification, SHA-256 integrity, and HTTP client.
+aimes-plugin-mirror-client = { git = "https://github.com/AimesSoft/plugin-mirror.git", rev = "cf426735c8641c9a2baa5f5e07642fe189754782", features = ["ureq"] }
 # Bern, at the same immutable revision as the build tool
 # (docs/dependencies.md).
 bern = { git = "https://github.com/AimesSoft/Bern", rev = "fee656688c2a136b186b8a868e38e45cf41c3aa8" }

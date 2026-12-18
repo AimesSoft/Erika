@@ -1,8 +1,6 @@
-//! Plugins: scripts the user installs from the market or imports, which
-//! extend Erika with what they declared they may do. NipaPlay's plugins run
-//! as they did there, their version requirement dropped while Erika has no
-//! market of its own; Erika's come as a folder of `pack.json`, the script
-//! and `icon.png` (see `pack.rs`).
+//! Plugins: Erika plugins the user installs from the market or imports
+//! (`.epk` packages or folders holding `pack.json`, the script and `icon.png`,
+//! see `pack.rs`), which extend Erika with what they declared they may do.
 //!
 //! Each enabled plugin runs in a JavaScript context of its own. It cannot
 //! call the engine back: before each call the engine hands it what it may
@@ -145,7 +143,7 @@ fn scan_static_hints(pack: &Pack, dir: &std::path::Path) -> StaticHints {
     let has_agent_tools = text.contains("agentTools") || text.contains("pluginInvokeTool");
     let has_resolve_url = pack.has("url.resolve") || text.contains("pluginResolveUrl");
     let has_settings_ui = text.contains("pluginUIEntries")
-        && ((!text.contains("playerMenu") && !text.contains("danmakuMenu"))
+        && (!text.contains("playerMenu")
             || text.contains("textSetting")
             || text.contains("selectSetting")
             || text.contains("settings."));
@@ -200,6 +198,12 @@ impl CachedPluginMeta {
                 })
             })
             .collect();
+        let danmaku_engines: Vec<Value> = self
+            .extensions
+            .danmaku_engines
+            .iter()
+            .map(|e| json!({ "id": e.id, "name": e.name }))
+            .collect();
         json!({
             "version": self.version,
             "fingerprint": self.fingerprint.to_string(),
@@ -217,6 +221,7 @@ impl CachedPluginMeta {
                 "density": self.extensions.density.as_ref().map(|c| overlays::color_name(c.clone())),
                 "resource_search": resource_search,
                 "agent_tools": agent_tools,
+                "danmaku_engines": danmaku_engines,
             }
         })
     }
@@ -327,6 +332,19 @@ impl CachedPluginMeta {
                         .collect()
                 })
                 .unwrap_or_default();
+            extensions.danmaku_engines = ext
+                .get("danmaku_engines")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|e| {
+                            let id = text_of(e, "id");
+                            let name = text_of(e, "name");
+                            (!id.is_empty() && !name.is_empty()).then(|| DanmakuEngineEntry { id, name })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
         }
         Some(CachedPluginMeta {
             version,
@@ -380,6 +398,13 @@ struct LibraryCache {
     version: u64,
 }
 
+/// One JavaScript danmaku layout engine registered via `extend.danmakuEngine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DanmakuEngineEntry {
+    pub id: String,
+    pub name: String,
+}
+
 /// What a running plugin added to Erika's controls (`extend`).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Extensions {
@@ -401,6 +426,8 @@ pub(crate) struct Extensions {
     pub resource_search: Option<extensions::ResourceSearchProvider>,
     /// AI assistant tools registered by this plugin (`extend.agentTools`).
     pub agent_tools: Vec<extensions::PluginAgentTool>,
+    /// JavaScript danmaku engines registered by this plugin (`extend.danmakuEngine`).
+    pub danmaku_engines: Vec<DanmakuEngineEntry>,
 }
 
 /// One upscaler model or post-process filter declared by an enabled plugin.
@@ -441,7 +468,9 @@ impl Installed {
             || self.pack.has("agent.peers")
             || self.pack.has("cli")
             || (!has_valid_cache
-                && (self.hints.has_resource_search || self.hints.has_agent_tools))
+                && (self.hints.has_resource_search
+                    || self.hints.has_agent_tools
+                    || self.pack.has("danmaku.renderer")))
     }
 
     /// Plugins that extend playback, danmaku, or player overlays and can stay
@@ -449,6 +478,7 @@ impl Installed {
     pub(super) fn is_playback_plugin(&self) -> bool {
         !self.pack.main.is_empty()
             && (self.pack.has("danmaku.modify")
+                || self.pack.has("danmaku.renderer")
                 || self.pack.has("player.control")
                 || self.pack.has("player.overlay")
                 || matches!(self.pack.category, PluginCategory::Danmaku))
@@ -489,16 +519,7 @@ fn start_runtime_blocking(
 ) -> Result<Runtime, String> {
     let script = std::fs::read_to_string(dir.join(&pack.main))
         .map_err(|error| format!("读不到 {}：{error}", pack.main))?;
-    let requires: Vec<String> = if pack.has("script.external") {
-        (0..pack.requires.len())
-            .filter_map(|index| {
-                std::fs::read_to_string(dir.join(format!("requires/{index}.js"))).ok()
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Runtime::start(pack, &script, &requires, snapshot)
+    Runtime::start(pack, &script, snapshot)
 }
 
 /// Work done on other threads.
@@ -508,12 +529,19 @@ enum Done {
     Market(Vec<store::Listing>, Vec<String>),
     Installed(String, Result<Pack, String>),
     Fetched(String, u64, u64, Result<Value, String>),
+    ExternalLoaded(String, u64, u64, String, Result<String, String>),
     ResolveTimeout(u64),
     /// The first seconds of the video at the address, measured.
     #[cfg(liberika_kernel)]
     Opening(u64, Result<Value, String>),
     /// A request of a link's resolution answered.
     Resolved(u64, Result<Value, String>),
+    /// Sidecar danmaku downloaded for a resolved `play` response (`danmakuUrl`).
+    ResolvedDanmaku {
+        revision: u64,
+        name: String,
+        result: Result<String, String>,
+    },
     SourceMetadata(
         sources::metadata::Work,
         erika_catalog::resolve::FileResolution,
@@ -594,6 +622,8 @@ pub(crate) struct Plugins {
     tool_calls: HashMap<u64, extensions::PendingToolCall>,
     /// The link a plugin is resolving.
     resolution: Option<links::Resolution>,
+    /// In-flight sidecar danmaku download triggered by `url.resolve`'s `danmakuUrl`.
+    pending_danmaku_fetch: Option<http::Pending>,
     source_metadata: sources::metadata::Queue,
     #[cfg(feature = "bern-module-anime")]
     watches: watched::Pending,
@@ -603,6 +633,8 @@ pub(crate) struct Plugins {
     last_track: String,
     chain: Option<hooks::Chain>,
     waiting_tracks: Vec<String>,
+    /// In-flight JavaScript danmaku engine layout passes (`pluginRenderDanmaku`).
+    danmaku_renders: HashMap<u64, hooks::PendingDanmakuRender>,
     /// Whether the anime module shows the episodes' mark buttons.
     watched_button: bool,
     hover_glow: bool,
@@ -643,6 +675,7 @@ impl Default for Plugins {
             active_resource_search: None,
             tool_calls: HashMap::new(),
             resolution: None,
+            pending_danmaku_fetch: None,
             source_metadata: sources::metadata::Queue::default(),
             #[cfg(feature = "bern-module-anime")]
             watches: watched::Pending::default(),
@@ -650,6 +683,7 @@ impl Default for Plugins {
             last_track: String::new(),
             chain: None,
             waiting_tracks: Vec::new(),
+            danmaku_renders: HashMap::new(),
             watched_button: false,
             hover_glow: false,
             library_version: 0,
@@ -867,11 +901,6 @@ impl PluginDocSource {
                 let bytes = store::readme(&url).ok()?;
                 Some((String::from_utf8_lossy(&bytes).into_owned(), url))
             }
-            store::Files::Script(address) => {
-                let url = store::beside(address, "README.md");
-                let bytes = store::readme(&url).ok()?;
-                Some((String::from_utf8_lossy(&bytes).into_owned(), url))
-            }
         }
     }
 
@@ -890,10 +919,6 @@ impl PluginDocSource {
             store::Files::Local(package) => store::cache_package_asset(&self.id, package, &rel),
             store::Files::Folder(folder) => {
                 let remote = format!("{folder}/{rel}");
-                Some(store::cached_image(&remote).unwrap_or(remote))
-            }
-            store::Files::Script(script) => {
-                let remote = store::beside(script, &rel);
                 Some(store::cached_image(&remote).unwrap_or(remote))
             }
         }
@@ -1268,11 +1293,6 @@ impl ErikaEngine {
                 .collect();
             vec![Done::Scanned(scanned)]
         });
-        // `--load-js <file>` or `--load-js=<file>`: install and turn on a
-        // script, as NipaPlay's desktop builds do, for trying one out.
-        for script in load_js_arguments(std::env::args()) {
-            let _ = self.import_plugin_command(MediaSource::file(script));
-        }
         self.refresh_enhancements();
         self.apply_enhancement();
         self.apply_filter();
@@ -1394,6 +1414,11 @@ impl ErikaEngine {
                 #[cfg(liberika_kernel)]
                 Done::Opening(_, Err(_)) => eprintln!("erika: opening profile unavailable"),
                 Done::Resolved(tag, answer) => self.resolver_fetched(tag, answer),
+                Done::ResolvedDanmaku {
+                    revision,
+                    name,
+                    result,
+                } => self.resolved_danmaku_fetched(revision, name, result),
                 Done::ResolveTimeout(tag) => {
                     if self
                         .plugins
@@ -1411,6 +1436,9 @@ impl ErikaEngine {
                 Done::ResourceSearchTimeout(tag) => self.resource_search_timeout(tag),
                 Done::Fetched(id, instance, request, answer) => {
                     self.plugin_fetched(&id, instance, request, answer);
+                }
+                Done::ExternalLoaded(id, instance, request, require_id, source) => {
+                    self.plugin_external_loaded(&id, instance, request, &require_id, source);
                 }
             }
         }
@@ -1985,6 +2013,10 @@ impl ErikaEngine {
     }
 
     fn plugin_answered(&mut self, id: &str, purpose: Purpose, result: Result<Value, String>) {
+        if let Purpose::ExternalExec(request) = purpose {
+            self.plugin_external_executed(id, request, result);
+            return;
+        }
         let reply = match result {
             Ok(reply) => reply,
             Err(error) => {
@@ -1993,6 +2025,7 @@ impl ErikaEngine {
                     Purpose::Resolve(_)
                     | Purpose::Suggest(_)
                     | Purpose::Danmaku(_)
+                    | Purpose::DanmakuRender(_)
                     | Purpose::ResourceSearch(_)
                     | Purpose::Tool(_) => {
                         self.plugin_hook_answered(id, purpose, None, Some(error))
@@ -2023,14 +2056,6 @@ impl ErikaEngine {
         }
         let error = reply.get("error").and_then(Value::as_str).map(String::from);
         if purpose == Purpose::Load {
-            if let Some(manifest) = reply.get("manifest").filter(|m| m.is_object())
-                && let Some(plugin) = self.plugins.find_mut(id)
-                && plugin.pack.nipaplay
-                && let Ok(mut pack) = Pack::from_manifest(manifest)
-            {
-                pack.main = plugin.pack.main.clone();
-                plugin.pack = pack;
-            }
             match &error {
                 Some(error) => self.plugin_failed(id, error.clone()),
                 None => {
@@ -2063,6 +2088,12 @@ impl ErikaEngine {
             && error.is_none()
         {
             self.plugin_said(id, reply.get("value"));
+            if self
+                .active_danmaku_engine()
+                .is_some_and(|(plugin_id, _)| plugin_id == id)
+            {
+                self.reapply_active_danmaku_engine();
+            }
         }
         let calls = reply
             .get("calls")
@@ -2148,6 +2179,7 @@ impl ErikaEngine {
         if matches!(
             purpose,
             Purpose::Danmaku(_)
+                | Purpose::DanmakuRender(_)
                 | Purpose::Resolve(_)
                 | Purpose::Suggest(_)
                 | Purpose::ResourceSearch(_)
@@ -2264,6 +2296,9 @@ impl ErikaEngine {
             "processStart" if pack.has("system.override") => self.start_process(id, args),
             "processStop" if pack.has("system.override") => self.stop_process(id),
             "netFetch" if pack.has("network") => self.plugin_fetch(id, args),
+            "externalLoad" if pack.has("script.external") => {
+                self.plugin_external_load(id, args)
+            }
             #[cfg(feature = "bern-module-anime")]
             "librarySetEpisodeWatched" if pack.has("library.write") => {
                 if let (Some(anime), Some(episode)) = (
@@ -2372,6 +2407,49 @@ impl ErikaEngine {
             }
             "extendResourceSearch" => self.register_resource_search(id, &pack, args),
             "extendAgentTools" => self.register_agent_tools(id, args),
+            "extendDanmakuEngine" if pack.has("danmaku.renderer") => {
+                self.register_danmaku_engine(id, &pack, args);
+            }
+            "danmakuAddTrack" if pack.has("danmaku.modify") => {
+                let raw_name = text(0);
+                let track_name = if raw_name.trim().is_empty() {
+                    pack.name.clone()
+                } else {
+                    raw_name.trim().to_string()
+                };
+                match args.get(1) {
+                    Some(Value::String(contents)) if !contents.trim().is_empty() => {
+                        self.add_plugin_danmaku_track(&track_name, contents);
+                    }
+                    Some(Value::Array(items)) => {
+                        let comments: Vec<liberika_plugin::Comment> = items
+                            .iter()
+                            .filter_map(liberika_plugin::Comment::from_value)
+                            .collect();
+                        if !comments.is_empty() {
+                            let json = liberika_plugin::comments_json(&comments).to_string();
+                            self.add_plugin_danmaku_track(&track_name, &json);
+                        }
+                    }
+                    Some(Value::Object(map)) => {
+                        if let Some(items) = map
+                            .get("comments")
+                            .or_else(|| map.get("items"))
+                            .and_then(Value::as_array)
+                        {
+                            let comments: Vec<liberika_plugin::Comment> = items
+                                .iter()
+                                .filter_map(liberika_plugin::Comment::from_value)
+                                .collect();
+                            if !comments.is_empty() {
+                                let json = liberika_plugin::comments_json(&comments).to_string();
+                                self.add_plugin_danmaku_track(&track_name, &json);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             "__later" => self.plugin_later(id, args),
             _ => {}
         }
@@ -2427,6 +2505,149 @@ impl ErikaEngine {
         self.plugin_controls_changed();
         self.show_plugin_overlays();
         self.sync_plugin_extensions_state();
+        self.sync_danmaku_engines();
+    }
+
+    fn register_danmaku_engine(&mut self, id: &str, pack: &Pack, args: &[Value]) {
+        let entry = self.plugins.extensions.entry(id.into()).or_default();
+        match args.first() {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => {
+                entry.danmaku_engines.clear();
+            }
+            Some(Value::Array(list)) => {
+                let mut engines = Vec::new();
+                for item in list {
+                    if let Some(parsed) = parse_danmaku_engine_entry(item, &pack.name)
+                        && !engines
+                            .iter()
+                            .any(|existing: &DanmakuEngineEntry| existing.id == parsed.id)
+                    {
+                        engines.push(parsed);
+                    }
+                }
+                entry.danmaku_engines = engines;
+            }
+            Some(spec) => {
+                if let Some(parsed) = parse_danmaku_engine_entry(spec, &pack.name) {
+                    if let Some(existing) = entry
+                        .danmaku_engines
+                        .iter_mut()
+                        .find(|e| e.id == parsed.id)
+                    {
+                        existing.name = parsed.name;
+                    } else {
+                        entry.danmaku_engines.push(parsed);
+                    }
+                }
+            }
+        }
+        self.apply_extensions();
+        if self
+            .active_danmaku_engine()
+            .is_some_and(|(plugin_id, _)| plugin_id == id)
+        {
+            self.reapply_active_danmaku_engine();
+        }
+    }
+
+    /// Return `(plugin_id, engine_id)` if a `danmaku.renderer` plugin engine is
+    /// currently selected and enabled; `None` means built-in liberika native.
+    pub(crate) fn active_danmaku_engine(&self) -> Option<(String, String)> {
+        if !self.state.features.plugins || self.state.danmaku_engine.is_empty() {
+            return None;
+        }
+        let (plugin_id, engine_id) = self.state.danmaku_engine.split_once(':')?;
+        if !self.plugins.is_enabled_active(plugin_id) {
+            return None;
+        }
+        if !self
+            .plugins
+            .find(plugin_id)
+            .is_some_and(|p| p.pack.has("danmaku.renderer"))
+        {
+            return None;
+        }
+        Some((plugin_id.to_string(), engine_id.to_string()))
+    }
+
+    /// Rebuild `state.danmaku_engines` and fall back to built-in liberika
+    /// native (`""`) if the previously selected engine plugin was disabled or
+    /// uninstalled.
+    pub(crate) fn sync_danmaku_engines(&mut self) {
+        let mut options = vec![DanmakuEngineOption {
+            id: String::new(),
+            name: "默认（liberika 原生）".into(),
+        }];
+        if self.state.features.plugins {
+            for plugin in &self.plugins.installed {
+                if !self.plugins.is_enabled_active(&plugin.pack.id)
+                    || !plugin.pack.has("danmaku.renderer")
+                {
+                    continue;
+                }
+                let Some(ext) = self.plugins.extensions.get(&plugin.pack.id) else {
+                    continue;
+                };
+                for engine in &ext.danmaku_engines {
+                    let full_id = format!("{}:{}", plugin.pack.id, engine.id);
+                    if !options.iter().any(|existing| existing.id == full_id) {
+                        options.push(DanmakuEngineOption {
+                            id: full_id,
+                            name: engine.name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        self.state.danmaku_engines = options;
+        self.state.has_danmaku_engines = self.state.danmaku_engines.len() > 1;
+        if !self.state.danmaku_engine.is_empty()
+            && !self
+                .state
+                .danmaku_engines
+                .iter()
+                .any(|o| o.id == self.state.danmaku_engine)
+        {
+            let owner = self
+                .state
+                .danmaku_engine
+                .split_once(':')
+                .map(|(plugin_id, _)| plugin_id);
+            let owner_pending = self.plugins.scanning
+                || (self.state.features.plugins
+                    && owner.is_some_and(|p| {
+                        self.plugins.is_enabled_active(p)
+                            && (self.plugins.waiting.iter().any(|w| w == p)
+                                || self.plugins.starting_runtimes.contains(p))
+                    }));
+            if !owner_pending {
+                self.state.danmaku_engine.clear();
+                self.reapply_active_danmaku_engine();
+            }
+        }
+    }
+
+    pub(crate) fn set_danmaku_engine_command(&mut self, id: String) -> Result<(), CommandError> {
+        let id = id.trim().to_string();
+        if !id.is_empty()
+            && !self
+                .state
+                .danmaku_engines
+                .iter()
+                .any(|option| option.id == id)
+        {
+            return Err(CommandError::new(
+                "unknown_danmaku_engine",
+                format!("没有弹幕引擎 {id}"),
+            ));
+        }
+        self.state.danmaku_engine = id.clone();
+        self.db.set_setting(
+            "danmaku.engine",
+            (!id.is_empty()).then_some(id.as_str()),
+        );
+        self.reapply_active_danmaku_engine();
+        Ok(())
     }
 
     /// The account sync brought what was kept of the plugins from another
@@ -2670,6 +2891,155 @@ impl ErikaEngine {
             .settle(request, answer, &snapshot);
     }
 
+    /// Load a SHA-256-verified external script declared in `pack.requires`.
+    fn plugin_external_load(&mut self, id: &str, args: &[Value]) {
+        let Some(request) = args.first().and_then(Value::as_u64) else {
+            return;
+        };
+        let require_id = args
+            .get(1)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let Some(runtime) = self.plugins.runtimes.get(id) else {
+            return;
+        };
+        if runtime.external_loads.contains_key(&request) {
+            return;
+        }
+        let instance = runtime.instance;
+        if runtime.loaded_externals.contains(&require_id) {
+            let snapshot = self.plugin_snapshot(id);
+            if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+                runtime.settle(request, Ok(json!(true)), &snapshot);
+            }
+            return;
+        }
+        let Some(plugin) = self.plugins.find(id) else {
+            return;
+        };
+        let Some(req) = plugin
+            .pack
+            .requires
+            .iter()
+            .find(|item| item.id == require_id)
+            .cloned()
+        else {
+            let snapshot = self.plugin_snapshot(id);
+            if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+                runtime.settle(
+                    request,
+                    Err(format!("pack.json 未声明外部脚本「{require_id}」")),
+                    &snapshot,
+                );
+            }
+            return;
+        };
+        let folder = plugin.dir.clone();
+        if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+            runtime.external_loads.insert(request, require_id.clone());
+        }
+        let owner = id.to_string();
+        let finish = completion(&self.plugins.inbox, move |source| {
+            Done::ExternalLoaded(owner, instance, request, require_id, source)
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::thread::Builder::new()
+                .name("erika-plugin-ext".into())
+                .spawn(move || {
+                    finish(store::load_verified_external(&folder, &req));
+                })
+                .ok();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            finish(store::load_verified_external(&folder, &req));
+        }
+    }
+
+    fn plugin_external_loaded(
+        &mut self,
+        id: &str,
+        instance: u64,
+        request: u64,
+        require_id: &str,
+        source: Result<String, String>,
+    ) {
+        let allowed = self.state.features.plugins
+            && self.plugins.enabled(id)
+            && self
+                .plugins
+                .find(id)
+                .is_some_and(|p| p.pack.has("script.external"));
+        let Some(runtime) = self
+            .plugins
+            .runtimes
+            .get_mut(id)
+            .filter(|r| r.instance == instance && r.external_loads.contains_key(&request))
+        else {
+            return;
+        };
+        if !allowed {
+            runtime.external_loads.remove(&request);
+            let snapshot = self.plugin_snapshot(id);
+            if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+                runtime.settle(request, Err("插件外部脚本权限已撤销".into()), &snapshot);
+            }
+            return;
+        }
+        if runtime.loaded_externals.contains(require_id) {
+            runtime.external_loads.remove(&request);
+            let snapshot = self.plugin_snapshot(id);
+            if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+                runtime.settle(request, Ok(json!(true)), &snapshot);
+            }
+            return;
+        }
+        match source {
+            Ok(code) => {
+                runtime.eval_external(request, code);
+            }
+            Err(error) => {
+                runtime.external_loads.remove(&request);
+                let snapshot = self.plugin_snapshot(id);
+                if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+                    runtime.settle(request, Err(error), &snapshot);
+                }
+            }
+        }
+    }
+
+    fn plugin_external_executed(
+        &mut self,
+        id: &str,
+        request: u64,
+        result: Result<Value, String>,
+    ) {
+        let Some(require_id) = self
+            .plugins
+            .runtimes
+            .get_mut(id)
+            .and_then(|runtime| runtime.external_loads.remove(&request))
+        else {
+            return;
+        };
+        let answer = match result {
+            Ok(_) => {
+                if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+                    runtime.loaded_externals.insert(require_id);
+                }
+                Ok(json!(true))
+            }
+            Err(error) => Err(error),
+        };
+        let snapshot = self.plugin_snapshot(id);
+        if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
+            runtime.settle(request, answer, &snapshot);
+        }
+    }
+
     /// A handler's promise settled: an action's text, or a hook's result.
     fn plugin_later(&mut self, id: &str, args: &[Value]) {
         let tag = args.first().and_then(Value::as_u64).unwrap_or(0);
@@ -2705,6 +3075,20 @@ impl ErikaEngine {
                 if let Some(value) = value.as_str() {
                     command.env(key, value);
                 }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let window_mode = args
+                .get(3)
+                .and_then(|v| v.get("window"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if matches!(window_mode, "minimized" | "hidden") {
+                command.creation_flags(CREATE_NO_WINDOW);
             }
         }
         match command.spawn() {
@@ -2842,9 +3226,7 @@ impl ErikaEngine {
         .find(|url| url.starts_with("https://") || url.starts_with("http://"))
         .map(String::from)
         .unwrap_or_else(|| {
-            if pack.nipaplay {
-                "https://github.com/AimesSoft/Nipaplay-plugins".to_string()
-            } else if pack.id.starts_with("erika.") {
+            if pack.id.starts_with("erika.") {
                 format!(
                     "https://github.com/AimesSoft/erika_plugins/tree/main/plugins/{}",
                     pack.id
@@ -2889,7 +3271,7 @@ impl ErikaEngine {
             error: installed
                 .map(|plugin| plugin.error.clone())
                 .unwrap_or_default(),
-            // What goes in the danmaku menu is not on the plugin's page.
+            // What goes in the player menu is not on the plugin's page.
             has_settings: installed.is_some_and(|plugin| {
                 plugin.entries.iter().any(|entry| !overlays::in_menu(entry))
                     || (plugin.entries.is_empty()
@@ -2897,7 +3279,6 @@ impl ErikaEngine {
                         && self.plugins.enabled(&plugin.pack.id)
                         && plugin.hints.has_settings_ui)
             }),
-            nipaplay: pack.nipaplay,
         }
     }
 
@@ -3167,10 +3548,7 @@ impl ErikaEngine {
         }
         self.plugins.busy.push(id.clone());
         in_background(&self.plugins.inbox, move || {
-            let result = store::install(&listing).and_then(|pack| {
-                fetch_requires(&pack)?;
-                Ok(pack)
-            });
+            let result = store::install(&listing);
             vec![Done::Installed(id, result)]
         });
         self.show_plugins();
@@ -3184,7 +3562,7 @@ impl ErikaEngine {
         let path = bern::files::file_path(&source.url).ok_or_else(|| {
             CommandError::new(
                 "invalid_plugin",
-                "请选择本地的插件包、插件文件夹或 .js 文件",
+                "请选择本地的 Erika 插件包（.epk）或插件文件夹",
             )
         })?;
         let id = path
@@ -3202,12 +3580,8 @@ impl ErikaEngine {
             } else if package {
                 store::import_package(&path)
             } else {
-                import_script(&path)
-            }
-            .and_then(|pack| {
-                fetch_requires(&pack)?;
-                Ok(pack)
-            });
+                Err("请选择本地的 Erika 插件包（.epk）或插件文件夹".into())
+            };
             vec![Done::Installed(id, result)]
         });
         Ok(())
@@ -3417,70 +3791,33 @@ impl ErikaEngine {
     }
 }
 
-/// The scripts `--load-js` names on the command line.
-fn load_js_arguments(arguments: impl Iterator<Item = String>) -> Vec<PathBuf> {
-    let mut scripts = Vec::new();
-    let mut arguments = arguments.skip(1);
-    while let Some(argument) = arguments.next() {
-        if argument == "--load-js" {
-            if let Some(path) = arguments.next() {
-                scripts.push(PathBuf::from(path));
-            }
-        } else if let Some(path) = argument.strip_prefix("--load-js=") {
-            scripts.push(PathBuf::from(path));
-        }
-    }
-    scripts
-}
-
-/// Download the scripts a plugin requires into its folder, numbered in
-/// order: they run before it.
-fn fetch_requires(pack: &Pack) -> Result<(), String> {
-    if pack.requires.is_empty() || !pack.has("script.external") {
-        return Ok(());
-    }
-    let folder = store::folder()
-        .ok_or("没有可以安装插件的地方")?
-        .join(&pack.id)
-        .join("requires");
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    for (index, external) in pack.requires.iter().enumerate() {
-        let script = store::get(&external.url)?;
-        std::fs::write(folder.join(format!("{index}.js")), script)
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
-}
-
-/// Import a NipaPlay script: its `pluginManifest` is read by running it
-/// in a context of its own.
-fn import_script(path: &std::path::Path) -> Result<Pack, String> {
-    let script = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let manifest = manifest_of(&script)?;
-    let pack = Pack::from_manifest(&manifest)?;
-    let readme = std::fs::read(path.with_file_name("README.md")).ok();
-    store::install_script(&pack, script.as_bytes(), readme.as_deref())
-}
-
-/// The `pluginManifest` a script declares, read in a context of its own.
-fn manifest_of(script: &str) -> Result<Value, String> {
-    let context = bern::script::Context::with_policy(bern::script::CliPolicy::deny_all())
-        .map_err(|error| error.to_string())?;
-    let stubs = "var __s = new Proxy(function(){ return __s; }, { get: function(){ return __s; } });\
-                 var player = __s, danmaku = __s, ui = __s, storage = __s, settings = __s, dev = __s, system = __s, process = __s, plugin = __s, net = __s, library = __s, extend = __s;\n";
-    let source = format!(
-        "{stubs}{script}\n;(typeof pluginManifest === 'undefined' ? null : JSON.parse(JSON.stringify(pluginManifest)));"
-    );
-    let evaluation = context.eval(source);
-    let value = block_on(evaluation).map_err(|error| error.to_string())?;
-    if value.is_object() {
-        Ok(value)
+fn parse_danmaku_engine_entry(spec: &Value, default_name: &str) -> Option<DanmakuEngineEntry> {
+    let obj = spec.as_object()?;
+    let raw_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let id = if raw_id.is_empty() {
+        "default".to_string()
     } else {
-        Err("脚本里没有 pluginManifest".into())
-    }
+        raw_id.to_string()
+    };
+    let raw_name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let name = if raw_name.is_empty() {
+        default_name.to_string()
+    } else {
+        raw_name.to_string()
+    };
+    Some(DanmakuEngineEntry { id, name })
 }
 
 /// Wait for an evaluation on a worker thread.
+#[cfg(feature = "bern-agent")]
 pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
     use std::task::{Context, Poll, Wake, Waker};
     struct Thread(std::thread::Thread);
@@ -3506,16 +3843,6 @@ mod engine_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn load_js_names_scripts() {
-        let arguments =
-            ["erika", "--load-js", "/a.js", "--other", "--load-js=/b.js"].map(String::from);
-        assert_eq!(
-            load_js_arguments(arguments.into_iter()),
-            vec![PathBuf::from("/a.js"), PathBuf::from("/b.js")]
-        );
-    }
 
     #[test]
     fn saved_state_round_trips() {

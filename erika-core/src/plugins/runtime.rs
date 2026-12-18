@@ -4,9 +4,9 @@
 //! engine as it does.
 
 use super::pack::Pack;
-use bern::script::{Context, Evaluation, Value};
+use bern::script::{Context, Evaluation, ScriptLimits, Value};
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,12 +28,16 @@ pub enum Purpose {
     Resolve(u64),
     /// The comments of a load, passed along the plugins in turn.
     Danmaku(u64),
+    /// A JavaScript danmaku engine layout pass (`pluginRenderDanmaku`).
+    DanmakuRender(u64),
     /// Folders to download a torrent into.
     Suggest(u64),
     /// Torrent/magnet resource search for the downloader modal.
     ResourceSearch(u64),
     /// AI assistant tool call (`pluginInvokeTool`).
     Tool(u64),
+    /// Evaluating a SHA-256-verified external script requested via `external.load(id)`.
+    ExternalExec(u64),
     /// A request's answer, or reading back what continuations queued.
     Settle,
 }
@@ -59,20 +63,26 @@ pub fn engine_waker() -> Waker {
 pub struct Runtime {
     pub(super) instance: u64,
     pub(super) fetches: HashMap<u64, super::http::Pending>,
+    pub(super) external_loads: HashMap<u64, String>,
+    pub(super) loaded_externals: HashSet<String>,
     context: Context,
     wake: Waker,
     running: VecDeque<(Evaluation, Purpose)>,
 }
 
 impl Runtime {
-    /// A context running `pack`'s `script`, after the scripts it requires.
-    pub fn start(
-        pack: &Pack,
-        script: &str,
-        requires: &[String],
-        snapshot: &Value,
-    ) -> Result<Runtime, String> {
-        let context = Context::with_policy(pack.cli_policy()).map_err(|error| error.to_string())?;
+    /// A context running `pack`'s `script`.
+    pub fn start(pack: &Pack, script: &str, snapshot: &Value) -> Result<Runtime, String> {
+        let context = if pack.has("danmaku.renderer") || pack.has("script.external") {
+            let limits = ScriptLimits::default()
+                .with_memory_limit(256 * 1024 * 1024)
+                .with_stack_limit(2 * 1024 * 1024)
+                .with_max_interrupt_ticks(4000);
+            Context::with_policy_and_limits(pack.cli_policy(), limits)
+        } else {
+            Context::with_policy(pack.cli_policy())
+        }
+        .map_err(|error| error.to_string())?;
         let config = json!({
             "id": pack.id,
             "name": pack.name,
@@ -80,19 +90,14 @@ impl Runtime {
             "permissions": pack.permissions,
         });
         let mut source = format!(
-            "var __erikaConfig = {config};\n{HOST}\n{}\n",
+            "var __erikaConfig = {config};\n{HOST}\n{}\n__erikaAttachDanmakuExtras();\n",
             liberika_plugin::PRELUDE
         );
-        for required in requires {
-            source.push_str(required);
-            source.push_str("\n;\n");
-        }
         source.push_str(script);
         // Read the plugin's declarations in the same evaluation: a web
         // view's context forgets top-level `const` once it ends.
         source.push_str(
             "\n;globalThis.__erikaPlugin = {\n\
-             get manifest() { return typeof pluginManifest === 'undefined' ? undefined : pluginManifest; },\n\
              get entries() { return typeof pluginUIEntries === 'undefined' ? undefined : pluginUIEntries; },\n\
              get blockWords() { return typeof pluginBlockWords === 'undefined' ? undefined : pluginBlockWords; },\n\
              get onInitialize() { return typeof pluginOnInitialize === 'function' ? pluginOnInitialize : undefined; },\n\
@@ -102,6 +107,7 @@ impl Runtime {
              get onEvent() { return typeof pluginOnEvent === 'function' ? pluginOnEvent : undefined; },\n\
              get handleAction() { return typeof pluginHandleUIAction === 'function' ? pluginHandleUIAction : undefined; },\n\
              get resolveUrl() { return typeof pluginResolveUrl === 'function' ? pluginResolveUrl : undefined; },\n\
+             get renderDanmaku() { return typeof pluginRenderDanmaku === 'function' ? pluginRenderDanmaku : undefined; },\n\
              get downloadSuggestions() { return typeof pluginDownloadSuggestions === 'function' ? pluginDownloadSuggestions : undefined; },\n\
              get searchResources() {\n\
                if (typeof pluginSearchResources !== 'function') return undefined;\n\
@@ -135,6 +141,8 @@ impl Runtime {
         let mut runtime = Runtime {
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             fetches: HashMap::new(),
+            external_loads: HashMap::new(),
+            loaded_externals: HashSet::new(),
             context,
             wake: engine_waker(),
             running: VecDeque::new(),
@@ -181,6 +189,10 @@ impl Runtime {
         // What the request's continuations queue runs after the answer's
         // evaluation has read the queue: read it once more.
         self.drain();
+    }
+
+    pub fn eval_external(&mut self, request: u64, source: String) {
+        self.eval(source, Purpose::ExternalExec(request));
     }
 
     pub fn drain(&mut self) {
@@ -240,7 +252,6 @@ mod tests {
                 return watched.watched ? 'done' : 'wrong';
             }
         "#,
-            &[],
             &json!({}),
         )
         .unwrap();

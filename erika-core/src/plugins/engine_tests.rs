@@ -1,19 +1,19 @@
-//! A NipaPlay plugin, run in Boa through the engine as the app runs it.
+//! Erika plugin integration tests run in Boa through the engine as the app runs them.
 
 use super::*;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+fn write_erika_plugin(parent: &std::path::Path, dir_name: &str, pack: Value, script: &str) -> PathBuf {
+    let dir = parent.join(dir_name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("pack.json"), serde_json::to_vec(&pack).unwrap()).unwrap();
+    std::fs::write(dir.join("main.js"), script).unwrap();
+    dir
+}
+
 const ECHO: &str = r#"
-const pluginManifest = {
-  id: 'test.echo',
-  name: '回声',
-  version: '1.0.0',
-  minHostVersion: '9.9.9',
-  description: '测试用插件',
-  author: 'Erika',
-  permissions: ['ui.dialog', 'danmaku.modify', 'storage'],
-};
 const pluginBlockWords = ['剧透', '刷屏/哈{5,}/'];
 var pluginUIEntries = [
   { id: 'hello', title: '打招呼' },
@@ -73,22 +73,35 @@ fn row<'a>(engine: &'a ErikaEngine, id: &str) -> Option<&'a Plugin> {
 }
 
 #[test]
-fn a_nipaplay_plugin_runs_as_it_did_there() {
+fn an_erika_plugin_runs_end_to_end() {
     let folder = folder();
-    let script = folder.join("echo.js");
-    std::fs::write(&script, ECHO).unwrap();
+    let plugin_dir = write_erika_plugin(
+        &folder,
+        "src-echo",
+        json!({
+            "id": "test.echo",
+            "name": "回声",
+            "version": "1.0.0",
+            "description": "测试用插件",
+            "author": "Erika",
+            "category": "danmaku",
+            "permissions": ["ui.dialog", "danmaku.modify", "storage"],
+            "main": "main.js",
+        }),
+        ECHO,
+    );
     let mut engine = ErikaEngine::default();
     engine.plugins_wake();
     engine
-        .import_plugin_command(MediaSource::file(&script))
+        .import_plugin_command(MediaSource::file(&plugin_dir))
         .unwrap();
     settle(&mut engine, |engine| {
         row(engine, "test.echo").is_some_and(|p| p.loaded)
     });
 
-    // Imported, turned on and loaded, its version requirement dropped.
+    // Imported, turned on and loaded.
     let plugin = row(&engine, "test.echo").unwrap();
-    assert!(plugin.installed && plugin.enabled && plugin.nipaplay && plugin.has_settings);
+    assert!(plugin.installed && plugin.enabled && plugin.has_settings);
     assert!(plugin.unsupported.is_empty(), "{}", plugin.unsupported);
     assert_eq!(plugin.category, PluginCategory::Danmaku);
     assert!(engine.plugins.block_words().contains(&"剧透".to_string()));
@@ -154,6 +167,7 @@ fn a_nipaplay_plugin_runs_as_it_did_there() {
     engine.uninstall_plugin_command("test.echo".into()).unwrap();
     assert!(!folder.join("test.echo").exists());
     assert!(row(&engine, "test.echo").is_none());
+    let _ = std::fs::remove_dir_all(&plugin_dir);
 }
 
 #[test]
@@ -281,13 +295,13 @@ function pluginHandleUIAction(id) {
     let _ = std::fs::remove_dir_all(&plugin_dir);
 }
 
-/// Every plugin of NipaPlay's real market installs and loads. It reads the
+/// Every plugin of Erika's real market installs and loads. It reads the
 /// network: `cargo test -p erika-core real_market -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn the_real_market_installs_and_loads() {
     folder();
-    let (listings, errors) = store::read_index(store::NIPAPLAY_INDEX)
+    let (listings, errors) = store::read_index(store::ERIKA_INDEX)
         .map(|listings| (listings, Vec::<String>::new()))
         .unwrap();
     assert!(errors.is_empty() && !listings.is_empty());
@@ -397,10 +411,6 @@ fn erikas_own_plugins_install_and_load() {
 }
 
 const RESOLVER: &str = r#"
-const pluginManifest = {
-  id: 'test.resolver', name: '解析', version: '1.0.0', minHostVersion: '1.0.0',
-  permissions: ['url.resolve'],
-};
 function pluginResolveUrl(input) {
   if (!input.state) {
     if (input.url.indexOf('https://example.com/watch/') !== 0) return null;
@@ -421,14 +431,25 @@ function pluginResolveUrl(input) {
 #[test]
 fn a_plugin_resolves_a_link_in_rounds() {
     let folder = folder();
-    let script = folder.join("resolver.js");
-    std::fs::write(&script, RESOLVER).unwrap();
+    let plugin_dir = write_erika_plugin(
+        &folder,
+        "src-resolver",
+        json!({
+            "id": "test.resolver",
+            "name": "解析",
+            "version": "1.0.0",
+            "category": "tools",
+            "permissions": ["url.resolve"],
+            "main": "main.js",
+        }),
+        RESOLVER,
+    );
     let mut engine = ErikaEngine::default();
     let kernel = Arc::new(crate::player::tests::FakeKernel::default());
     engine.kernel = Some(kernel.clone());
     engine.plugins_wake();
     engine
-        .import_plugin_command(MediaSource::file(&script))
+        .import_plugin_command(MediaSource::file(&plugin_dir))
         .unwrap();
     settle(&mut engine, |engine| {
         row(engine, "test.resolver").is_some_and(|p| p.loaded)
@@ -459,17 +480,29 @@ fn a_plugin_resolves_a_link_in_rounds() {
     engine
         .uninstall_plugin_command("test.resolver".into())
         .unwrap();
+    let _ = std::fs::remove_dir_all(&plugin_dir);
 }
 
-/// A kernel that keeps the comments it is given, by track.
+/// A kernel that keeps the comments (and raw payloads) it is given, by track.
 #[derive(Default)]
-struct Shown(Mutex<BTreeMap<String, Vec<String>>>);
+struct Shown {
+    texts: Mutex<BTreeMap<String, Vec<String>>>,
+    raw: Mutex<BTreeMap<String, String>>,
+}
 
 impl crate::kernel::Kernel for Shown {
     fn ready(&self) -> bool {
         true
     }
     fn open(&self, _url: &str, _start: f64) {}
+    fn open_with_headers(
+        &self,
+        _url: &str,
+        _start: f64,
+        _headers: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn play(&self) {}
     fn pause(&self) {}
     fn seek(&self, _seconds: f64) {}
@@ -484,16 +517,39 @@ impl crate::kernel::Kernel for Shown {
     fn set_filter(&self, _target: crate::kernel::FilterTarget) {}
     fn set_danmaku(&self, _config: &crate::kernel::DanmakuConfig) {}
     fn add_danmaku(&self, name: &str, contents: &str) -> Result<usize, String> {
-        let comments: Value = serde_json::from_str(contents).map_err(|e| e.to_string())?;
-        let texts: Vec<String> = comments
-            .as_array()
+        self.raw
+            .lock()
             .unwrap()
-            .iter()
-            .map(|c| c["content"].as_str().unwrap().to_string())
-            .collect();
-        let count = texts.len();
-        self.0.lock().unwrap().insert(name.to_string(), texts);
-        Ok(count)
+            .insert(name.to_string(), contents.to_string());
+        if let Ok(comments) = serde_json::from_str::<Value>(contents)
+            && let Some(list) = comments.as_array()
+        {
+            let texts: Vec<String> = list
+                .iter()
+                .filter_map(|c| c.get("content").and_then(Value::as_str).map(String::from))
+                .collect();
+            let count = texts.len();
+            self.texts.lock().unwrap().insert(name.to_string(), texts);
+            return Ok(count);
+        }
+        #[cfg(liberika_kernel)]
+        {
+            let timeline = liberika::danmaku::DanmakuTimeline::parse_auto(contents)
+                .map_err(|e| e.to_string())?;
+            let texts: Vec<String> = timeline.items().iter().map(|i| i.text.clone()).collect();
+            let count = texts.len();
+            self.texts.lock().unwrap().insert(name.to_string(), texts);
+            return Ok(count);
+        }
+        #[cfg(not(liberika_kernel))]
+        {
+            let count = contents.matches("<d ").count();
+            self.texts
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), vec![contents.to_string()]);
+            Ok(count)
+        }
     }
     fn send_danmaku(&self, _text: &str, _rgb: u32) {}
     fn capture(&self, _path: &std::path::Path, _width: Option<u32>) {}
@@ -504,10 +560,6 @@ impl crate::kernel::Kernel for Shown {
 }
 
 const TRIM: &str = r#"
-const pluginManifest = {
-  id: 'test.trim', name: '去掉哈哈', version: '1.0.0', minHostVersion: '1.0.0',
-  permissions: ['danmaku.modify'], priority: 10,
-};
 function pluginOnEvent(event) {
   if (event.name !== 'danmakuLoaded') return;
   var kept = event.data.danmaku.filter(function (c) { return c.content !== '哈哈哈'; });
@@ -516,29 +568,50 @@ function pluginOnEvent(event) {
 "#;
 
 const HIDE: &str = r#"
-const pluginManifest = {
-  id: 'test.hide', name: '屏蔽剧透', version: '1.0.0', minHostVersion: '1.0.0',
-  permissions: ['danmaku.modify'], priority: 20,
-};
 var pluginBlockWords = ['剧透'];
 "#;
 
 #[test]
 fn comments_pass_along_the_plugins_and_their_block_lists() {
     let folder = folder();
-    for (name, script) in [("trim.js", TRIM), ("hide.js", HIDE)] {
-        std::fs::write(folder.join(name), script).unwrap();
-    }
+    let trim_dir = write_erika_plugin(
+        &folder,
+        "src-trim",
+        json!({
+            "id": "test.trim",
+            "name": "去掉哈哈",
+            "version": "1.0.0",
+            "category": "danmaku",
+            "permissions": ["danmaku.modify"],
+            "priority": 10,
+            "main": "main.js",
+        }),
+        TRIM,
+    );
+    let hide_dir = write_erika_plugin(
+        &folder,
+        "src-hide",
+        json!({
+            "id": "test.hide",
+            "name": "屏蔽剧透",
+            "version": "1.0.0",
+            "category": "danmaku",
+            "permissions": ["danmaku.modify"],
+            "priority": 20,
+            "main": "main.js",
+        }),
+        HIDE,
+    );
     let mut engine = ErikaEngine::default();
     let shown = Arc::new(Shown::default());
     engine.kernel = Some(shown.clone());
     engine.state.video = true;
     engine.plugins_wake();
     engine
-        .import_plugin_command(MediaSource::file(folder.join("trim.js")))
+        .import_plugin_command(MediaSource::file(&trim_dir))
         .unwrap();
     engine
-        .import_plugin_command(MediaSource::file(folder.join("hide.js")))
+        .import_plugin_command(MediaSource::file(&hide_dir))
         .unwrap();
     settle(&mut engine, |engine| {
         ["test.trim", "test.hide"]
@@ -554,28 +627,26 @@ fn comments_pass_along_the_plugins_and_their_block_lists() {
         2
     );
     settle(&mut engine, |_| {
-        shown.0.lock().unwrap()["弹弹play"] == ["好看"]
+        shown.texts.lock().unwrap()["弹弹play"] == ["好看"]
     });
 
     // Turned off, what it took out comes back.
     engine
         .set_plugin_enabled_command("test.trim".into(), false)
         .unwrap();
-    assert_eq!(shown.0.lock().unwrap()["弹弹play"], ["好看", "哈哈哈"]);
+    assert_eq!(shown.texts.lock().unwrap()["弹弹play"], ["好看", "哈哈哈"]);
     for id in ["test.trim", "test.hide"] {
         engine.uninstall_plugin_command(id.into()).unwrap();
     }
-    assert_eq!(shown.0.lock().unwrap()["弹弹play"].len(), 3);
+    assert_eq!(shown.texts.lock().unwrap()["弹弹play"].len(), 3);
+    let _ = std::fs::remove_dir_all(&trim_dir);
+    let _ = std::fs::remove_dir_all(&hide_dir);
 }
 
 const OVERLAY: &str = r#"
-const pluginManifest = {
-  id: 'test.overlay', name: '画面叠加', version: '1.0.0', minHostVersion: '1.0.0',
-  permissions: ['player.overlay'],
-};
 var pluginUIEntries = [
-  { id: 'show', title: '显示', enabled: true, placement: 'danmakuMenu' },
-  { id: 'color', title: '颜色', colorSetting: { default: 'red' }, placement: 'danmakuMenu' },
+  { id: 'show', title: '显示', enabled: true, placement: 'playerMenu' },
+  { id: 'color', title: '颜色', colorSetting: { default: 'red' }, placement: 'playerMenu' },
   { id: 'about', title: '关于' },
 ];
 function apply() {
@@ -590,7 +661,19 @@ function pluginHandleUIAction(id) { apply(); return null; }
 #[test]
 fn a_plugin_puts_its_settings_in_playback_settings_and_draws_on_the_picture() {
     let folder = folder();
-    std::fs::write(folder.join("overlay.js"), OVERLAY).unwrap();
+    let plugin_dir = write_erika_plugin(
+        &folder,
+        "src-overlay",
+        json!({
+            "id": "test.overlay",
+            "name": "画面叠加",
+            "version": "1.0.0",
+            "category": "appearance",
+            "permissions": ["player.overlay"],
+            "main": "main.js",
+        }),
+        OVERLAY,
+    );
     let mut engine = ErikaEngine::default();
     let shown = Arc::new(Shown::default());
     engine.kernel = Some(shown.clone());
@@ -599,13 +682,13 @@ fn a_plugin_puts_its_settings_in_playback_settings_and_draws_on_the_picture() {
     engine.state.progress = 0.5;
     engine.plugins_wake();
     engine
-        .import_plugin_command(MediaSource::file(folder.join("overlay.js")))
+        .import_plugin_command(MediaSource::file(&plugin_dir))
         .unwrap();
     settle(&mut engine, |engine| {
         !engine.state.player.progress_strip.is_empty()
     });
 
-    // Its legacy placement routes two settings to playback settings; the third stays on its page.
+    // `playerMenu` routes two settings to playback settings; the third stays on native settings.
     let menu = &engine.state.player.plugin_menu;
     assert_eq!(menu.len(), 2);
     assert_eq!(
@@ -655,30 +738,41 @@ fn a_plugin_puts_its_settings_in_playback_settings_and_draws_on_the_picture() {
         .unwrap();
     assert!(engine.state.player.plugin_menu.is_empty());
     assert!(!engine.state.player.plugin_menu_shown);
+    let _ = std::fs::remove_dir_all(&plugin_dir);
 }
 
 #[test]
 fn separate_overlay_plugins_keep_their_progress_density_and_settings() {
     let folder = folder();
-    for (id, extend, color, placement) in [
-        ("test.strip", "progressStrip", "green", "playerMenu"),
-        ("test.density", "danmakuDensity", "red", "danmakuMenu"),
+    let mut dirs = Vec::new();
+    for (id, extend, color) in [
+        ("test.strip", "progressStrip", "green"),
+        ("test.density", "danmakuDensity", "red"),
     ] {
         let script = format!(
             r#"
-const pluginManifest = {{
-  id: '{id}', name: '{id}', version: '1.0.0', minHostVersion: '1.0.0',
-  permissions: ['player.overlay'],
-}};
 var pluginUIEntries = [
-  {{ id: 'show', title: '显示', enabled: true, placement: '{placement}' }},
+  {{ id: 'show', title: '显示', enabled: true, placement: 'playerMenu' }},
 ];
 function apply() {{ extend.{extend}(settings.getSwitch('show', true) ? '{color}' : null); }}
 function pluginOnInitialize() {{ apply(); }}
 function pluginHandleUIAction(id) {{ apply(); return null; }}
 "#
         );
-        std::fs::write(folder.join(format!("{id}.js")), script).unwrap();
+        let dir = write_erika_plugin(
+            &folder,
+            &format!("src-{id}"),
+            json!({
+                "id": id,
+                "name": id,
+                "version": "1.0.0",
+                "category": "appearance",
+                "permissions": ["player.overlay"],
+                "main": "main.js",
+            }),
+            &script,
+        );
+        dirs.push(dir);
     }
     let mut engine = ErikaEngine::default();
     let shown = Arc::new(Shown::default());
@@ -687,9 +781,9 @@ function pluginHandleUIAction(id) {{ apply(); return null; }}
     engine.state.duration = 10.0;
     engine.state.progress = 0.5;
     engine.plugins_wake();
-    for id in ["test.strip", "test.density"] {
+    for dir in &dirs {
         engine
-            .import_plugin_command(MediaSource::file(folder.join(format!("{id}.js"))))
+            .import_plugin_command(MediaSource::file(dir))
             .unwrap();
     }
     settle(&mut engine, |engine| {
@@ -747,6 +841,12 @@ function pluginHandleUIAction(id) {{ apply(); return null; }}
         .unwrap();
     assert_eq!(engine.state.player.plugin_menu.len(), 1);
     assert!(engine.state.player.danmaku_density_shown);
+    engine
+        .uninstall_plugin_command("test.density".into())
+        .unwrap();
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
@@ -1075,4 +1175,449 @@ function pluginDownloadSuggestions(torrent) {{
     let _ = std::fs::remove_dir_all(&watched_dir);
     let _ = std::fs::remove_dir_all(&download_dir);
     let _ = std::fs::remove_dir_all(&suggest_dir);
+}
+
+#[test]
+fn url_resolve_mounts_raw_deflate_danmaku_url_and_inline_xml() {
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><i><d p="12.5,1,25,16777215,1700000000,0,0,1">哔哩弹幕</d></i>"#;
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(xml.as_bytes()).unwrap();
+    let deflated = encoder.finish().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let danmaku_url = format!("http://{}/12345.xml", listener.local_addr().unwrap());
+    let server_body = deflated.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut req = Vec::new();
+        let mut byte = [0u8; 1];
+        while !req.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            req.push(byte[0]);
+        }
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            server_body.len()
+        );
+        stream.write_all(header.as_bytes()).unwrap();
+        stream.write_all(&server_body).unwrap();
+        String::from_utf8_lossy(&req).into_owned()
+    });
+
+    let folder = folder();
+    let script = format!(
+        r#"
+function pluginResolveUrl(input) {{
+  if (input.url === 'https://www.bilibili.com/video/BV1test') {{
+    return {{
+      type: 'play',
+      url: 'https://cdn.example.com/bili.mp4',
+      title: 'B站测试',
+      danmakuUrl: {danmaku_url},
+      danmakuHeaders: {{ Referer: 'https://www.bilibili.com/' }},
+      danmakuName: '哔哩哔哩弹幕',
+    }};
+  }}
+  if (input.url === 'https://www.bilibili.com/video/BV1inline') {{
+    return {{
+      type: 'play',
+      url: 'https://cdn.example.com/inline.mp4',
+      title: '内联弹幕测试',
+      danmakuXml: '<?xml version="1.0" encoding="UTF-8"?><i><d p="3.0,1,25,16777215,1700000000,0,0,1">内联弹幕</d></i>',
+      danmakuName: '内联轨道',
+    }};
+  }}
+  return null;
+}}
+"#,
+        danmaku_url = json!(danmaku_url)
+    );
+    let plugin_dir = write_erika_plugin(
+        &folder,
+        "src-bili-dm",
+        json!({
+            "id": "test.bili_dm",
+            "name": "B站弹幕解析测试",
+            "version": "1.0.0",
+            "category": "tools",
+            "permissions": ["url.resolve"],
+            "main": "main.js",
+        }),
+        &script,
+    );
+    let mut engine = ErikaEngine::default();
+    let shown = Arc::new(Shown::default());
+    engine.kernel = Some(shown.clone());
+    engine.plugins_wake();
+    engine
+        .import_plugin_command(MediaSource::file(&plugin_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        row(e, "test.bili_dm").is_some_and(|p| p.loaded)
+    });
+
+    // 1. Raw deflate danmakuUrl
+    erika::Commands::open_link(&mut engine, "https://www.bilibili.com/video/BV1test".into())
+        .unwrap();
+    settle(&mut engine, |_| {
+        shown
+            .texts
+            .lock()
+            .unwrap()
+            .get("哔哩哔哩弹幕")
+            .is_some_and(|list| list == &["哔哩弹幕"])
+    });
+    let req_text = server.join().unwrap();
+    assert!(
+        req_text
+            .to_ascii_lowercase()
+            .contains("referer: https://www.bilibili.com/"),
+        "{req_text}"
+    );
+
+    // Stale revision cannot overwrite new session's danmaku
+    let old_rev = engine.match_revision;
+    erika::Commands::open_link(&mut engine, "https://www.bilibili.com/video/BV1inline".into())
+        .unwrap();
+    settle(&mut engine, |_| {
+        shown
+            .texts
+            .lock()
+            .unwrap()
+            .get("内联轨道")
+            .is_some_and(|list| list == &["内联弹幕"])
+    });
+    assert_ne!(engine.match_revision, old_rev);
+    engine.resolved_danmaku_fetched(
+        old_rev,
+        "串轨弹幕".into(),
+        Ok(xml.to_string()),
+    );
+    assert!(!shown.texts.lock().unwrap().contains_key("串轨弹幕"));
+
+    engine
+        .uninstall_plugin_command("test.bili_dm".into())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}
+
+#[test]
+fn danmaku_add_track_mounts_xml_and_comment_array() {
+    let folder = folder();
+    let plugin_dir = write_erika_plugin(
+        &folder,
+        "src-add-track",
+        json!({
+            "id": "test.add_track",
+            "name": "弹幕加轨测试",
+            "version": "1.0.0",
+            "category": "danmaku",
+            "permissions": ["danmaku.modify"],
+            "main": "main.js",
+        }),
+        r#"
+var pluginUIEntries = [
+  { id: 'mount_xml', title: '挂载XML' },
+  { id: 'mount_arr', title: '挂载数组' },
+];
+function pluginHandleUIAction(id) {
+  if (id === 'mount_xml') {
+    danmaku.addTrack('XML轨道', '<?xml version="1.0" encoding="UTF-8"?><i><d p="5.0,1,25,16777215,1700000000,0,0,1">来自XML</d></i>');
+  } else if (id === 'mount_arr') {
+    danmaku.addTrack('数组轨道', [{ time: 8.0, content: '来自数组', type: 'top', color: '#FF0000' }]);
+  }
+  return null;
+}
+"#,
+    );
+    let mut engine = ErikaEngine::default();
+    let shown = Arc::new(Shown::default());
+    engine.kernel = Some(shown.clone());
+    engine.state.video = true;
+    engine.plugins_wake();
+    engine
+        .import_plugin_command(MediaSource::file(&plugin_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        row(e, "test.add_track").is_some_and(|p| p.loaded)
+    });
+
+    engine
+        .plugin_setting_action_command("test.add_track".into(), "mount_xml".into())
+        .unwrap();
+    settle(&mut engine, |_| {
+        shown
+            .texts
+            .lock()
+            .unwrap()
+            .get("XML轨道")
+            .is_some_and(|list| list == &["来自XML"])
+    });
+
+    engine
+        .plugin_setting_action_command("test.add_track".into(), "mount_arr".into())
+        .unwrap();
+    settle(&mut engine, |_| {
+        shown
+            .texts
+            .lock()
+            .unwrap()
+            .get("数组轨道")
+            .is_some_and(|list| list == &["来自数组"])
+    });
+
+    engine
+        .uninstall_plugin_command("test.add_track".into())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}
+
+#[test]
+fn js_danmaku_engine_registers_renders_mode7_and_switches_losslessly() {
+    let folder = folder();
+    let plugin_dir = write_erika_plugin(
+        &folder,
+        "src-js-engine",
+        json!({
+            "id": "test.js_danmaku",
+            "name": "JavaScript 弹幕引擎",
+            "version": "1.0.0",
+            "category": "danmaku",
+            "permissions": ["danmaku.renderer", "storage"],
+            "main": "main.js",
+        }),
+        r#"
+var pluginUIEntries = [
+  { id: 'y_offset', title: '纵向偏移', textSetting: { default: '12' } },
+];
+function pluginOnInitialize() {
+  extend.danmakuEngine({ id: 'titan', name: 'Titan JS 弹幕引擎' });
+}
+function pluginHandleUIAction(id) {
+  return null;
+}
+function pluginRenderDanmaku(input) {
+  storage.set('lastInput', {
+    engineId: input.engineId,
+    viewport: input.viewport,
+    count: input.items.length,
+    fontSize: input.settings.fontSize,
+  });
+  var yOffset = Number(settings.getText('y_offset', '12')) || 12;
+  return {
+    items: input.items.map(function (item, idx) {
+      return {
+        time: item.time,
+        text: item.content,
+        x1: 862,
+        y1: yOffset + idx * 28,
+        x2: -180,
+        y2: yOffset + idx * 28,
+        duration: 5.2,
+        fontSize: item.fontSize || 25,
+        color: 16777215,
+        alphaFrom: 0.9,
+        alphaTo: 0.9,
+      };
+    }),
+  };
+}
+"#,
+    );
+
+    let mut engine = ErikaEngine::default();
+    let shown = Arc::new(Shown::default());
+    engine.kernel = Some(shown.clone());
+    engine.state.video = true;
+    engine.plugins_wake();
+    engine
+        .import_plugin_command(MediaSource::file(&plugin_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        row(e, "test.js_danmaku").is_some_and(|p| p.loaded) && e.state.has_danmaku_engines
+    });
+
+    assert_eq!(engine.state.danmaku_engines.len(), 2);
+    assert_eq!(engine.state.danmaku_engines[0].id, "");
+    assert_eq!(engine.state.danmaku_engines[1].id, "test.js_danmaku:titan");
+    assert_eq!(engine.state.danmaku_engines[1].name, "Titan JS 弹幕引擎");
+
+    // Load comments under built-in native engine first.
+    let kernel: Arc<dyn crate::kernel::Kernel> = shown.clone();
+    let contents = r##"[{"time":12.5,"content":"弹幕文本 <A&B>","type":"scroll","color":"#FFFFFF"}]"##;
+    engine.load_danmaku(&kernel, "测试轨道", contents).unwrap();
+    assert!(shown.raw.lock().unwrap()["测试轨道"].starts_with('['));
+
+    // Switch to JS danmaku engine -> produces liberika Mode 7 XML.
+    erika::Commands::set_danmaku_engine(&mut engine, "test.js_danmaku:titan".into()).unwrap();
+    settle(&mut engine, |_| {
+        shown
+            .raw
+            .lock()
+            .unwrap()
+            .get("测试轨道")
+            .is_some_and(|raw| raw.contains(",7,"))
+    });
+
+    let last_input: Value =
+        serde_json::from_str(&engine.plugins.saved.storage["test.js_danmaku"]["lastInput"])
+            .unwrap();
+    assert_eq!(last_input["engineId"], "titan");
+    assert_eq!(last_input["viewport"], json!({ "width": 862, "height": 568 }));
+    assert_eq!(last_input["count"], 1);
+
+    let mode7_xml = shown.raw.lock().unwrap()["测试轨道"].clone();
+    #[cfg(liberika_kernel)]
+    {
+        let timeline = liberika::danmaku::DanmakuTimeline::from_bilibili_xml(&mode7_xml).unwrap();
+        assert_eq!(timeline.len(), 1);
+        let item = &timeline.items()[0];
+        assert_eq!(item.mode, liberika::danmaku::DanmakuMode::Special);
+        assert_eq!(item.text, "弹幕文本 <A&B>");
+        let special = item.special.as_ref().expect("mode 7 special payload");
+        assert!((special.x1 - 862.0).abs() < 1e-6);
+        assert!((special.y1 - 12.0).abs() < 1e-6);
+        assert!((special.x2 - (-180.0)).abs() < 1e-6);
+        assert!((special.y2 - 12.0).abs() < 1e-6);
+        assert!((special.duration_seconds - 5.2).abs() < 1e-6);
+        assert!((special.alpha_from - 0.9).abs() < 1e-3);
+        assert!((special.alpha_to - 0.9).abs() < 1e-3);
+        assert_eq!(special.source_date, 1_700_000_000);
+    }
+
+    // Modifying plugin setting re-renders Mode 7 coordinates automatically.
+    engine
+        .plugin_setting_text_command("test.js_danmaku".into(), "y_offset".into(), "48".into())
+        .unwrap();
+    settle(&mut engine, |_| {
+        shown
+            .raw
+            .lock()
+            .unwrap()
+            .get("测试轨道")
+            .is_some_and(|raw| raw.contains("[862,48,") || raw.contains("[862.0,48.0,"))
+    });
+
+    // Switching back to built-in native engine restores original JSON losslessly.
+    erika::Commands::set_danmaku_engine(&mut engine, String::new()).unwrap();
+    assert!(shown.raw.lock().unwrap()["测试轨道"].starts_with('['));
+    assert_eq!(shown.texts.lock().unwrap()["测试轨道"], ["弹幕文本 <A&B>"]);
+
+    // Re-select JS engine, then disable plugin -> auto-fallback to native `""`.
+    erika::Commands::set_danmaku_engine(&mut engine, "test.js_danmaku:titan".into()).unwrap();
+    settle(&mut engine, |_| {
+        shown
+            .raw
+            .lock()
+            .unwrap()
+            .get("测试轨道")
+            .is_some_and(|raw| raw.contains(",7,"))
+    });
+    engine
+        .set_plugin_enabled_command("test.js_danmaku".into(), false)
+        .unwrap();
+    assert_eq!(engine.state.danmaku_engine, "");
+    assert!(!engine.state.has_danmaku_engines);
+    assert!(shown.raw.lock().unwrap()["测试轨道"].starts_with('['));
+
+    engine
+        .uninstall_plugin_command("test.js_danmaku".into())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}
+
+#[test]
+fn external_script_loads_with_sha256_verification_and_async_danmaku_render() {
+    use sha2::{Digest, Sha256};
+
+    let bundle_src = "globalThis.__externalLayout = function(items) { return items.map(function(it) { return { time: it.time, text: it.content, x1: 862, y1: 64, x2: -140, y2: 64, duration: 4.5, fontSize: 25, color: 16777215 }; }); };";
+    let bundle_sha = format!("{:x}", Sha256::digest(bundle_src.as_bytes()));
+
+    let folder = folder();
+    let plugin_dir = write_erika_plugin(
+        &folder,
+        "src-ext-engine",
+        json!({
+            "id": "test.ext_danmaku",
+            "name": "外部脚本弹幕引擎",
+            "version": "1.0.0",
+            "category": "danmaku",
+            "permissions": ["danmaku.renderer", "script.external"],
+            "main": "main.js",
+            "requires": [
+                {
+                    "id": "mock-engine",
+                    "url": "https://127.0.0.1/unreachable-mock-engine.js",
+                    "sha256": bundle_sha,
+                }
+            ]
+        }),
+        r#"
+function pluginOnInitialize() {
+  extend.danmakuEngine({ id: 'mock', name: 'Mock 外部引擎' });
+}
+async function pluginRenderDanmaku(input) {
+  await external.load('mock-engine');
+  // Second load should be idempotent.
+  await external.load('mock-engine');
+  return { items: globalThis.__externalLayout(input.items || []) };
+}
+"#,
+    );
+
+    let mut engine = ErikaEngine::default();
+    let shown = Arc::new(Shown::default());
+    let kernel: Arc<dyn crate::kernel::Kernel> = shown.clone();
+    engine.kernel = Some(kernel.clone());
+    engine.state.video = true;
+    engine.plugins_wake();
+    engine
+        .import_plugin_command(MediaSource::file(&plugin_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        row(e, "test.ext_danmaku").is_some_and(|p| p.loaded) && e.state.has_danmaku_engines
+    });
+    let installed_requires = folder.join("test.ext_danmaku").join("requires");
+    std::fs::create_dir_all(&installed_requires).unwrap();
+    std::fs::write(installed_requires.join("mock-engine.js"), bundle_src).unwrap();
+
+    engine
+        .load_danmaku(
+            &kernel,
+            "外挂轨道",
+            r##"[{"time":2.5,"content":"异步外部引擎弹幕","type":"scroll","color":"#FFFFFF"}]"##,
+        )
+        .unwrap();
+    erika::Commands::set_danmaku_engine(&mut engine, "test.ext_danmaku:mock".into()).unwrap();
+    settle(&mut engine, |_| {
+        shown
+            .raw
+            .lock()
+            .unwrap()
+            .get("外挂轨道")
+            .is_some_and(|raw| raw.contains(",7,") && raw.contains("异步外部引擎弹幕"))
+    });
+    let xml = shown.raw.lock().unwrap()["外挂轨道"].clone();
+    assert!(xml.contains("[862,64,") || xml.contains("[862.0,64.0,"));
+
+    // Tampered cache file must be rejected (cannot pass SHA-256 check).
+    let req = super::pack::PackRequire {
+        id: "mock-engine".into(),
+        url: "https://127.0.0.1:1/never-reachable.js".into(),
+        sha256: bundle_sha,
+    };
+    std::fs::write(installed_requires.join("mock-engine.js"), "tampered()").unwrap();
+    let tampered = super::store::load_verified_external(&folder.join("test.ext_danmaku"), &req);
+    assert!(tampered.is_err());
+    assert!(!installed_requires.join("mock-engine.js").exists());
+
+    engine
+        .uninstall_plugin_command("test.ext_danmaku".into())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&plugin_dir);
 }
