@@ -605,11 +605,15 @@ style! {
 
     // The library's poster size (`.l-zoom`): on the web, the grid symbols
     // in the secondary color, 14 and 20, 8 from the slider's 8-point
-    // margins; elsewhere the row of the platform's icon buttons.
-    Row.zoom_row { gap: 16, width: 188 }
+    // margins; elsewhere the row sizes naturally to the platform's icon
+    // buttons and fixed-width slider so wider native hit targets (WinUI 3
+    // 36 px, GTK 34 px, Compose 48 dp) never overflow into the sort menu.
+    Row.zoom_row { gap: 16 }
     Row.zoom_slider { width: 120 }
+    #[target(windows, linux, android)]
+    Row.zoom_row { gap: 6 }
     #[target(browser)]
-    Row.zoom_row { gap: 8, width: fit }
+    Row.zoom_row { gap: 8 }
     #[target(browser)]
     Row.zoom_slider { width: 136, padding_x: 8 }
     #[target(browser)]
