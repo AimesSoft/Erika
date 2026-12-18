@@ -230,8 +230,8 @@ pub(crate) fn settings(text: &str, features: &FeatureSelection) -> Vec<SettingRe
         (
             I::LibrarySourcesOnly,
             P::Library,
-            "仅显示来源并记住位置 show sources only and remember folder",
-            "媒体库 隐藏番剧 番剧tab 目录 文件夹 持久化 记忆 子页面 library hide shows tab directory path persist",
+            "仅显示来源 sources only",
+            "媒体库 隐藏番剧 番剧tab 记住位置 目录 文件夹 持久化 记忆 子页面 library hide shows tab remember folder directory path persist",
             features.library,
         ),
         (

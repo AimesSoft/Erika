@@ -934,7 +934,7 @@ pub fn settings_library(app: erika::Client) -> impl View {
             Watch(value: app.features.plugins) => app.visit_settings_page(SettingsPage::Library)
             Section {
                 Switch(id: merge_seasons, label: tr! { "zh-Hans" => "合并同系列多季番剧", "en" => "Merge seasons of the same series" }, checked: app.preferences.merge_seasons, style: switch) => app.set_preference("merge_seasons", app.preferences.merge_seasons)
-                Switch(id: library_sources_only, label: tr! { "zh-Hans" => "仅显示来源并记住位置", "en" => "Show sources only and remember folder" }, checked: app.preferences.library_sources_only, style: switch) => app.set_preference("library_sources_only", app.preferences.library_sources_only)
+                Switch(id: library_sources_only, label: tr! { "zh-Hans" => "仅显示来源", "en" => "Sources only" }, checked: app.preferences.library_sources_only, style: switch) => app.set_preference("library_sources_only", app.preferences.library_sources_only)
                 Switch(id: sync_storage, label: tr! { "zh-Hans" => "同步与存储", "en" => "Sync and storage" }, checked: app.preferences.sync_storage, style: switch) => app.set_preference("sync_storage", app.preferences.sync_storage)
             }
             plugin_settings_sections(app: app, page: SettingsPage::Library)
