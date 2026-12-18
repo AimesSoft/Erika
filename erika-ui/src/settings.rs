@@ -1818,6 +1818,11 @@ pub fn plugin_card(app: erika::Client, plugin: Plugin) -> impl View {
                 Button(id: plugin_card_body, label: plugin.name, variant: plugin_card_area) {
                     Column(gap: 8) {
                         Text(content: plugin.description, emphasis: secondary, lines: 4)
+                        if "" != plugin.missing_depends {
+                            Text(content: tr! { "zh-Hans" => "需要前置插件：{what}", "en" => "Requires: {what}"; what: plugin.missing_depends }, style: caption, emphasis: secondary, lines: 2)
+                        } else if "" != plugin.disabled_depends {
+                            Text(content: tr! { "zh-Hans" => "需要先启用：{what}", "en" => "Enable first: {what}"; what: plugin.disabled_depends }, style: caption, emphasis: secondary, lines: 2)
+                        }
                         if "" != plugin.unsupported {
                             Text(content: tr! { "zh-Hans" => "Erika 暂不支持：{what}", "en" => "Erika does not support: {what}"; what: plugin.unsupported }, style: caption, emphasis: secondary, lines: 2)
                         }

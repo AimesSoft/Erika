@@ -199,6 +199,9 @@ style! {
     Stack.player_cyan { foreground: color(light: "#8EE3FF", dark: "#8EE3FF") }
     Stack.player_pink { foreground: color(light: "#FFB3C7", dark: "#FFB3C7") }
     Button.player_picture { hover: none, pressed: none }
+    // mpv-style raised bottom timeline and centered speed dial.
+    Stack.mpv_rate_dial { corner: 6, shadow: shadow(6, y: 2, opacity: 0.45) }
+    Button.mpv_rate_reset { hover: none, pressed: opacity(0.75, press) }
     // The television's picture while the controls are hidden: it holds
     // the remote's focus without showing it.
     Button.remote_surface { hover: none, pressed: none, focus: none }

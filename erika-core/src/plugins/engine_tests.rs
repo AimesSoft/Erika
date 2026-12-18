@@ -1765,3 +1765,469 @@ async function pluginHandleUIAction(id) {
         .unwrap();
     let _ = std::fs::remove_dir_all(&plugin_dir);
 }
+
+fn write_epk_file(root: &std::path::Path, file_name: &str, pack: Value, script: &str) -> PathBuf {
+    use std::io::Write;
+    let path = root.join(file_name);
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let opt = zip::write::SimpleFileOptions::default();
+        zip.start_file("pack.json", opt).unwrap();
+        zip.write_all(pack.to_string().as_bytes()).unwrap();
+        zip.start_file("main.js", opt).unwrap();
+        zip.write_all(script.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+    std::fs::write(&path, cursor.into_inner()).unwrap();
+    path
+}
+
+#[test]
+fn plugin_depends_blocks_install_enforces_enable_cascades_and_orders_startup() {
+    let folder = folder();
+    let base_pack_json = json!({
+        "id": "test.dep_base",
+        "name": "前置基础",
+        "version": "1.0.0",
+        "category": "appearance",
+        "permissions": ["player.overlay"],
+        "priority": 50,
+        "main": "main.js",
+    });
+    let base_script = r#"
+function pluginOnInitialize() { extend.progressStrip('white'); }
+"#;
+    let child_pack_json = json!({
+        "id": "test.dep_child",
+        "name": "依赖子插件",
+        "version": "1.0.0",
+        "category": "appearance",
+        "permissions": ["player.layout"],
+        "pluginDepends": ["test.dep_base"],
+        "priority": 10,
+        "main": "main.js",
+    });
+    let child_script = r#"
+function pluginOnInitialize() { extend.playerLayout('mpv'); }
+"#;
+    let grand_pack_json = json!({
+        "id": "test.dep_grand",
+        "name": "三级依赖",
+        "version": "1.0.0",
+        "category": "appearance",
+        "permissions": ["player.window_drag"],
+        "pluginDepends": ["test.dep_child"],
+        "priority": 5,
+        "main": "main.js",
+    });
+    let grand_script = r#"
+function pluginOnInitialize() { extend.windowDrag(true); }
+"#;
+
+    let base_dir = write_erika_plugin(&folder, "src-dep-base", base_pack_json.clone(), base_script);
+    let child_dir = write_erika_plugin(
+        &folder,
+        "src-dep-child",
+        child_pack_json.clone(),
+        child_script,
+    );
+    let grand_dir = write_erika_plugin(
+        &folder,
+        "src-dep-grand",
+        grand_pack_json.clone(),
+        grand_script,
+    );
+    let child_epk = write_epk_file(
+        &folder,
+        "test.dep_child.epk",
+        child_pack_json.clone(),
+        child_script,
+    );
+
+    let mut engine = ErikaEngine::default();
+    engine.state.video = true;
+    engine.plugins_wake();
+    let base_pack = Pack::from_pack(&base_pack_json).unwrap();
+    let child_pack = Pack::from_pack(&child_pack_json).unwrap();
+    engine.plugins.listings = vec![
+        store::Listing {
+            pack: base_pack,
+            files: store::Files::Folder(base_dir.display().to_string()),
+            package: None,
+            package_sha256: None,
+            image: None,
+            media: Vec::new(),
+            plugin_depends: Vec::new(),
+        },
+        store::Listing {
+            pack: child_pack,
+            files: store::Files::Folder(child_dir.display().to_string()),
+            package: None,
+            package_sha256: None,
+            image: None,
+            media: Vec::new(),
+            plugin_depends: vec!["test.dep_base".into()],
+        },
+    ];
+    engine.show_plugins();
+
+    // UI row exposes prerequisite metadata and missing status.
+    let market_child = row(&engine, "test.dep_child").unwrap();
+    assert_eq!(market_child.depends.len(), 1);
+    assert_eq!(market_child.depends[0].id, "test.dep_base");
+    assert_eq!(market_child.depends[0].name, "前置基础");
+    assert!(!market_child.depends[0].installed);
+    assert!(!market_child.depends[0].enabled);
+    assert_eq!(market_child.missing_depends, "前置基础");
+
+    // 1. Market install, folder import, and `.epk` import are all blocked when prerequisite is missing.
+    let err = engine
+        .install_plugin_command("test.dep_child".into())
+        .unwrap_err();
+    assert_eq!(err.code, "missing_plugin_depends");
+    assert!(err.message.contains("前置基础"), "{}", err.message);
+    assert!(err.message.contains("test.dep_base"), "{}", err.message);
+
+    let err_folder = engine
+        .import_plugin_command(MediaSource::file(&child_dir))
+        .unwrap_err();
+    assert_eq!(err_folder.code, "missing_plugin_depends");
+    assert!(!folder.join("test.dep_child").exists());
+
+    let err_epk = engine
+        .import_plugin_command(MediaSource::file(&child_epk))
+        .unwrap_err();
+    assert_eq!(err_epk.code, "missing_plugin_depends");
+    assert!(!folder.join("test.dep_child").exists());
+
+    // 2. Install base, child, and grandchild in order -> all load and project extensions.
+    engine
+        .import_plugin_command(MediaSource::file(&base_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.plugins.find("test.dep_base").is_some_and(|p| p.loaded)
+    });
+    assert_eq!(engine.state.player.progress_strip_color, PluginColor::White);
+
+    engine
+        .import_plugin_command(MediaSource::file(&child_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.plugins.find("test.dep_child").is_some_and(|p| p.loaded)
+    });
+    engine
+        .import_plugin_command(MediaSource::file(&grand_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.plugins.find("test.dep_grand").is_some_and(|p| p.loaded)
+    });
+
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Mpv);
+    assert!(engine.state.player.window_drag_anywhere);
+    let installed_child = row(&engine, "test.dep_child").unwrap();
+    assert!(installed_child.missing_depends.is_empty());
+    assert!(installed_child.disabled_depends.is_empty());
+    assert!(installed_child.depends[0].installed && installed_child.depends[0].enabled);
+
+    // 3. Startup topological ordering puts prerequisites before dependents even when dependents have smaller priority.
+    let ordered = engine.plugins.topo_sort_ids(&[
+        "test.dep_grand".into(),
+        "test.dep_child".into(),
+        "test.dep_base".into(),
+    ]);
+    assert_eq!(
+        ordered,
+        vec!["test.dep_base", "test.dep_child", "test.dep_grand"]
+    );
+
+    // 4. Disabling base cascades to child and grandchild, clearing their extensions.
+    engine
+        .set_plugin_enabled_command("test.dep_base".into(), false)
+        .unwrap();
+    assert!(!engine.plugins.enabled("test.dep_base"));
+    assert!(!engine.plugins.enabled("test.dep_child"));
+    assert!(!engine.plugins.enabled("test.dep_grand"));
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Default);
+    assert!(!engine.state.player.window_drag_anywhere);
+    assert!(matches!(
+        &engine.state.notice,
+        Some(Notice::PluginDependentsDisabled { names }) if names.contains("依赖子插件") && names.contains("三级依赖")
+    ));
+
+    // 5. Enabling child while base is disabled is rejected with clear Chinese message.
+    let disabled_child_row = row(&engine, "test.dep_child").unwrap();
+    assert_eq!(disabled_child_row.disabled_depends, "前置基础");
+    let err_enable = engine
+        .set_plugin_enabled_command("test.dep_child".into(), true)
+        .unwrap_err();
+    assert_eq!(err_enable.code, "disabled_plugin_depends");
+    assert!(err_enable.message.contains("需要先启用前置插件"));
+    assert!(!engine.plugins.enabled("test.dep_child"));
+
+    // 6. Re-enable base -> child -> grandchild works again.
+    engine
+        .set_plugin_enabled_command("test.dep_base".into(), true)
+        .unwrap();
+    engine
+        .set_plugin_enabled_command("test.dep_child".into(), true)
+        .unwrap();
+    engine
+        .set_plugin_enabled_command("test.dep_grand".into(), true)
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.state.player.hud_layout == PlayerHudLayout::Mpv && e.state.player.window_drag_anywhere
+    });
+
+    // 7. Uninstalling base cascade-disables child and grandchild and clears extensions; re-enabling fails.
+    engine
+        .uninstall_plugin_command("test.dep_base".into())
+        .unwrap();
+    assert!(!engine.plugins.enabled("test.dep_child"));
+    assert!(!engine.plugins.enabled("test.dep_grand"));
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Default);
+    assert!(!engine.state.player.window_drag_anywhere);
+    let orphaned_child = row(&engine, "test.dep_child").unwrap();
+    assert_eq!(orphaned_child.missing_depends, "前置基础");
+    let err_re_enable = engine
+        .set_plugin_enabled_command("test.dep_child".into(), true)
+        .unwrap_err();
+    assert_eq!(err_re_enable.code, "missing_plugin_depends");
+
+    engine
+        .uninstall_plugin_command("test.dep_grand".into())
+        .unwrap();
+    engine
+        .uninstall_plugin_command("test.dep_child".into())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let _ = std::fs::remove_dir_all(&child_dir);
+    let _ = std::fs::remove_dir_all(&grand_dir);
+    let _ = std::fs::remove_file(&child_epk);
+}
+
+#[test]
+fn player_layout_and_window_drag_permissions_projection_and_recycle() {
+    let folder = folder();
+
+    // Unprivileged plugin calls extend.playerLayout / extend.windowDrag -> must be ignored.
+    let unpriv_dir = write_erika_plugin(
+        &folder,
+        "src-unpriv-layout",
+        json!({
+            "id": "test.unpriv_layout",
+            "name": "无权限布局",
+            "version": "1.0.0",
+            "category": "appearance",
+            "permissions": ["player.overlay"],
+            "main": "main.js",
+        }),
+        r#"
+function pluginOnInitialize() {
+  extend.playerLayout('mpv');
+  extend.windowDrag(true);
+  __host.call('extendPlayerLayout', ['mpv']);
+  __host.call('extendWindowDrag', [true]);
+}
+"#,
+    );
+
+    // Fake `erika.progress_strip` prerequisite.
+    let strip_dir = write_erika_plugin(
+        &folder,
+        "src-erika-progress-strip",
+        json!({
+            "id": "erika.progress_strip",
+            "name": "底部进度条",
+            "version": "1.0.0",
+            "category": "appearance",
+            "permissions": ["player.overlay"],
+            "main": "main.js",
+        }),
+        r#"
+var pluginUIEntries = [
+  { id: 'color', title: '进度条颜色', colorSetting: { default: 'white' }, placement: 'playerMenu' },
+];
+function apply() { extend.progressStrip(settings.getText('color', 'white')); }
+function pluginOnInitialize() { apply(); }
+function pluginHandleUIAction() { apply(); return null; }
+"#,
+    );
+
+    // MPV layout + window drag plugin depending on `erika.progress_strip`.
+    let mpv_dir = write_erika_plugin(
+        &folder,
+        "src-mpv-hud",
+        json!({
+            "id": "test.mpv_hud",
+            "name": "MPV 布局",
+            "version": "1.0.0",
+            "category": "appearance",
+            "permissions": ["player.layout", "player.window_drag"],
+            "pluginDepends": ["erika.progress_strip"],
+            "priority": 20,
+            "main": "main.js",
+        }),
+        r#"
+var pluginUIEntries = [
+  { id: 'drag', title: '拖动窗口', enabled: true, placement: 'playerMenu' },
+  { id: 'mpv', title: '启用 MPV', enabled: true, placement: 'playerMenu' },
+];
+function apply() {
+  extend.playerLayout(settings.getSwitch('mpv', true) ? { style: 'mpv' } : null);
+  extend.windowDrag(settings.getSwitch('drag', true) ? true : null);
+}
+function pluginOnInitialize() { apply(); }
+function pluginHandleUIAction() { apply(); return null; }
+"#,
+    );
+
+    let mut engine = ErikaEngine::default();
+    engine.state.video = true;
+    engine.plugins_wake();
+
+    // 1. Unprivileged plugin cannot set hud_layout or window_drag_anywhere even via raw `__host.call`.
+    engine
+        .import_plugin_command(MediaSource::file(&unpriv_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.plugins
+            .find("test.unpriv_layout")
+            .is_some_and(|p| p.loaded)
+    });
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Default);
+    assert!(!engine.state.player.window_drag_anywhere);
+
+    // 2. Install `erika.progress_strip` (with White color) and `test.mpv_hud`.
+    engine
+        .import_plugin_command(MediaSource::file(&strip_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.plugins
+            .find("erika.progress_strip")
+            .is_some_and(|p| p.loaded)
+    });
+    assert_eq!(engine.state.player.progress_strip_color, PluginColor::White);
+    engine
+        .set_plugin_menu_color_command(
+            "erika.progress_strip".into(),
+            "color".into(),
+            PluginColor::White,
+        )
+        .unwrap();
+    assert_eq!(engine.state.player.progress_strip_color, PluginColor::White);
+
+    engine
+        .import_plugin_command(MediaSource::file(&mpv_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.plugins.find("test.mpv_hud").is_some_and(|p| p.loaded)
+    });
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Mpv);
+    assert!(engine.state.player.window_drag_anywhere);
+
+    // 3. Toggling `windowDrag(null)` and `playerLayout(null)` via plugin menu updates PlayerState.
+    engine
+        .set_plugin_menu_switch_command("test.mpv_hud".into(), "drag".into(), false)
+        .unwrap();
+    settle(&mut engine, |e| !e.state.player.window_drag_anywhere);
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Mpv);
+
+    engine
+        .set_plugin_menu_switch_command("test.mpv_hud".into(), "drag".into(), true)
+        .unwrap();
+    settle(&mut engine, |e| e.state.player.window_drag_anywhere);
+
+    // 4. Hard guard fallback: if `erika.progress_strip` is not enabled in saved state,
+    // `active_hud_layout` falls back to `Default` even while `test.mpv_hud`'s extension entry exists.
+    engine
+        .plugins
+        .saved
+        .enabled
+        .retain(|id| id != "erika.progress_strip");
+    engine.apply_extensions();
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Default);
+    assert!(!engine.state.player.window_drag_anywhere);
+    engine
+        .plugins
+        .saved
+        .enabled
+        .push("erika.progress_strip".into());
+    engine.apply_extensions();
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Mpv);
+    assert!(engine.state.player.window_drag_anywhere);
+
+    // 5. Multiple layout plugins arbitrate by priority (smaller priority wins);
+    // releasing or disabling the higher-priority layout falls back cleanly.
+    let hi_layout_dir = write_erika_plugin(
+        &folder,
+        "src-hi-layout",
+        json!({
+            "id": "test.hi_layout",
+            "name": "高优布局",
+            "version": "1.0.0",
+            "category": "appearance",
+            "permissions": ["player.layout"],
+            "priority": 5,
+            "main": "main.js",
+        }),
+        r#"
+function pluginOnInitialize() { extend.playerLayout('mpv'); }
+"#,
+    );
+    engine
+        .set_plugin_menu_switch_command("test.mpv_hud".into(), "mpv".into(), false)
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.state.player.hud_layout == PlayerHudLayout::Default
+    });
+    engine
+        .import_plugin_command(MediaSource::file(&hi_layout_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.state.player.hud_layout == PlayerHudLayout::Mpv
+    });
+    // Disabling the higher-priority plugin falls back to Default since `test.mpv_hud` is off.
+    engine
+        .set_plugin_enabled_command("test.hi_layout".into(), false)
+        .unwrap();
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Default);
+    engine
+        .uninstall_plugin_command("test.hi_layout".into())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&hi_layout_dir);
+
+    // Re-enable `test.mpv_hud`'s layout switch before testing playback recycle.
+    engine
+        .set_plugin_menu_switch_command("test.mpv_hud".into(), "mpv".into(), true)
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.state.player.hud_layout == PlayerHudLayout::Mpv
+    });
+
+    // 6. Playback recycle clears runtime + layout/window_drag projection, and `ensure_playback_plugins` restores it.
+    engine.recycle_playback_plugins();
+    assert!(!engine.plugins.runtimes.contains_key("test.mpv_hud"));
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Default);
+    assert!(!engine.state.player.window_drag_anywhere);
+
+    engine.ensure_playback_plugins();
+    settle(&mut engine, |e| {
+        e.state.player.hud_layout == PlayerHudLayout::Mpv && e.state.player.window_drag_anywhere
+    });
+
+    engine
+        .uninstall_plugin_command("test.mpv_hud".into())
+        .unwrap();
+    engine
+        .uninstall_plugin_command("erika.progress_strip".into())
+        .unwrap();
+    engine
+        .uninstall_plugin_command("test.unpriv_layout".into())
+        .unwrap();
+    assert_eq!(engine.state.player.hud_layout, PlayerHudLayout::Default);
+    assert!(!engine.state.player.window_drag_anywhere);
+    let _ = std::fs::remove_dir_all(&unpriv_dir);
+    let _ = std::fs::remove_dir_all(&strip_dir);
+    let _ = std::fs::remove_dir_all(&mpv_dir);
+}

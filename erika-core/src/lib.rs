@@ -266,6 +266,7 @@ impl Default for ErikaEngine {
             progress: 0.0,
             elapsed: 0.0,
             duration: LENGTH,
+            remaining: LENGTH,
             has_recents: !recents.is_empty(),
             recents,
             link_prompt: false,
@@ -470,6 +471,7 @@ impl ErikaEngine {
         self.state.progress = progress;
         self.state.elapsed = progress * LENGTH;
         self.state.duration = LENGTH;
+        self.sync_remaining();
     }
 
     fn require_playing(&self) -> Result<(), CommandError> {
@@ -590,6 +592,12 @@ impl erika::Commands for ErikaEngine {
     }
     fn set_rate(&mut self, rate: f64) -> Result<(), CommandError> {
         self.play_at(rate)
+    }
+    fn set_dial_rate(&mut self, rate: f64) -> Result<(), CommandError> {
+        self.set_dial_rate_value(rate)
+    }
+    fn step_dial_rate(&mut self, delta: f64) -> Result<(), CommandError> {
+        self.step_dial_rate_by(delta)
     }
     fn step_speed(&mut self, delta: i64) -> Result<(), CommandError> {
         self.step_speed_by(delta)

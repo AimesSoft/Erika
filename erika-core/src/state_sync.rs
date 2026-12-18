@@ -185,6 +185,7 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
         progress,
         elapsed,
         duration,
+        remaining,
         recents,
         has_recents,
         link_prompt,
@@ -207,6 +208,7 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
     sync_f64(progress, src.progress, F::PROGRESS, dirty);
     sync_f64(elapsed, src.elapsed, F::ELAPSED, dirty);
     sync_f64(duration, src.duration, F::DURATION, dirty);
+    sync_f64(remaining, src.remaining, F::REMAINING, dirty);
     sync_copy(playing, src.playing, F::PLAYING, dirty);
     sync_copy(expanded, src.expanded, F::EXPANDED, dirty);
     sync_copy(paused, src.paused, F::PAUSED, dirty);

@@ -278,7 +278,7 @@ var extend = {
     return true;
   },
   // A thin line along the bottom of the picture as long as the part played,
-  // in a theme color ('accent', 'red', 'orange' or 'green'); null
+  // in a theme color ('accent', 'red', 'orange', 'green' or 'white'); null
   // or false takes it away.
   progressStrip: function (color) {
     if (!__host.has('player.overlay')) return false;
@@ -290,6 +290,20 @@ var extend = {
   danmakuDensity: function (color) {
     if (!__host.has('player.overlay')) return false;
     __host.call('extendDanmakuDensity', [color === undefined ? 'accent' : color]);
+    return true;
+  },
+  // Switch the player's HUD layout ('mpv' or 'default', or { style: 'mpv' });
+  // null or false restores the default layout. Requires `player.layout`.
+  playerLayout: function (spec) {
+    if (!__host.has('player.layout')) return false;
+    __host.call('extendPlayerLayout', [spec === undefined ? null : spec]);
+    return true;
+  },
+  // Allow dragging the player window from anywhere on the picture.
+  // Pass boolean or null (false/null disables). Requires `player.window_drag`.
+  windowDrag: function (enabled) {
+    if (!__host.has('player.window_drag')) return false;
+    __host.call('extendWindowDrag', [enabled === undefined ? null : enabled]);
     return true;
   },
   // Register a resource search provider for the downloader's "Add task" modal:

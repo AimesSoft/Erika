@@ -6,7 +6,7 @@
 use super::{hooks, text_of};
 use crate::ErikaEngine;
 use bern::CommandError;
-use erika_protocol::erika::{PluginColor, PluginEntryKind, PluginMenuRow};
+use erika_protocol::erika::{PlayerHudLayout, PluginColor, PluginEntryKind, PluginMenuRow};
 use serde_json::Value;
 
 /// Placement for settings shown in the playback settings menu.
@@ -31,15 +31,14 @@ pub(super) fn in_menu(entry: &Value) -> bool {
     placement.trim() == PLAYER_MENU
 }
 
-/// The theme color a plugin names: `accent`, `red`, `orange` or `green`.
-/// The drawings follow the system's light or dark appearance, so there is
-/// no white: it would draw black in light appearance.
+/// The theme color a plugin names: `accent`, `red`, `orange`, `green` or `white`.
 pub(super) fn color_named(name: &str) -> Option<PluginColor> {
     Some(match name.trim().to_ascii_lowercase().as_str() {
         "accent" => PluginColor::Accent,
         "red" => PluginColor::Red,
         "orange" => PluginColor::Orange,
         "green" => PluginColor::Green,
+        "white" => PluginColor::White,
         _ => return None,
     })
 }
@@ -50,7 +49,46 @@ pub(super) fn color_name(color: PluginColor) -> &'static str {
         PluginColor::Red => "red",
         PluginColor::Orange => "orange",
         PluginColor::Green => "green",
+        PluginColor::White => "white",
     }
+}
+
+pub(super) fn hud_layout_named(name: &str) -> Option<PlayerHudLayout> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "default" => PlayerHudLayout::Default,
+        "mpv" => PlayerHudLayout::Mpv,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn hud_layout_name(layout: PlayerHudLayout) -> &'static str {
+    match layout {
+        PlayerHudLayout::Default => "default",
+        PlayerHudLayout::Mpv => "mpv",
+    }
+}
+
+/// Parse `extend.playerLayout(spec)`: `'mpv'` / `'default'` / `null` / `false`
+/// or `{ style: 'mpv' }`. Returning `None` releases this plugin's override.
+pub(super) fn hud_layout_of(value: Option<&Value>) -> Option<PlayerHudLayout> {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+        Some(Value::String(name)) => {
+            hud_layout_named(name).filter(|layout| *layout != PlayerHudLayout::Default)
+        }
+        Some(Value::Object(map)) => map
+            .get("style")
+            .and_then(Value::as_str)
+            .and_then(hud_layout_named)
+            .filter(|layout| *layout != PlayerHudLayout::Default),
+        _ => None,
+    }
+}
+
+/// Parse `extend.windowDrag(enabled)`: `true` enables, `false` / `null` / missing disables.
+pub(super) fn window_drag_of(value: Option<&Value>) -> bool {
+    matches!(value, Some(Value::Bool(true)))
 }
 
 /// What `extend.progressStrip(color)` and `extend.danmakuDensity(color)`
@@ -183,13 +221,21 @@ impl ErikaEngine {
         }
     }
 
-    /// The progress line and the density chart, as the plugins asked and
-    /// for what plays.
+    /// The progress line, density chart, HUD layout and window drag state,
+    /// as the plugins asked and for what plays.
     pub(super) fn show_plugin_overlays(&mut self) {
         let extensions = self.plugins.extensions();
+        let hud_layout = self.plugins.active_hud_layout(self.state.features.plugins);
+        let window_drag_anywhere = self.plugins.active_window_drag(self.state.features.plugins);
         let player = &mut self.state.player;
         player.progress_strip_color = extensions.strip.unwrap_or(PluginColor::Accent);
         player.danmaku_density_color = extensions.density.unwrap_or(PluginColor::Accent);
+        if player.hud_layout != hud_layout {
+            player.hud_layout = hud_layout;
+        }
+        if player.window_drag_anywhere != window_drag_anywhere {
+            player.window_drag_anywhere = window_drag_anywhere;
+        }
         self.refresh_progress_strip();
         self.refresh_danmaku_density();
     }
@@ -361,6 +407,14 @@ mod tests {
     fn colors_are_named_as_plugins_write_them() {
         assert_eq!(shown_in(Some(&Value::from("red"))), Some(PluginColor::Red));
         assert_eq!(
+            shown_in(Some(&Value::from("white"))),
+            Some(PluginColor::White)
+        );
+        assert_eq!(
+            shown_in(Some(&Value::from(" WHITE "))),
+            Some(PluginColor::White)
+        );
+        assert_eq!(
             shown_in(Some(&Value::from("#ff7274"))),
             Some(PluginColor::Accent)
         );
@@ -371,6 +425,38 @@ mod tests {
         assert_eq!(shown_in(Some(&Value::Null)), None);
         assert_eq!(shown_in(None), None);
         assert_eq!(color_name(PluginColor::Green), "green");
+        assert_eq!(color_name(PluginColor::White), "white");
+    }
+
+    #[test]
+    fn hud_layout_and_window_drag_parsers_handle_all_forms() {
+        assert_eq!(
+            hud_layout_of(Some(&Value::from("mpv"))),
+            Some(PlayerHudLayout::Mpv)
+        );
+        assert_eq!(
+            hud_layout_of(Some(&Value::from(" MPV "))),
+            Some(PlayerHudLayout::Mpv)
+        );
+        assert_eq!(
+            hud_layout_of(Some(&serde_json::json!({ "style": "mpv" }))),
+            Some(PlayerHudLayout::Mpv)
+        );
+        assert_eq!(hud_layout_of(Some(&Value::from("default"))), None);
+        assert_eq!(
+            hud_layout_of(Some(&serde_json::json!({ "style": "default" }))),
+            None
+        );
+        assert_eq!(hud_layout_of(Some(&Value::Null)), None);
+        assert_eq!(hud_layout_of(Some(&Value::Bool(false))), None);
+        assert_eq!(hud_layout_of(None), None);
+        assert_eq!(hud_layout_name(PlayerHudLayout::Default), "default");
+        assert_eq!(hud_layout_name(PlayerHudLayout::Mpv), "mpv");
+
+        assert!(window_drag_of(Some(&Value::Bool(true))));
+        assert!(!window_drag_of(Some(&Value::Bool(false))));
+        assert!(!window_drag_of(Some(&Value::Null)));
+        assert!(!window_drag_of(None));
     }
 
     #[test]

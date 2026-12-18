@@ -64,6 +64,8 @@ pub struct Pack {
     pub media: Vec<PackMedia>,
     /// External JavaScript bundles fetched on demand and verified by SHA-256.
     pub requires: Vec<PackRequire>,
+    /// Prerequisite plugin IDs declared in `pluginDepends`.
+    pub plugin_depends: Vec<String>,
 }
 
 fn text(value: &Value, key: &str) -> String {
@@ -210,6 +212,47 @@ fn parse_requires(value: &Value) -> Result<Vec<PackRequire>, String> {
     Ok(requires)
 }
 
+fn is_valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && !matches!(id, "." | "..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn parse_plugin_depends(value: &Value, self_id: &str) -> Result<Vec<String>, String> {
+    let Some(raw) = value.get("pluginDepends") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(list) = raw.as_array() else {
+        return Err("pack.json 的 pluginDepends 必须是字符串数组".into());
+    };
+    let mut depends = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(dep) = item.as_str().map(str::trim) else {
+            return Err("pack.json 的 pluginDepends 条目必须是字符串".into());
+        };
+        if dep.is_empty() {
+            return Err("pack.json 的 pluginDepends 不能包含空插件 id".into());
+        }
+        if !is_valid_plugin_id(dep) {
+            return Err(format!(
+                "前置插件 id「{dep}」只能有字母、数字、点、下划线和连字符"
+            ));
+        }
+        if dep == self_id {
+            return Err(format!("插件「{self_id}」不能依赖自身"));
+        }
+        if !depends.iter().any(|existing: &String| existing == dep) {
+            depends.push(dep.to_string());
+        }
+    }
+    Ok(depends)
+}
+
 impl Pack {
     /// An Erika plugin's `pack.json`.
     pub fn from_pack(value: &Value) -> Result<Pack, String> {
@@ -225,6 +268,7 @@ impl Pack {
         pack.filters = parse_shaders(value, "filters", &pack.name)?;
         pack.media = parse_media(value);
         pack.requires = parse_requires(value)?;
+        pack.plugin_depends = parse_plugin_depends(value, &pack.id)?;
         if !pack.requires.is_empty() && !pack.has("script.external") {
             return Err("pack.json 声明了 requires，但未申请 script.external 权限".into());
         }
@@ -277,10 +321,7 @@ impl Pack {
         if id.is_empty() || name.is_empty() || version.is_empty() {
             return Err("插件声明缺少 id、name 或 version".into());
         }
-        if !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        {
+        if !is_valid_plugin_id(&id) {
             return Err(format!(
                 "插件 id「{id}」只能有字母、数字、点、下划线和连字符"
             ));
@@ -303,6 +344,7 @@ impl Pack {
             filters: Vec::new(),
             media: Vec::new(),
             requires: Vec::new(),
+            plugin_depends: Vec::new(),
         })
     }
 
@@ -349,6 +391,9 @@ impl Pack {
         }
         if !self.requires.is_empty() {
             object.insert("requires".into(), json!(self.requires));
+        }
+        if !self.plugin_depends.is_empty() {
+            object.insert("pluginDepends".into(), json!(self.plugin_depends));
         }
         Value::Object(object)
     }
@@ -586,6 +631,8 @@ pub fn permission(id: &str) -> Option<PluginPermission> {
         "system.override" => PluginPermission::SystemOverride,
         "network" => PluginPermission::Network,
         "player.overlay" => PluginPermission::PlayerOverlay,
+        "player.layout" => PluginPermission::PlayerLayout,
+        "player.window_drag" => PluginPermission::PlayerWindowDrag,
         "cli" => PluginPermission::Cli,
         "picture.upscaler" => PluginPermission::PictureUpscaler,
         "picture.filter" => PluginPermission::PictureFilter,
@@ -821,5 +868,72 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn plugin_depends_validation_dedup_and_roundtrip() {
+        let pack = Pack::from_pack(&json!({
+            "id": "erika.mpv_hud",
+            "name": "MPV 风格界面",
+            "version": "1.0.0",
+            "category": "appearance",
+            "permissions": ["player.layout", "player.window_drag"],
+            "pluginDepends": ["erika.progress_strip", " erika.progress_strip ", "erika.base_dep"],
+        }))
+        .unwrap();
+        assert_eq!(
+            pack.plugin_depends,
+            vec!["erika.progress_strip", "erika.base_dep"]
+        );
+        assert_eq!(
+            pack.tags(),
+            vec![
+                PluginPermission::PlayerLayout,
+                PluginPermission::PlayerWindowDrag
+            ]
+        );
+        let serialized = pack.to_value();
+        assert_eq!(
+            serialized.get("pluginDepends"),
+            Some(&json!(["erika.progress_strip", "erika.base_dep"]))
+        );
+        assert_eq!(Pack::from_installed(&serialized).unwrap(), pack);
+
+        // Empty `pluginDepends` omits the key on serialization.
+        let plain = Pack::from_pack(&json!({
+            "id": "erika.plain",
+            "name": "普通插件",
+            "version": "1.0.0",
+            "category": "tools",
+        }))
+        .unwrap();
+        assert!(plain.plugin_depends.is_empty());
+        assert!(plain.to_value().get("pluginDepends").is_none());
+
+        // Self-dependency, empty entry, invalid characters, and non-array must be rejected.
+        for bad in [
+            json!({
+                "id": "erika.self", "name": "自依赖", "version": "1.0.0", "category": "tools",
+                "pluginDepends": ["erika.self"]
+            }),
+            json!({
+                "id": "erika.empty", "name": "空依赖", "version": "1.0.0", "category": "tools",
+                "pluginDepends": ["  "]
+            }),
+            json!({
+                "id": "erika.badid", "name": "非法ID", "version": "1.0.0", "category": "tools",
+                "pluginDepends": ["../escape"]
+            }),
+            json!({
+                "id": "erika.nonarr", "name": "非数组", "version": "1.0.0", "category": "tools",
+                "pluginDepends": "erika.progress_strip"
+            }),
+            json!({
+                "id": "erika.non_str", "name": "非字符串", "version": "1.0.0", "category": "tools",
+                "pluginDepends": [123]
+            }),
+        ] {
+            assert!(Pack::from_pack(&bad).is_err(), "expected error for {bad}");
+        }
     }
 }

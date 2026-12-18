@@ -587,6 +587,12 @@ pub mod erika {
         /// line along its bottom.
         #[label(tr! { "zh-Hans" => "播放画面叠加", "en" => "Player overlay" })]
         PlayerOverlay,
+        /// Change the player's on-screen HUD layout (for example, MPV style).
+        #[label(tr! { "zh-Hans" => "播放界面布局", "en" => "Player layout" })]
+        PlayerLayout,
+        /// Allow dragging the player window from anywhere on the video area.
+        #[label(tr! { "zh-Hans" => "画面拖动窗口", "en" => "Window drag" })]
+        PlayerWindowDrag,
         /// In-process Bern CLI access (`bern.cli`), allowing a plugin to invoke
         /// Erika's commands and queries directly.
         #[label(tr! { "zh-Hans" => "应用命令", "en" => "Application commands" })]
@@ -609,6 +615,16 @@ pub mod erika {
     pub struct PluginTag {
         pub id: String,
         pub permission: PluginPermission,
+    }
+
+    /// A prerequisite plugin declared in `pluginDepends` and its current status.
+    #[value]
+    pub struct PluginDepend {
+        pub id: String,
+        #[content]
+        pub name: String,
+        pub installed: bool,
+        pub enabled: bool,
     }
 
     /// The symbol a plugin without its own `icon.png` shows, by the name
@@ -673,6 +689,14 @@ pub mod erika {
         #[content]
         pub error: String,
         pub has_settings: bool,
+        /// Prerequisite plugins declared in `pluginDepends`.
+        pub depends: Vec<PluginDepend>,
+        /// Missing (uninstalled) prerequisite plugin names; empty when satisfied.
+        #[content]
+        pub missing_depends: String,
+        /// Installed-but-disabled prerequisite plugin names; empty when all are enabled.
+        #[content]
+        pub disabled_depends: String,
     }
 
     #[value]
@@ -696,6 +720,8 @@ pub mod erika {
         Orange,
         #[label(tr! { "zh-Hans" => "绿", "en" => "Green" })]
         Green,
+        #[label(tr! { "zh-Hans" => "白", "en" => "White" })]
+        White,
     }
 
     /// A setting a running plugin puts in playback settings: its
@@ -1028,6 +1054,11 @@ pub mod erika {
         PluginFailed {
             #[content]
             reason: String,
+        },
+        #[label(tr! { "zh-Hans" => "已同时停用依赖它的插件：{names}", "en" => "Also disabled dependent plugins: {names}" })]
+        PluginDependentsDisabled {
+            #[content]
+            names: String,
         },
         /// What a plugin shows with `ui.showSnackBar`.
         #[label(tr! { "zh-Hans" => "{name}：{message}", "en" => "{name}: {message}" })]
@@ -1394,6 +1425,15 @@ pub mod erika {
         pub stage: LoadingStage,
     }
 
+    /// Layout style of the player's on-screen controls (`extend.playerLayout`).
+    #[value]
+    pub enum PlayerHudLayout {
+        #[label(tr! { "zh-Hans" => "默认", "en" => "Default" })]
+        Default,
+        #[label(tr! { "zh-Hans" => "MPV 风格", "en" => "MPV Style" })]
+        Mpv,
+    }
+
     #[value]
     pub struct PlayerState {
         #[content]
@@ -1498,6 +1538,17 @@ pub mod erika {
         pub danmaku_density: Vec<f64>,
         pub danmaku_density_shown: bool,
         pub danmaku_density_color: PluginColor,
+        /// Player HUD layout style contributed by a `player.layout` plugin.
+        pub hud_layout: PlayerHudLayout,
+        /// Whether a `player.window_drag` plugin enables dragging the window from anywhere on the picture.
+        pub window_drag_anywhere: bool,
+        /// Effective playback speed multiplier (e.g. `1.0`, `2.5`).
+        pub rate: f64,
+        /// Normalized position (`0.0..=1.0`) of `rate` along the `0.25×`–`4.0×` speed dial.
+        pub rate_dial_position: f64,
+        /// Formatted playback speed label for HUD dials (e.g. `1.0×`, `2.5×`).
+        #[content]
+        pub rate_label: String,
         /// Pre-playback loading overlay while recognition and danmaku load before play.
         pub loading: PlayerLoading,
         pub muted: bool,
@@ -1813,6 +1864,9 @@ pub mod erika {
         pub progress: f64,
         pub elapsed: f64,
         pub duration: f64,
+        /// Remaining playback time in seconds (`(duration - elapsed).max(0.0)`),
+        /// kept at top level alongside `elapsed` so 250 ms ticks do not dirty `player`.
+        pub remaining: f64,
         /// What played before, the latest first, at most three: the empty
         /// frame lists them under it (design 10.2).
         pub recents: Vec<RecentPlay>,
@@ -1959,6 +2013,10 @@ pub mod erika {
         /// Play at `rate`, one of `speeds`.
         #[errors("invalid_rate")]
         fn set_rate(&mut self, rate: f64) -> Result<(), CommandError>;
+        /// Continuously adjust the playback rate from an inline speed dial (`0.25`–`4.0`).
+        fn set_dial_rate(&mut self, rate: f64) -> Result<(), CommandError>;
+        /// Nudge the inline speed dial by `delta` (e.g. `0.1` / `-0.1`).
+        fn step_dial_rate(&mut self, delta: f64) -> Result<(), CommandError>;
         /// Step the playback rate up (`delta > 0`) or down (`delta < 0`) in `speeds`.
         fn step_speed(&mut self, delta: i64) -> Result<(), CommandError>;
         /// Reset the playback rate back to `1.0×`.
@@ -2675,6 +2733,12 @@ impl Default for erika::SubtitleAlignment {
 impl Default for erika::GifQuality {
     fn default() -> Self {
         Self::Normal
+    }
+}
+
+impl Default for erika::PlayerHudLayout {
+    fn default() -> Self {
+        Self::Default
     }
 }
 

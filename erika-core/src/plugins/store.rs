@@ -10,6 +10,7 @@ use super::pack::{Pack, PackMedia, PackRequire};
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 fn short_digest_hex(bytes: &[u8]) -> String {
@@ -148,6 +149,8 @@ pub struct Listing {
     pub image: Option<String>,
     /// Declared gallery screenshots / GIFs (`pack.json` `media`).
     pub media: Vec<PackMedia>,
+    /// Prerequisite plugin IDs declared in `pluginDepends`.
+    pub plugin_depends: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -422,6 +425,7 @@ fn parse_index_listings(
             cache_remote(&icon_address).unwrap_or(icon_address)
         });
         let media = pack.media.clone();
+        let plugin_depends = pack.plugin_depends.clone();
         listings.push(Listing {
             pack,
             files: Files::Folder(folder),
@@ -429,6 +433,7 @@ fn parse_index_listings(
             package_sha256,
             image,
             media,
+            plugin_depends,
         });
     }
     Ok(listings)
@@ -484,6 +489,7 @@ pub fn read_index(address: &str) -> Result<Vec<Listing>, String> {
                 cached_image(&address).unwrap_or(address)
             });
             let media = pack.media.clone();
+            let plugin_depends = pack.plugin_depends.clone();
             listings.push(Listing {
                 pack,
                 files: Files::Folder(folder),
@@ -491,6 +497,7 @@ pub fn read_index(address: &str) -> Result<Vec<Listing>, String> {
                 package_sha256,
                 image,
                 media,
+                plugin_depends,
             });
         }
         Ok(listings)
@@ -548,6 +555,7 @@ fn local_listings() -> Vec<Listing> {
                 Some(bern::prelude::MediaSource::file(path).url)
             });
             let media = pack.media.clone();
+            let plugin_depends = pack.plugin_depends.clone();
             Some(Listing {
                 pack,
                 files: Files::Local(package),
@@ -555,6 +563,7 @@ fn local_listings() -> Vec<Listing> {
                 package_sha256: None,
                 image,
                 media,
+                plugin_depends,
             })
         })
         .collect()
@@ -651,21 +660,106 @@ fn verify_package_matches_listing(package: &[u8], expected: &Pack) -> Result<(),
     Ok(())
 }
 
-/// Fetch `listing` and install it, in place of an installed version.
-pub fn install(listing: &Listing) -> Result<Pack, String> {
-    let root = folder().ok_or("没有可以安装插件的地方")?;
-    install_into(&root, listing)
+pub(super) struct InstallDependCheck<'a> {
+    pub installed_ids: &'a HashSet<String>,
+    pub known_names: &'a HashMap<String, String>,
 }
 
+pub(super) fn format_missing_depends_error(
+    missing_ids: &[String],
+    known_names: &HashMap<String, String>,
+) -> String {
+    let labels: Vec<String> = missing_ids
+        .iter()
+        .map(|dep_id| match known_names.get(dep_id) {
+            Some(name) if !name.is_empty() && name != dep_id => format!("「{name}」（{dep_id}）"),
+            _ => format!("「{dep_id}」"),
+        })
+        .collect();
+    format!("需要先安装前置插件 {}", labels.join("、"))
+}
+
+fn check_pack_depends(pack: &Pack, check: Option<&InstallDependCheck<'_>>) -> Result<(), String> {
+    let Some(check) = check else {
+        return Ok(());
+    };
+    let missing: Vec<String> = pack
+        .plugin_depends
+        .iter()
+        .filter(|dep| !check.installed_ids.contains(dep.as_str()))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format_missing_depends_error(&missing, check.known_names))
+    }
+}
+
+/// Inspect the `pack.json` inside a local folder or `.epk` archive without
+/// unpacking or modifying the plugins directory.
+pub(super) fn inspect_local_pack(path: &Path) -> Result<Pack, String> {
+    if path.is_dir() {
+        let declared: Value = serde_json::from_slice(
+            &std::fs::read(path.join("pack.json"))
+                .map_err(|_| "文件夹里没有 pack.json".to_string())?,
+        )
+        .map_err(|error| format!("pack.json：{error}"))?;
+        return Pack::from_pack(&declared);
+    }
+    let is_epk = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(PACKAGE_EXTENSION));
+    if !is_epk {
+        return Err("请选择本地的 Erika 插件包（.epk）或插件文件夹".into());
+    }
+    let bytes = std::fs::read(path).map_err(|error| format!("{}：{error}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+        .map_err(|_| "这不是 Erika 插件包".to_string())?;
+    let declared: Value = serde_json::from_slice(&read_entry(&mut archive, "pack.json")?)
+        .map_err(|error| format!("pack.json：{error}"))?;
+    Pack::from_pack(&declared)
+}
+
+/// Fetch `listing` and install it, in place of an installed version.
+#[allow(dead_code)]
+pub fn install(listing: &Listing) -> Result<Pack, String> {
+    let root = folder().ok_or("没有可以安装插件的地方")?;
+    install_into_with_check(&root, listing, None)
+}
+
+pub(super) fn install_checked(
+    listing: &Listing,
+    installed_ids: &HashSet<String>,
+    known_names: &HashMap<String, String>,
+) -> Result<Pack, String> {
+    let root = folder().ok_or("没有可以安装插件的地方")?;
+    let check = InstallDependCheck {
+        installed_ids,
+        known_names,
+    };
+    check_pack_depends(&listing.pack, Some(&check))?;
+    install_into_with_check(&root, listing, Some(&check))
+}
+
+#[cfg(test)]
 fn install_into(root: &Path, listing: &Listing) -> Result<Pack, String> {
+    install_into_with_check(root, listing, None)
+}
+
+fn install_into_with_check(
+    root: &Path,
+    listing: &Listing,
+    depend_check: Option<&InstallDependCheck<'_>>,
+) -> Result<Pack, String> {
     match &listing.files {
-        Files::Local(package) => unpack_into(root, package),
+        Files::Local(package) => unpack_into_with_check(root, package, depend_check),
         Files::Folder(address) => {
             if let Some(package_address) = listing.package.as_deref() {
                 match read_package(package_address, listing.package_sha256.as_deref()) {
                     Ok(bytes) => {
                         verify_package_matches_listing(&bytes, &listing.pack)?;
-                        return unpack_into(root, &bytes);
+                        return unpack_into_with_check(root, &bytes, depend_check);
                     }
                     Err(PackageFetchError::NotFound(_)) => {
                         // Single package does not exist on this source: fall back to folder files.
@@ -675,16 +769,21 @@ fn install_into(root: &Path, listing: &Listing) -> Result<Pack, String> {
                     }
                 }
             }
-            install_from_folder_into(root, address)
+            install_from_folder_into(root, address, depend_check)
         }
     }
 }
 
-fn install_from_folder_into(root: &Path, address: &str) -> Result<Pack, String> {
+fn install_from_folder_into(
+    root: &Path,
+    address: &str,
+    depend_check: Option<&InstallDependCheck<'_>>,
+) -> Result<Pack, String> {
     let pack_json = resource(&format!("{address}/pack.json"), Resource::Pack)?;
     let declared: Value =
         serde_json::from_slice(&pack_json).map_err(|error| format!("pack.json：{error}"))?;
     let pack = Pack::from_pack(&declared)?;
+    check_pack_depends(&pack, depend_check)?;
     let script = if pack.main.is_empty() {
         None
     } else {
@@ -753,12 +852,33 @@ fn validate_pack_shaders(
 }
 
 /// Install a plugin folder containing `pack.json`.
+#[allow(dead_code)]
 pub fn import_folder(path: &Path) -> Result<Pack, String> {
+    import_folder_with_check(path, None)
+}
+
+pub(super) fn import_folder_checked(
+    path: &Path,
+    installed_ids: &HashSet<String>,
+    known_names: &HashMap<String, String>,
+) -> Result<Pack, String> {
+    let check = InstallDependCheck {
+        installed_ids,
+        known_names,
+    };
+    import_folder_with_check(path, Some(&check))
+}
+
+fn import_folder_with_check(
+    path: &Path,
+    depend_check: Option<&InstallDependCheck<'_>>,
+) -> Result<Pack, String> {
     let declared: Value = serde_json::from_slice(
         &std::fs::read(path.join("pack.json")).map_err(|_| "文件夹里没有 pack.json".to_string())?,
     )
     .map_err(|error| format!("pack.json：{error}"))?;
     let pack = Pack::from_pack(&declared)?;
+    check_pack_depends(&pack, depend_check)?;
     let script = if pack.main.is_empty() {
         None
     } else {
@@ -801,23 +921,51 @@ pub fn import_folder(path: &Path) -> Result<Pack, String> {
 }
 
 /// Install a package the user picked.
+#[allow(dead_code)]
 pub fn import_package(path: &Path) -> Result<Pack, String> {
     unpack(&std::fs::read(path).map_err(|error| format!("{}：{error}", path.display()))?)
+}
+
+pub(super) fn import_package_checked(
+    path: &Path,
+    installed_ids: &HashSet<String>,
+    known_names: &HashMap<String, String>,
+) -> Result<Pack, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{}：{error}", path.display()))?;
+    let check = InstallDependCheck {
+        installed_ids,
+        known_names,
+    };
+    unpack_into_with_check(
+        &folder().ok_or("没有可以安装插件的地方")?,
+        &bytes,
+        Some(&check),
+    )
 }
 
 /// Unpack a package into its plugin's folder, replacing what was there:
 /// every file it holds, under the id its `pack.json` declares, once its
 /// script (or picture shaders) are valid and no name leads out of the folder.
 pub fn unpack(package: &[u8]) -> Result<Pack, String> {
-    unpack_into(&folder().ok_or("没有可以安装插件的地方")?, package)
+    unpack_into_with_check(&folder().ok_or("没有可以安装插件的地方")?, package, None)
 }
 
+#[cfg(test)]
 fn unpack_into(root: &Path, package: &[u8]) -> Result<Pack, String> {
+    unpack_into_with_check(root, package, None)
+}
+
+fn unpack_into_with_check(
+    root: &Path,
+    package: &[u8],
+    depend_check: Option<&InstallDependCheck<'_>>,
+) -> Result<Pack, String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(package))
         .map_err(|_| "这不是 Erika 插件包".to_string())?;
     let declared: Value = serde_json::from_slice(&read_entry(&mut archive, "pack.json")?)
         .map_err(|error| format!("pack.json：{error}"))?;
     let pack = Pack::from_pack(&declared)?;
+    check_pack_depends(&pack, depend_check)?;
     if !pack.main.is_empty() && archive.index_for_name(&pack.main).is_none() {
         return Err(format!("插件包里没有 {}", pack.main));
     }
@@ -1448,6 +1596,7 @@ mod tests {
             package_sha256: Some(valid_sha),
             image: None,
             media: Vec::new(),
+            plugin_depends: Vec::new(),
         };
         let installed = install_into(&root, &listing_epk).unwrap();
         assert_eq!(installed.id, "test.pack");
@@ -1475,6 +1624,7 @@ mod tests {
             package_sha256: None,
             image: None,
             media: Vec::new(),
+            plugin_depends: Vec::new(),
         };
         let installed = install_into(&root, &listing_404).unwrap();
         assert_eq!(installed.id, "test.pack");
@@ -1494,6 +1644,7 @@ mod tests {
             package_sha256: Some("0".repeat(64)),
             image: None,
             media: Vec::new(),
+            plugin_depends: Vec::new(),
         };
         assert!(install_into(&root, &listing_bad_sha).is_err());
         assert!(!root.join("test.pack").exists());
@@ -1506,6 +1657,7 @@ mod tests {
             package_sha256: None,
             image: None,
             media: Vec::new(),
+            plugin_depends: Vec::new(),
         };
         assert!(install_into(&root, &listing_html).is_err());
         assert!(!root.join("test.pack").exists());
@@ -1518,6 +1670,7 @@ mod tests {
             package_sha256: None,
             image: None,
             media: Vec::new(),
+            plugin_depends: Vec::new(),
         };
         let err = install_into(&root, &listing_wrong_id).unwrap_err();
         assert!(err.contains("id 不匹配"), "{err}");
@@ -1532,11 +1685,46 @@ mod tests {
             package_sha256: None,
             image: None,
             media: Vec::new(),
+            plugin_depends: Vec::new(),
         };
         let err = install_into(&root, &listing_wrong_ver).unwrap_err();
         assert!(err.contains("版本不匹配"), "{err}");
         assert!(!root.join("test.pack").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn index_listings_carry_plugin_depends() {
+        let index_bytes = br#"{
+            "plugins": [
+                {
+                    "id": "demo.child",
+                    "name": "Child Plugin",
+                    "version": "1.0.0",
+                    "category": "appearance",
+                    "main": "main.js",
+                    "path": "plugins/demo.child",
+                    "pluginDepends": ["erika.progress_strip"]
+                }
+            ]
+        }"#;
+        let listings = parse_index_listings(
+            "https://example.com/plugins.json",
+            index_bytes,
+            false,
+            &BTreeMap::new(),
+            &TrustedFileHashes::new(),
+            |_, _| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].plugin_depends, vec!["erika.progress_strip"]);
+        assert_eq!(
+            listings[0].pack.plugin_depends,
+            vec!["erika.progress_strip"]
+        );
     }
 }

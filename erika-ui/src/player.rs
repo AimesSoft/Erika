@@ -33,6 +33,15 @@ pub struct PlayerDraft {
     pub quick_block_word: String,
     /// The composer's hexadecimal color, when a plugin shows the field.
     pub color_hex: String,
+    /// mpv-style layout zone hover states (desktop only).
+    pub mpv_top_left_hovered: bool,
+    pub mpv_top_right_hovered: bool,
+    pub mpv_bottom_hovered: bool,
+    /// Interactive seek & speed dial state for the mpv-style bottom bar.
+    pub mpv_seek_value: f64,
+    pub mpv_seek_active: bool,
+    pub mpv_rate_drag: f64,
+    pub mpv_rate_active: bool,
 }
 
 #[component]
@@ -91,7 +100,7 @@ pub fn player(
                 // bars only once a frame that flew in has landed
                 // (`arriving`), and the picture must not move then.
                 Stack(under_bars: true, variant: player_black) {
-                    Button(id: picture, label: tr! { "zh-Hans" => "播放或暂停画面", "en" => "Play or pause picture" }, variant: player_picture, idle_area: 1) {
+                    Button(id: picture, label: tr! { "zh-Hans" => "播放或暂停画面", "en" => "Play or pause picture" }, variant: player_picture, idle_area: 1, window_drag: app.player.window_drag_anywhere) {
                         player_picture_content(app: app, players: players)
                         DoubleTap => windows.main.toggle_fullscreen()
                         ContextMenu {
@@ -174,13 +183,29 @@ pub fn player_scene(
                         player_touch_gestures(app: app, half_width: if window.short || window.compact || window.medium { 422.0 } else { 640.0 }, hud_x: if window.short || window.compact || window.medium { 322.0 } else { 540.0 }, height: if window.short || window.compact || window.medium { 390.0 } else { 800.0 })
                     }
                 } else {
-                    Button(id: picture, label: tr! { "zh-Hans" => "播放或暂停画面", "en" => "Play or pause picture" }, variant: player_picture, idle_area: 1) {
+                    Button(id: picture, label: tr! { "zh-Hans" => "播放或暂停画面", "en" => "Play or pause picture" }, variant: player_picture, idle_area: 1, window_drag: app.player.window_drag_anywhere) {
                         player_picture_content(app: app, players: players)
                         DoubleTap => windows.main.toggle_fullscreen()
                     } => app.toggle_pause()
                 }
             }
-            if (if window.touch { !draft.touch_hidden } else { !window.idle }) || app.matching.open || app.player.panel || draft.volume_open || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open {
+            if app.player.hud_layout == PlayerHudLayout::Mpv {
+                if (if window.touch { !draft.touch_hidden } else { !window.idle }) || app.matching.open || app.player.panel || draft.volume_open || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open || draft.mpv_seek_active || draft.mpv_rate_active {
+                    Positioned(x: if window.short || window.compact || window.medium { 12 } else { 35 }, y: if window.short || window.compact || window.medium { 6 } else { 22 }, width: if window.short || window.compact || window.medium { 820 } else { 1210 }, height: 64, appear: top_bar_in, disappear: top_bar_out) {
+                        player_top(app: app, desktop: false)
+                    }
+                    Positioned(x: 0, y: if window.short || window.compact || window.medium { 270 } else { 680 }, width: if window.short || window.compact || window.medium { 844 } else { 1280 }, height: 120, bleed: true, appear: controls_in, disappear: controls_out) {
+                        Column(gap: 0) {
+                            Spacer
+                            Row(padding_x: 12) {
+                                player_mpv_controls(app: app, windows: windows)
+                            }
+                            player_danmaku_density_overlay(app: app)
+                            player_mpv_timeline(app: app)
+                        }
+                    }
+                }
+            } else if (if window.touch { !draft.touch_hidden } else { !window.idle }) || app.matching.open || app.player.panel || draft.volume_open || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open {
                 Positioned(x: if window.short || window.compact || window.medium { 12 } else { 35 }, y: if window.short || window.compact || window.medium { 6 } else { 22 }, width: if window.short || window.compact || window.medium { 820 } else { 1210 }, height: 64, appear: top_bar_in, disappear: top_bar_out) {
                     player_top(app: app, desktop: false)
                 }
@@ -252,11 +277,82 @@ pub fn player_desktop_hud(
     windows: AppWindows,
 ) -> impl View {
     ui! {
+        match app.player.hud_layout {
+            PlayerHudLayout::Default => {
+                Column(gap: 0) {
+                    player_desktop_top_bar(app: app)
+                    Spacer
+                    player_desktop_skip_row(app: app)
+                    player_desktop_bottom_bar(app: app, windows: windows)
+                }
+            }
+            PlayerHudLayout::Mpv => {
+                player_mpv_desktop_hud(app: app, windows: windows)
+            }
+        }
+    }
+}
+
+/// mpv-style modular desktop HUD: top-left, top-right and bottom zones each
+/// reveal only on pointer hover (or while an anchored popover/drag is active).
+#[component]
+pub fn player_mpv_desktop_hud(
+    app: erika::Client,
+    windows: AppWindows,
+    #[session] draft: PlayerDraft,
+) -> impl View {
+    ui! {
         Column(gap: 0) {
-            player_desktop_top_bar(app: app)
+            player_top_back_shortcut(app: app)
+            Shortcut(key: app.keys.seek_back) => app.skip(-10.0)
+            Shortcut(key: app.keys.seek_forward) => app.skip(10.0)
+            Shortcut(key: app.keys.screenshot) => app.screenshot()
+            if build.modules.danmaku && app.features.danmaku {
+                Shortcut(key: app.keys.toggle_danmaku) => app.set_preference("show_danmaku", !app.preferences.show_danmaku)
+            }
+            if !window.short {
+                Shortcut(key: app.keys.fullscreen) => windows.main.toggle_fullscreen()
+            }
+            Row(gap: 0, align: top) {
+                Stack(align: top_leading) {
+                    Hover(hovered: draft.mpv_top_left_hovered)
+                    Canvas(width: 280, height: 56)
+                    if draft.mpv_top_left_hovered {
+                        Column(gap: 0, variant: player_top_wrap, appear: top_bar_in, disappear: top_bar_out) {
+                            Row(gap: 0, variant: player_top_row, align: top) {
+                                player_top_leading(app: app, desktop: true)
+                            }
+                        }
+                    }
+                }
+                Spacer
+                Stack(align: top_trailing) {
+                    Hover(hovered: draft.mpv_top_right_hovered)
+                    Canvas(width: 320, height: 56)
+                    if draft.mpv_top_right_hovered || app.matching.open || app.player.panel || draft.volume_open {
+                        Column(gap: 0, variant: player_top_wrap, appear: top_bar_in, disappear: top_bar_out) {
+                            Row(gap: 0, variant: player_top_row, align: top) {
+                                player_top_trailing(app: app, desktop: true)
+                            }
+                        }
+                    }
+                }
+            }
             Spacer
             player_desktop_skip_row(app: app)
-            player_desktop_bottom_bar(app: app, windows: windows)
+            Stack(align: bottom) {
+                Hover(hovered: draft.mpv_bottom_hovered)
+                Canvas(height: 28)
+                if draft.mpv_bottom_hovered || draft.mpv_seek_active || draft.mpv_rate_active || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open {
+                    Column(gap: 0, appear: controls_in, disappear: controls_out) {
+                        Row(padding_x: 16) {
+                            player_mpv_controls(app: app, windows: windows)
+                        }
+                        player_danmaku_density_overlay(app: app)
+                        player_mpv_timeline(app: app)
+                    }
+                }
+            }
         }
     }
 }
@@ -269,7 +365,11 @@ pub fn player_picture_still(app: erika::Client) -> impl View {
 }
 
 #[component]
-pub fn player_picture_content(app: erika::Client, players: Players) -> impl View {
+pub fn player_picture_content(
+    app: erika::Client,
+    players: Players,
+    #[session] draft: PlayerDraft,
+) -> impl View {
     ui! {
                     Stack {
                         ScaleBox(width: 1280, height: 720) {
@@ -283,8 +383,11 @@ pub fn player_picture_content(app: erika::Client, players: Players) -> impl View
                         ScaleBox(width: 1280, height: 720) {
                             player_overlays(app: app)
                         }
-                        // What plugins draw along the bottom edge.
-                        if app.video {
+                        // What plugins draw along the bottom edge. In mpv-style
+                        // layout, once the bottom bar raises into view it hosts
+                        // both the raised needle bar and the density curve, so
+                        // hide the resting strip to avoid drawing them twice.
+                        if app.video && !(app.player.hud_layout == PlayerHudLayout::Mpv && ((if window.touch { !draft.touch_hidden } else { draft.mpv_bottom_hovered }) || draft.mpv_seek_active || draft.mpv_rate_active || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open)) {
                             ScaleBox(width: 1280, height: 800) {
                                 Stack(width: 1280, height: 800, align: top_leading) {
                                     Positioned(x: 0, y: 778, width: 1280, height: 22, bleed: true) {
@@ -742,12 +845,12 @@ pub fn player_top_tools(
     }
 }
 
+/// Modular top-left cluster (window leading inset, back button, title).
 #[component]
-pub fn player_top(app: erika::Client, desktop: bool, #[session] draft: PlayerDraft) -> impl View {
+pub fn player_top_leading(app: erika::Client, desktop: bool) -> impl View {
     ui! {
         if desktop {
-            Row(gap: 0, variant: player_top_row, align: top) {
-                player_top_back_shortcut(app: app)
+            Row(gap: 0, align: top) {
                 if !window.fullscreen {
                     WindowButtons
                 }
@@ -762,7 +865,29 @@ pub fn player_top(app: erika::Client, desktop: bool, #[session] draft: PlayerDra
                         }
                     }
                 }
-                Spacer
+            }
+        } else {
+            Row(gap: 12, align: center) {
+                player_top_back_button(app: app, desktop: false)
+                Stack(variant: player_ambient) {
+                    Stack(variant: player_overlay) {
+                        Column(gap: 1, padding_x: 4) {
+                            Stack(variant: player_text) { Text(content: app.title, style: title3, lines: 1) }
+                            Stack(variant: player_secondary) { Text(content: app.subtitle, style: caption, lines: 1) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Modular top-right cluster (assistant, volume, danmaku match, settings, screenshot).
+#[component]
+pub fn player_top_trailing(app: erika::Client, desktop: bool) -> impl View {
+    ui! {
+        if desktop {
+            Row(gap: 0, align: top) {
                 player_top_tools(app: app, desktop: true)
                 if !window.fullscreen {
                     Stack(variant: player_buttons_ambient) {
@@ -773,21 +898,27 @@ pub fn player_top(app: erika::Client, desktop: bool, #[session] draft: PlayerDra
                 }
             }
         } else {
+            player_top_tools(app: app, desktop: false)
+        }
+    }
+}
+
+#[component]
+pub fn player_top(app: erika::Client, desktop: bool, #[session] draft: PlayerDraft) -> impl View {
+    ui! {
+        if desktop {
+            Row(gap: 0, variant: player_top_row, align: top) {
+                player_top_back_shortcut(app: app)
+                player_top_leading(app: app, desktop: true)
+                Spacer
+                player_top_trailing(app: app, desktop: true)
+            }
+        } else {
             Row(gap: 0, height: 64, align: center) {
                 player_top_back_shortcut(app: app)
-                Row(gap: 12, align: center) {
-                    player_top_back_button(app: app, desktop: false)
-                    Stack(variant: player_ambient) {
-                        Stack(variant: player_overlay) {
-                            Column(gap: 1, padding_x: 4) {
-                                Stack(variant: player_text) { Text(content: app.title, style: title3, lines: 1) }
-                                Stack(variant: player_secondary) { Text(content: app.subtitle, style: caption, lines: 1) }
-                            }
-                        }
-                    }
-                }
+                player_top_leading(app: app, desktop: false)
                 Spacer
-                player_top_tools(app: app, desktop: false)
+                player_top_trailing(app: app, desktop: false)
             }
         }
     }
@@ -799,6 +930,252 @@ pub fn player_top(app: erika::Client, desktop: bool, #[session] draft: PlayerDra
 pub fn player_elapsed_text(app: erika::Client) -> impl View {
     ui! {
         Text(content: tr! { "zh-Hans" => "{time, duration, mm:ss}", "en" => "{time, duration, mm:ss}"; time: app.elapsed }, style: caption2)
+    }
+}
+
+/// Leaf remaining-time label (`-mm:ss`) for the mpv-style raised timeline.
+#[component]
+pub fn player_mpv_remaining_text(app: erika::Client) -> impl View {
+    ui! {
+        Text(
+            content: tr! {
+                "zh-Hans" => "-{time, duration, mm:ss}",
+                "en" => "-{time, duration, mm:ss}";
+                time: app.remaining
+            },
+            style: caption2
+        )
+    }
+}
+
+/// Vertical playhead needle on the raised mpv-style bar: shows only the needle
+/// in the progress strip's theme color instead of filling the entire left side.
+#[component]
+pub fn player_mpv_needle(app: erika::Client) -> impl View {
+    ui! {
+        Rail(axis: horizontal) {
+            match app.player.progress_strip_color {
+                PluginColor::Accent => {
+                    Canvas(at: app.progress, width: 2.5, height: 32, label: tr! { "zh-Hans" => "播放指针", "en" => "Playhead" }) {
+                        Shape(kind: rect, fill: accent)
+                    }
+                }
+                PluginColor::Red => {
+                    Canvas(at: app.progress, width: 2.5, height: 32, label: tr! { "zh-Hans" => "播放指针", "en" => "Playhead" }) {
+                        Shape(kind: rect, fill: status.error)
+                    }
+                }
+                PluginColor::Orange => {
+                    Canvas(at: app.progress, width: 2.5, height: 32, label: tr! { "zh-Hans" => "播放指针", "en" => "Playhead" }) {
+                        Shape(kind: rect, fill: status.warning)
+                    }
+                }
+                PluginColor::Green => {
+                    Canvas(at: app.progress, width: 2.5, height: 32, label: tr! { "zh-Hans" => "播放指针", "en" => "Playhead" }) {
+                        Shape(kind: rect, fill: status.success)
+                    }
+                }
+                PluginColor::White => {
+                    Canvas(at: app.progress, width: 2.5, height: 32, label: tr! { "zh-Hans" => "播放指针", "en" => "Playhead" }) {
+                        Shape(kind: rect, fill: text.primary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Chapter pips along the top edge of the raised mpv-style timeline.
+#[component]
+pub fn player_mpv_chapter_ticks(app: erika::Client) -> impl View {
+    ui! {
+        if app.player.has_chapters && app.duration > 0.0 {
+            Rail(axis: horizontal) {
+                ForEach(items: app.player.chapters, key: id) |chapter| {
+                    if chapter.at > 0.0 {
+                        Canvas(at: chapter.at, width: 5, height: 5) {
+                            Shape(kind: ellipse, fill: text.primary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Raised mpv-style full-width bottom timeline: translucent dark track, thin
+/// vertical playhead needle, top-edge chapter markers, elapsed / remaining time,
+/// and direct click/drag seeking across the full strip.
+#[component]
+pub fn player_mpv_timeline(
+    app: erika::Client,
+    #[session] draft: PlayerDraft,
+) -> impl View {
+    ui! {
+        Stack(height: 32) {
+            if !draft.mpv_seek_active {
+                Watch(value: app.progress) => draft.mpv_seek_value.set(app.progress)
+            }
+            Swipe(
+                id: mpv_seek,
+                label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" },
+                value: draft.mpv_seek_value,
+                min: 0,
+                max: 1,
+                axis: horizontal,
+                track: true,
+                continuous: true,
+                active: draft.mpv_seek_active
+            ) {
+                Stack(height: 32, align: center) {
+                    Canvas(height: 32) {
+                        Shape(kind: rect, fill: surface.canvas, opacity: 0.86)
+                        Shape(kind: rect, y: 0, height: 1, fill: text.primary, opacity: 0.14)
+                    }
+                    player_mpv_needle(app: app)
+                    Column(gap: 0, height: 32) {
+                        player_mpv_chapter_ticks(app: app)
+                        Spacer
+                    }
+                    Row(padding_x: 12, height: 32, align: center) {
+                        Stack(variant: player_text) { player_elapsed_text(app: app) }
+                        Spacer
+                        Stack(variant: player_secondary) { player_mpv_remaining_text(app: app) }
+                    }
+                }
+            } => app.seek(draft.mpv_seek_value)
+        }
+    }
+}
+
+/// Centered Canvas speed-scale dial shown above the raised mpv-style timeline:
+/// drag horizontally or scroll wheel to adjust (`0.25×`–`4.0×`), tap to reset to `1.0×`.
+#[component]
+pub fn player_mpv_rate_dial(
+    app: erika::Client,
+    #[session] draft: PlayerDraft,
+) -> impl View {
+    ui! {
+        Stack(variant: mpv_rate_dial, width: 136, height: 40) {
+            Canvas(width: 136, height: 40) {
+                Shape(kind: rounded, corner: 6, fill: surface.canvas, opacity: 0.88, stroke: text.primary, stroke_width: 0.5)
+            }
+            if !draft.mpv_rate_active {
+                Watch(value: app.player.rate) => draft.mpv_rate_drag.set(app.player.rate)
+            }
+            WheelUp => app.step_dial_rate(0.1)
+            WheelDown => app.step_dial_rate(-0.1)
+            Swipe(
+                id: mpv_rate_swipe,
+                label: tr! { "zh-Hans" => "调节播放速度", "en" => "Adjust playback speed" },
+                value: draft.mpv_rate_drag,
+                min: 0.25,
+                max: 4.0,
+                axis: horizontal,
+                distance: 200,
+                continuous: true,
+                active: draft.mpv_rate_active
+            ) {
+                Button(
+                    id: mpv_rate_reset,
+                    label: tr! { "zh-Hans" => "重置为 1.0 倍速", "en" => "Reset speed to 1.0×" },
+                    variant: mpv_rate_reset
+                ) {
+                    Column(gap: 2, padding_x: 10, padding_y: 3, width: 136, height: 40, align: center) {
+                        Stack(variant: player_text) {
+                            Text(content: app.player.rate_label, style: caption, lines: 1)
+                        }
+                        Stack(width: 116, height: 14, align: bottom) {
+                            Canvas(width: 116, height: 14, label: tr! { "zh-Hans" => "倍速刻度", "en" => "Speed scale" }) {
+                                Shape(kind: rect, x: 8, y: 2, width: 1, height: 9, fill: text.primary, opacity: 0.5)
+                                Shape(kind: rect, x: 18, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 28, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 38, y: 3, width: 1, height: 8, fill: text.primary, opacity: 0.55)
+                                Shape(kind: rect, x: 48, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 58, y: 1, width: 1.5, height: 10, fill: text.primary, opacity: 0.85)
+                                Shape(kind: rect, x: 68, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 78, y: 3, width: 1, height: 8, fill: text.primary, opacity: 0.55)
+                                Shape(kind: rect, x: 88, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 98, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 108, y: 2, width: 1, height: 9, fill: text.primary, opacity: 0.5)
+                                Shape(kind: rounded, x: 54, y: 11, width: 9, height: 3, corner: 1.5, fill: text.primary, opacity: 0.95)
+                            }
+                            Rail(axis: horizontal) {
+                                Canvas(at: app.player.rate_dial_position, width: 2.5, height: 12) {
+                                    Shape(kind: rounded, corner: 1, fill: accent)
+                                }
+                            }
+                        }
+                    }
+                } => app.reset_speed()
+            } => app.set_dial_rate(draft.mpv_rate_drag)
+        }
+    }
+}
+
+/// Bottom action row placed above the raised mpv-style timeline, with the
+/// Canvas speed dial centered between left transport/danmaku and right utility tools.
+#[component]
+pub fn player_mpv_controls(
+    app: erika::Client,
+    windows: AppWindows,
+    #[session] draft: PlayerDraft,
+) -> impl View {
+    ui! {
+        Row(gap: 12, align: center, height: 50) {
+            Stack(variant: player_ambient) {
+                Row(gap: 6, align: center, height: 44) {
+                    IconButton(id: mpv_previous, variant: transport, icon: "backward.end.fill", label: tr! { "zh-Hans" => "上一集", "en" => "Previous episode" }, height: 36, prominence: plain, enabled: app.player.has_previous) => app.change_episode(-1)
+                    IconButton(id: mpv_rewind, icon: "gobackward.10", variant: transport, label: tr! { "zh-Hans" => "快退 10 秒", "en" => "Back 10 seconds" }, height: 36, prominence: plain) => app.skip(-10.0)
+                    if app.paused {
+                        IconButton(id: mpv_play, icon: "play.fill", label: tr! { "zh-Hans" => "播放", "en" => "Play" }, variant: transport, height: 40, prominence: plain) => app.toggle_pause()
+                    } else {
+                        IconButton(id: mpv_pause, icon: "pause.fill", label: tr! { "zh-Hans" => "暂停", "en" => "Pause" }, variant: transport, height: 40, prominence: plain) => app.toggle_pause()
+                    }
+                    IconButton(id: mpv_forward, icon: "goforward.10", variant: transport, label: tr! { "zh-Hans" => "快进 10 秒", "en" => "Forward 10 seconds" }, height: 36, prominence: plain) => app.skip(10.0)
+                    IconButton(id: mpv_next, variant: transport, icon: "forward.end.fill", label: tr! { "zh-Hans" => "下一集", "en" => "Next episode" }, height: 36, prominence: plain, enabled: app.player.has_next) => app.change_episode(1)
+                }
+            }
+            if (build.modules.danmaku && app.features.danmaku) {
+                Stack(variant: player_buttons_ambient) {
+                    Stack(variant: player_buttons) {
+                        ControlGroup(height: 36) {
+                            PopoverButton(id: mpv_danmaku, label: tr! { "zh-Hans" => "弹幕", "en" => "Danmaku" }, icon: "text.bubble", presented: draft.danmaku_open) {
+                                Stack(appearance: dark, tint: text.primary) { player_danmaku_quick(app: app) }
+                            }
+                            PopoverButton(id: mpv_compose_danmaku, label: tr! { "zh-Hans" => "发弹幕", "en" => "Send danmaku" }, icon: "paperplane", presented: draft.composer_open) {
+                                Stack(appearance: dark, tint: text.primary) { player_danmaku_composer(app: app) }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer
+            player_mpv_rate_dial(app: app)
+            Spacer
+            Stack(variant: player_buttons_ambient) {
+                Stack(variant: player_buttons) {
+                    ControlGroup(height: 36) {
+                        player_subtitle_menu(app: app)
+                        PopoverButton(id: mpv_rate, icon: "speedometer", label: tr! { "zh-Hans" => "播放速度", "en" => "Playback speed" }, presented: draft.rate_open) {
+                            Stack(appearance: dark, tint: text.primary) { player_speed_menu(app: app) }
+                        }
+                        if (build.modules.enhance && app.features.enhance) {
+                            PopoverButton(id: mpv_enhancement, icon: "sparkles", label: tr! { "zh-Hans" => "画质增强", "en" => "Enhancement" }, presented: draft.enhancement_open) {
+                                Stack(appearance: dark, tint: text.primary) { player_enhancement_menu(app: app) }
+                            }
+                        }
+                        if !window.short {
+                            if window.fullscreen {
+                                IconButton(id: mpv_exit_fullscreen, icon: "arrow.down.right.and.arrow.up.left", label: tr! { "zh-Hans" => "退出全屏", "en" => "Exit full screen" }) => windows.main.toggle_fullscreen()
+                            } else {
+                                IconButton(id: mpv_fullscreen, icon: "viewfinder", label: tr! { "zh-Hans" => "全屏", "en" => "Full screen" }) => windows.main.toggle_fullscreen()
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1288,6 +1665,12 @@ pub fn player_danmaku_density_overlay(app: erika::Client) -> impl View {
                         Series(values: app.player.danmaku_density, kind: line, stroke: status.success, stroke_width: 1.5, opacity: 0.9)
                     }
                 }
+                PluginColor::White => {
+                    Canvas(height: 20, label: tr! { "zh-Hans" => "弹幕密度", "en" => "Danmaku density" }) {
+                        Series(values: app.player.danmaku_density, kind: area, fill: text.primary, opacity: 0.35)
+                        Series(values: app.player.danmaku_density, kind: line, stroke: text.primary, stroke_width: 1.5, opacity: 0.9)
+                    }
+                }
             }
         }
     }
@@ -1310,6 +1693,9 @@ pub fn player_progress_strip_overlay(app: erika::Client) -> impl View {
                 }
                 PluginColor::Green => {
                     Canvas(height: 2, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }) { Series(values: app.player.progress_strip, kind: area, max: 1, fill: status.success) }
+                }
+                PluginColor::White => {
+                    Canvas(height: 2, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }) { Series(values: app.player.progress_strip, kind: area, max: 1, fill: text.primary) }
                 }
             }
         }

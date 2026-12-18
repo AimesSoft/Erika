@@ -29,6 +29,11 @@ pub fn plugin_info(app: erika::Client) -> impl View {
                             }
                         }
                     }
+                    if "" != plugin.missing_depends {
+                        Text(content: tr! { "zh-Hans" => "需要前置插件：{what}", "en" => "Requires: {what}"; what: plugin.missing_depends }, style: caption, emphasis: secondary, lines: 2)
+                    } else if "" != plugin.disabled_depends {
+                        Text(content: tr! { "zh-Hans" => "需要先启用：{what}", "en" => "Enable first: {what}"; what: plugin.disabled_depends }, style: caption, emphasis: secondary, lines: 2)
+                    }
                     if "" != plugin.unsupported {
                         Text(content: tr! { "zh-Hans" => "Erika 暂不支持：{what}", "en" => "Erika does not support: {what}"; what: plugin.unsupported }, style: caption, emphasis: secondary, lines: 2)
                     }
@@ -73,11 +78,13 @@ pub fn plugin_actions(app: erika::Client, plugin: Plugin) -> impl View {
                 if plugin.update {
                     Button(id: update_plugin, label: tr! { "zh-Hans" => "更新", "en" => "Update" }, prominence: prominent) => app.install_plugin(plugin.id)
                 }
-                Switch(id: plugin_enabled, label: tr! { "zh-Hans" => "启用 {name}", "en" => "Enable {name}"; name: plugin.name }, label_hidden: true, checked: plugin.enabled, style: switch) => app.set_plugin_enabled(plugin.id, plugin.enabled)
+                Stack(enabled: plugin.enabled || ("" == plugin.missing_depends && "" == plugin.disabled_depends)) {
+                    Switch(id: plugin_enabled, label: tr! { "zh-Hans" => "启用 {name}", "en" => "Enable {name}"; name: plugin.name }, label_hidden: true, checked: plugin.enabled, style: switch) => app.set_plugin_enabled(plugin.id, plugin.enabled)
+                }
             } else if "" != plugin.unsupported {
                 Text(content: tr! { "zh-Hans" => "不支持", "en" => "Unsupported" }, style: caption, emphasis: secondary)
             } else {
-                Button(id: get_plugin, label: tr! { "zh-Hans" => "获取", "en" => "Get" }, prominence: prominent) => app.install_plugin(plugin.id)
+                Button(id: get_plugin, label: tr! { "zh-Hans" => "获取", "en" => "Get" }, prominence: prominent, enabled: "" == plugin.missing_depends) => app.install_plugin(plugin.id)
             }
         }
     }

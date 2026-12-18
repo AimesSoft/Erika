@@ -428,6 +428,10 @@ pub(crate) struct Extensions {
     pub agent_tools: Vec<extensions::PluginAgentTool>,
     /// JavaScript danmaku engines registered by this plugin (`extend.danmakuEngine`).
     pub danmaku_engines: Vec<DanmakuEngineEntry>,
+    /// Player HUD layout override (`extend.playerLayout`).
+    pub hud_layout: Option<PlayerHudLayout>,
+    /// Whether this plugin enables dragging the player window from anywhere (`extend.windowDrag`).
+    pub window_drag: bool,
 }
 
 /// One upscaler model or post-process filter declared by an enabled plugin.
@@ -481,6 +485,8 @@ impl Installed {
                 || self.pack.has("danmaku.renderer")
                 || self.pack.has("player.control")
                 || self.pack.has("player.overlay")
+                || self.pack.has("player.layout")
+                || self.pack.has("player.window_drag")
                 || matches!(self.pack.category, PluginCategory::Danmaku))
     }
 
@@ -738,6 +744,216 @@ impl Plugins {
                 .is_some_and(|plugin| plugin.pack.unsupported().is_empty())
     }
 
+    /// Whether every direct and transitive prerequisite declared in `pluginDepends`
+    /// is installed, enabled, and supported.
+    pub(super) fn all_depends_enabled_active(&self, pack: &Pack) -> bool {
+        fn check(plugins: &Plugins, deps: &[String], visiting: &mut HashSet<String>) -> bool {
+            for dep in deps {
+                if !plugins.is_enabled_active(dep) {
+                    return false;
+                }
+                if !visiting.insert(dep.clone()) {
+                    continue;
+                }
+                if let Some(plugin) = plugins.find(dep)
+                    && !check(plugins, &plugin.pack.plugin_depends, visiting)
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        let mut visiting = HashSet::new();
+        visiting.insert(pack.id.clone());
+        check(self, &pack.plugin_depends, &mut visiting)
+    }
+
+    pub(super) fn plugin_display_name(&self, id: &str) -> String {
+        if let Some(plugin) = self.find(id) {
+            return plugin.pack.name.clone();
+        }
+        if let Some(listing) = self.listings.iter().find(|listing| listing.pack.id == id) {
+            return listing.pack.name.clone();
+        }
+        id.to_string()
+    }
+
+    pub(super) fn installed_id_set(&self) -> HashSet<String> {
+        self.installed
+            .iter()
+            .map(|plugin| plugin.pack.id.clone())
+            .collect()
+    }
+
+    pub(super) fn known_plugin_names(&self) -> HashMap<String, String> {
+        let mut names = HashMap::new();
+        for listing in &self.listings {
+            names.insert(listing.pack.id.clone(), listing.pack.name.clone());
+        }
+        for plugin in &self.installed {
+            names.insert(plugin.pack.id.clone(), plugin.pack.name.clone());
+        }
+        names
+    }
+
+    pub(super) fn missing_installed_depends(&self, depends: &[String]) -> Vec<String> {
+        depends
+            .iter()
+            .filter(|dep| self.find(dep).is_none())
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn disabled_installed_depends(&self, depends: &[String]) -> Vec<String> {
+        depends
+            .iter()
+            .filter(|dep| self.find(dep).is_some() && !self.is_enabled_active(dep))
+            .cloned()
+            .collect()
+    }
+
+    fn format_depend_labels(&self, ids: &[String]) -> String {
+        let names = self.known_plugin_names();
+        ids.iter()
+            .map(|dep_id| match names.get(dep_id) {
+                Some(name) if !name.is_empty() && name != dep_id => {
+                    format!("「{name}」（{dep_id}）")
+                }
+                _ => format!("「{dep_id}」"),
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+
+    /// Return all enabled plugins that directly or transitively depend on `target_id`,
+    /// ordered dependents-first (reverse topological order) for clean teardown.
+    fn enabled_dependents_of(&self, target_id: &str) -> Vec<String> {
+        let mut affected = HashSet::new();
+        let mut frontier = vec![target_id.to_string()];
+        while let Some(current) = frontier.pop() {
+            for plugin in &self.installed {
+                let id = &plugin.pack.id;
+                if id == target_id || !self.enabled(id) || affected.contains(id) {
+                    continue;
+                }
+                if plugin.pack.plugin_depends.iter().any(|dep| dep == &current) {
+                    affected.insert(id.clone());
+                    frontier.push(id.clone());
+                }
+            }
+        }
+        let ids: Vec<String> = affected.into_iter().collect();
+        let mut ordered = self.topo_sort_ids(&ids);
+        ordered.reverse();
+        ordered
+    }
+
+    /// Order `ids` so every prerequisite in `pluginDepends` comes before plugins
+    /// that depend on it; ties follow `(priority, id)`.
+    pub(super) fn topo_sort_ids(&self, ids: &[String]) -> Vec<String> {
+        let mut unique: Vec<String> = Vec::with_capacity(ids.len());
+        let mut set: HashSet<String> = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if set.insert(id.clone()) {
+                unique.push(id.clone());
+            }
+        }
+        let order_key = |id: &str| -> (i64, String) {
+            self.find(id)
+                .map(|plugin| (plugin.pack.priority, plugin.pack.id.clone()))
+                .unwrap_or((i64::MAX, id.to_string()))
+        };
+        let mut indegree: HashMap<String, usize> =
+            unique.iter().map(|id| (id.clone(), 0usize)).collect();
+        let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
+        for id in &unique {
+            if let Some(plugin) = self.find(id) {
+                for dep in &plugin.pack.plugin_depends {
+                    if set.contains(dep) && dep != id {
+                        *indegree.entry(id.clone()).or_default() += 1;
+                        dependents.entry(dep.clone()).or_default().push(id.clone());
+                    }
+                }
+            }
+        }
+        let mut ready: Vec<String> = indegree
+            .iter()
+            .filter_map(|(id, &deg)| (deg == 0).then(|| id.clone()))
+            .collect();
+        ready.sort_by_key(|id| order_key(id));
+
+        let mut out = Vec::with_capacity(unique.len());
+        while !ready.is_empty() {
+            let current = ready.remove(0);
+            out.push(current.clone());
+            if let Some(children) = dependents.get(&current) {
+                let mut added = false;
+                for child in children {
+                    if let Some(deg) = indegree.get_mut(child) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.push(child.clone());
+                            added = true;
+                        }
+                    }
+                }
+                if added {
+                    ready.sort_by_key(|id| order_key(id));
+                }
+            }
+        }
+        if out.len() < unique.len() {
+            let mut rest: Vec<String> = unique
+                .into_iter()
+                .filter(|id| !out.contains(id))
+                .collect();
+            rest.sort_by_key(|id| order_key(id));
+            out.extend(rest);
+        }
+        out
+    }
+
+    /// Resolve the active player HUD layout from enabled `player.layout` plugins
+    /// by priority (smaller priority wins). Falls back to `Default` if the
+    /// plugin's prerequisites (such as `erika.progress_strip`) are not enabled.
+    pub(crate) fn active_hud_layout(&self, plugins_feature_enabled: bool) -> PlayerHudLayout {
+        if !plugins_feature_enabled {
+            return PlayerHudLayout::Default;
+        }
+        for plugin in &self.installed {
+            let id = plugin.pack.id.as_str();
+            if !self.is_enabled_active(id)
+                || !plugin.pack.has("player.layout")
+                || !self.all_depends_enabled_active(&plugin.pack)
+            {
+                continue;
+            }
+            if let Some(layout) = self
+                .extensions
+                .get(id)
+                .and_then(|ext| ext.hud_layout.clone())
+            {
+                return layout;
+            }
+        }
+        PlayerHudLayout::Default
+    }
+
+    /// Whether any enabled `player.window_drag` plugin with satisfied
+    /// prerequisites currently turns on dragging the window from the video area.
+    pub(crate) fn active_window_drag(&self, plugins_feature_enabled: bool) -> bool {
+        if !plugins_feature_enabled {
+            return false;
+        }
+        self.installed.iter().any(|plugin| {
+            let id = plugin.pack.id.as_str();
+            self.is_enabled_active(id)
+                && plugin.pack.has("player.window_drag")
+                && self.all_depends_enabled_active(&plugin.pack)
+                && self.extensions.get(id).is_some_and(|ext| ext.window_drag)
+        })
+    }
+
     /// The block-list entries of every enabled plugin (live or cached), and
     /// what plugins added since.
     pub(crate) fn block_words(&self) -> Vec<String> {
@@ -762,10 +978,12 @@ impl Plugins {
         self.extensions.values().any(|ext| ext.density.is_some())
     }
 
-    /// What the running plugins added to the controls, together.
+    /// What the running plugins added to the controls, together, merged in
+    /// deterministic plugin priority order.
     pub(crate) fn extensions(&self) -> Extensions {
         let mut all = Extensions::default();
-        for extension in self.extensions.values() {
+        let mut visited = HashSet::new();
+        let merge = |all: &mut Extensions, extension: &Extensions| {
             all.speeds.extend(&extension.speeds);
             for color in &extension.colors {
                 if !all.colors.contains(color) {
@@ -777,8 +995,31 @@ impl Plugins {
             all.hover_glow |= extension.hover_glow;
             all.quick_select |= extension.quick_select;
             all.opening = all.opening.max(extension.opening);
-            all.strip = all.strip.or(extension.strip.clone());
-            all.density = all.density.or(extension.density.clone());
+            all.strip = all.strip.clone().or_else(|| extension.strip.clone());
+            all.density = all.density.clone().or_else(|| extension.density.clone());
+            all.hud_layout = all
+                .hud_layout
+                .clone()
+                .or_else(|| extension.hud_layout.clone());
+            all.window_drag |= extension.window_drag;
+        };
+        for plugin in &self.installed {
+            if let Some(extension) = self.extensions.get(&plugin.pack.id) {
+                visited.insert(plugin.pack.id.as_str());
+                merge(&mut all, extension);
+            }
+        }
+        let mut extra_keys: Vec<&str> = self
+            .extensions
+            .keys()
+            .map(String::as_str)
+            .filter(|id| !visited.contains(id))
+            .collect();
+        extra_keys.sort_unstable();
+        for id in extra_keys {
+            if let Some(extension) = self.extensions.get(id) {
+                merge(&mut all, extension);
+            }
         }
         all
     }
@@ -1360,9 +1601,6 @@ impl ErikaEngine {
                             loaded: false,
                             error: String::new(),
                         });
-                        if running && self.plugins.enabled(&id) {
-                            self.activate_scanned_plugin(&id);
-                        }
                     }
                     self.plugins.installed.sort_by(|a, b| {
                         a.pack
@@ -1370,6 +1608,19 @@ impl ErikaEngine {
                             .cmp(&b.pack.priority)
                             .then(a.pack.id.cmp(&b.pack.id))
                     });
+                    self.prune_unsatisfied_enabled_plugins();
+                    if running {
+                        let enabled_ids: Vec<String> = self
+                            .plugins
+                            .installed
+                            .iter()
+                            .filter(|plugin| self.plugins.enabled(&plugin.pack.id))
+                            .map(|plugin| plugin.pack.id.clone())
+                            .collect();
+                        for id in self.plugins.topo_sort_ids(&enabled_ids) {
+                            self.activate_scanned_plugin(&id);
+                        }
+                    }
                     self.apply_extensions();
                     self.refresh_enhancements();
                     self.apply_enhancement();
@@ -1525,12 +1776,20 @@ impl ErikaEngine {
         if plugin.pack.main.is_empty() || !plugin.loaded {
             return;
         }
+        let mut cached_extensions = self
+            .plugins
+            .extensions
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        cached_extensions.hud_layout = None;
+        cached_extensions.window_drag = false;
         let meta = CachedPluginMeta {
             version: plugin.pack.version.clone(),
             fingerprint: plugin.hints.fingerprint,
             entries: plugin.entries.clone(),
             block_words: plugin.block_words.clone(),
-            extensions: self.plugins.extensions.get(id).cloned().unwrap_or_default(),
+            extensions: cached_extensions,
         };
         if self.plugins.cache.get(id) != Some(&meta) {
             self.plugins.cache.insert(id.to_string(), meta);
@@ -1539,26 +1798,47 @@ impl ErikaEngine {
     }
 
     /// Lazily start enabled playback/danmaku/overlay JS plugins when video
-    /// playback or danmaku loading begins.
+    /// playback or danmaku loading begins, pulling in their enabled prerequisites
+    /// first in dependency order.
     pub(crate) fn ensure_playback_plugins(&mut self) {
         if !self.state.features.plugins {
             return;
         }
-        let ids: Vec<String> = self
+        let mut needed: Vec<String> = self
             .plugins
             .installed
             .iter()
             .filter(|plugin| {
-                self.plugins.enabled(&plugin.pack.id)
-                    && plugin.pack.unsupported().is_empty()
+                self.plugins.is_enabled_active(&plugin.pack.id)
+                    && self.plugins.all_depends_enabled_active(&plugin.pack)
                     && plugin.is_playback_plugin()
-                    && !self.plugins.runtimes.contains_key(&plugin.pack.id)
-                    && !self.plugins.starting_runtimes.contains(&plugin.pack.id)
-                    && !self.plugins.waiting.iter().any(|w| w == &plugin.pack.id)
             })
             .map(|plugin| plugin.pack.id.clone())
             .collect();
-        for id in ids {
+        let mut cursor = 0;
+        while cursor < needed.len() {
+            let current = needed[cursor].clone();
+            cursor += 1;
+            if let Some(plugin) = self.plugins.find(&current) {
+                for dep in &plugin.pack.plugin_depends {
+                    if self.plugins.is_enabled_active(dep) && !needed.contains(dep) {
+                        needed.push(dep.clone());
+                    }
+                }
+            }
+        }
+        let ordered = self.plugins.topo_sort_ids(&needed);
+        for id in ordered {
+            let Some(plugin) = self.plugins.find(&id) else {
+                continue;
+            };
+            if plugin.pack.main.is_empty()
+                || self.plugins.runtimes.contains_key(&id)
+                || self.plugins.starting_runtimes.contains(&id)
+                || self.plugins.waiting.iter().any(|w| w == &id)
+            {
+                continue;
+            }
             self.plugins.waiting.push(id);
         }
         self.pump_plugin_starts();
@@ -1614,11 +1894,16 @@ impl ErikaEngine {
             if let Some(mut runtime) = self.plugins.runtimes.remove(&id) {
                 runtime.invoke("onDestroy", None, &Value::Null, 0, Purpose::Event);
             }
+            if let Some(ext) = self.plugins.extensions.get_mut(&id) {
+                ext.hud_layout = None;
+                ext.window_drag = false;
+            }
             if let Some(plugin) = self.plugins.find_mut(&id) {
                 plugin.loaded = false;
             }
         }
         self.show_plugin_menu();
+        self.show_plugin_overlays();
     }
 
     /// Synchronously ensure a single enabled plugin's Boa context is started
@@ -1715,18 +2000,22 @@ impl ErikaEngine {
         self.pump_plugin_starts();
     }
 
-    /// Drain queued JS plugin starts onto a single background worker thread.
+    /// Drain queued JS plugin starts onto a single background worker thread,
+    /// starting prerequisite plugins before plugins that depend on them.
     fn pump_plugin_starts(&mut self) {
         if self.plugins.waiting.is_empty() {
             return;
         }
-        let queued = std::mem::take(&mut self.plugins.waiting);
+        let pending = std::mem::take(&mut self.plugins.waiting);
+        let queued = self.plugins.topo_sort_ids(&pending);
         let mut js_batch: Vec<(String, Pack, PathBuf, Value)> = Vec::new();
         for id in queued {
             let Some(plugin) = self.plugins.find(&id) else {
                 continue;
             };
-            if !plugin.pack.unsupported().is_empty() {
+            if !plugin.pack.unsupported().is_empty()
+                || !self.plugins.all_depends_enabled_active(&plugin.pack)
+            {
                 continue;
             }
             if plugin.pack.main.is_empty() {
@@ -2420,6 +2709,22 @@ impl ErikaEngine {
                     .density = overlays::shown_in(args.first());
                 self.apply_extensions();
             }
+            "extendPlayerLayout" if pack.has("player.layout") => {
+                self.plugins
+                    .extensions
+                    .entry(id.into())
+                    .or_default()
+                    .hud_layout = overlays::hud_layout_of(args.first());
+                self.apply_extensions();
+            }
+            "extendWindowDrag" if pack.has("player.window_drag") => {
+                self.plugins
+                    .extensions
+                    .entry(id.into())
+                    .or_default()
+                    .window_drag = overlays::window_drag_of(args.first());
+                self.apply_extensions();
+            }
             "extendResourceSearch" => self.register_resource_search(id, &pack, args),
             "extendAgentTools" => self.register_agent_tools(id, args),
             "extendDanmakuEngine" if pack.has("danmaku.renderer") => {
@@ -2688,9 +2993,16 @@ impl ErikaEngine {
         self.plugins.extensions.clear();
         self.plugins.saved = saved;
         self.unlock_downloader(self.plugins.saved.downloader);
-        for id in self.plugins.saved.enabled.clone() {
+        let ordered_enabled = self.plugins.topo_sort_ids(&self.plugins.saved.enabled);
+        for id in ordered_enabled {
             if self.plugins.find(&id).is_some() {
-                self.activate_scanned_plugin(&id);
+                if self
+                    .plugins
+                    .find(&id)
+                    .is_some_and(|p| self.plugins.all_depends_enabled_active(&p.pack))
+                {
+                    self.activate_scanned_plugin(&id);
+                }
             } else if self
                 .plugins
                 .listings
@@ -2720,7 +3032,9 @@ impl ErikaEngine {
             if self.plugins.saved.downloader {
                 self.unlock_downloader(true);
             }
-            for id in self.plugins.saved.enabled.clone() {
+            self.prune_unsatisfied_enabled_plugins();
+            let ordered_enabled = self.plugins.topo_sort_ids(&self.plugins.saved.enabled);
+            for id in ordered_enabled {
                 self.activate_scanned_plugin(&id);
             }
             self.pump_plugin_starts();
@@ -3152,6 +3466,57 @@ impl ErikaEngine {
         }
     }
 
+    /// Disable any persisted enabled plugin whose `pluginDepends` prerequisites
+    /// are no longer installed or enabled (fixed-point across transitive chains).
+    fn prune_unsatisfied_enabled_plugins(&mut self) {
+        let mut changed = false;
+        loop {
+            let invalid: Vec<String> = self
+                .plugins
+                .installed
+                .iter()
+                .filter(|plugin| {
+                    self.plugins.enabled(&plugin.pack.id)
+                        && !self.plugins.all_depends_enabled_active(&plugin.pack)
+                })
+                .map(|plugin| plugin.pack.id.clone())
+                .collect();
+            if invalid.is_empty() {
+                break;
+            }
+            for id in invalid {
+                self.plugins.saved.enabled.retain(|on| on != &id);
+                self.stop_runtime(&id);
+                changed = true;
+            }
+        }
+        if changed {
+            self.plugins.saved.save(&self.db);
+        }
+    }
+
+    /// Cascade-disable every enabled plugin that directly or transitively depends
+    /// on `target_id`. Returns the human-readable names of the disabled dependents.
+    fn disable_enabled_dependents(&mut self, target_id: &str) -> Vec<String> {
+        let dependents = self.plugins.enabled_dependents_of(target_id);
+        let mut disabled_names = Vec::with_capacity(dependents.len());
+        for dep_id in dependents {
+            let dep_name = self.plugins.plugin_display_name(&dep_id);
+            self.plugins.saved.enabled.retain(|on| on != &dep_id);
+            self.stop_runtime(&dep_id);
+            if self
+                .plugins
+                .find(&dep_id)
+                .is_some_and(|plugin| plugin.pack.has("system.override"))
+            {
+                self.plugins.saved.downloader = false;
+                self.unlock_downloader(false);
+            }
+            disabled_names.push(dep_name);
+        }
+        disabled_names
+    }
+
     fn installed_plugin(&mut self, pack: Pack) {
         let id = pack.id.clone();
         let name = pack.name.clone();
@@ -3179,9 +3544,19 @@ impl ErikaEngine {
                 .cmp(&b.pack.priority)
                 .then(a.pack.id.cmp(&b.pack.id))
         });
-        // A new plugin is turned on; an update keeps the switch it had.
+        let depends_ready = self
+            .plugins
+            .find(&id)
+            .is_some_and(|plugin| self.plugins.all_depends_enabled_active(&plugin.pack));
+        // A new plugin is turned on when its prerequisites are enabled; an update
+        // keeps its switch only while its prerequisites remain satisfied.
         if !was_enabled && !self.plugins.saved.enabled.contains(&id) {
-            self.plugins.saved.enabled.push(id.clone());
+            if depends_ready {
+                self.plugins.saved.enabled.push(id.clone());
+                self.plugins.saved.save(&self.db);
+            }
+        } else if was_enabled && !depends_ready {
+            self.plugins.saved.enabled.retain(|on| on != &id);
             self.plugins.saved.save(&self.db);
         }
         if self.plugins.enabled(&id) {
@@ -3272,6 +3647,25 @@ impl ErikaEngine {
                 pack.min_host.as_deref().unwrap_or_default()
             ));
         }
+        let mut depends = Vec::with_capacity(pack.plugin_depends.len());
+        let mut missing_names = Vec::new();
+        let mut disabled_names = Vec::new();
+        for dep_id in &pack.plugin_depends {
+            let dep_installed = self.plugins.find(dep_id).is_some();
+            let dep_enabled = dep_installed && self.plugins.enabled(dep_id);
+            let dep_name = self.plugins.plugin_display_name(dep_id);
+            if !dep_installed {
+                missing_names.push(dep_name.clone());
+            } else if !dep_enabled {
+                disabled_names.push(dep_name.clone());
+            }
+            depends.push(PluginDepend {
+                id: dep_id.clone(),
+                name: dep_name,
+                installed: dep_installed,
+                enabled: dep_enabled,
+            });
+        }
         Plugin {
             id: pack.id.clone(),
             name: pack.name.clone(),
@@ -3308,6 +3702,9 @@ impl ErikaEngine {
                         && self.plugins.enabled(&plugin.pack.id)
                         && plugin.hints.has_settings_ui)
             }),
+            depends,
+            missing_depends: missing_names.join("、"),
+            disabled_depends: disabled_names.join("、"),
         }
     }
 
@@ -3573,12 +3970,27 @@ impl ErikaEngine {
             .find(|listing| listing.pack.id == id)
             .cloned()
             .ok_or_else(|| CommandError::new("unknown_plugin", format!("市场里没有插件 {id}")))?;
+        let missing = self
+            .plugins
+            .missing_installed_depends(&listing.pack.plugin_depends);
+        if !missing.is_empty() {
+            let reason = format!(
+                "需要先安装前置插件 {}",
+                self.plugins.format_depend_labels(&missing)
+            );
+            self.notify(Notice::PluginFailed {
+                reason: reason.clone(),
+            });
+            return Err(CommandError::new("missing_plugin_depends", reason));
+        }
         if self.plugins.busy.contains(&id) {
             return Ok(());
         }
+        let installed_ids = self.plugins.installed_id_set();
+        let known_names = self.plugins.known_plugin_names();
         self.plugins.busy.push(id.clone());
         in_background(&self.plugins.inbox, move || {
-            let result = store::install(&listing);
+            let result = store::install_checked(&listing, &installed_ids, &known_names);
             vec![Done::Installed(id, result)]
         });
         self.show_plugins();
@@ -3595,10 +4007,25 @@ impl ErikaEngine {
                 "请选择本地的 Erika 插件包（.epk）或插件文件夹",
             )
         })?;
+        if let Ok(pack) = store::inspect_local_pack(&path) {
+            let missing = self.plugins.missing_installed_depends(&pack.plugin_depends);
+            if !missing.is_empty() {
+                let reason = format!(
+                    "需要先安装前置插件 {}",
+                    self.plugins.format_depend_labels(&missing)
+                );
+                self.notify(Notice::PluginFailed {
+                    reason: reason.clone(),
+                });
+                return Err(CommandError::new("missing_plugin_depends", reason));
+            }
+        }
         let id = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let installed_ids = self.plugins.installed_id_set();
+        let known_names = self.plugins.known_plugin_names();
         self.plugins.busy.push(id.clone());
         let inbox = Arc::clone(&self.plugins.inbox);
         in_background(&inbox, move || {
@@ -3606,9 +4033,9 @@ impl ErikaEngine {
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case(store::PACKAGE_EXTENSION));
             let result = if path.is_dir() {
-                store::import_folder(&path)
+                store::import_folder_checked(&path, &installed_ids, &known_names)
             } else if package {
-                store::import_package(&path)
+                store::import_package_checked(&path, &installed_ids, &known_names)
             } else {
                 Err("请选择本地的 Erika 插件包（.epk）或插件文件夹".into())
             };
@@ -3685,6 +4112,7 @@ impl ErikaEngine {
                 format!("没有安装插件 {id}"),
             ));
         }
+        let cascaded = self.disable_enabled_dependents(&id);
         self.stop_runtime(&id);
         store::remove(&id);
         self.plugins.installed.retain(|plugin| plugin.pack.id != id);
@@ -3697,6 +4125,12 @@ impl ErikaEngine {
         if self.plugins.cache.remove(&id).is_some() {
             save_plugin_cache(&self.db, &self.plugins.cache);
         }
+        if !cascaded.is_empty() {
+            self.notify(Notice::PluginDependentsDisabled {
+                names: cascaded.join("、"),
+            });
+        }
+        self.apply_extensions();
         self.rerun_plugin_danmaku();
         self.refresh_enhancements();
         self.apply_enhancement();
@@ -3710,29 +4144,59 @@ impl ErikaEngine {
         id: String,
         enabled: bool,
     ) -> Result<(), CommandError> {
-        if self.plugins.find(&id).is_none() {
+        let Some(pack) = self.plugins.find(&id).map(|plugin| plugin.pack.clone()) else {
             return Err(CommandError::new(
                 "unknown_plugin",
                 format!("没有安装插件 {id}"),
             ));
-        }
-        self.plugins.saved.enabled.retain(|on| on != &id);
+        };
         if enabled {
+            let missing = self.plugins.missing_installed_depends(&pack.plugin_depends);
+            if !missing.is_empty() {
+                let reason = format!(
+                    "需要先安装前置插件 {}",
+                    self.plugins.format_depend_labels(&missing)
+                );
+                self.notify(Notice::OperationFailed {
+                    reason: reason.clone(),
+                });
+                self.show_plugins();
+                return Err(CommandError::new("missing_plugin_depends", reason));
+            }
+            let disabled = self
+                .plugins
+                .disabled_installed_depends(&pack.plugin_depends);
+            if !disabled.is_empty() {
+                let reason = format!(
+                    "需要先启用前置插件 {}",
+                    self.plugins.format_depend_labels(&disabled)
+                );
+                self.notify(Notice::OperationFailed {
+                    reason: reason.clone(),
+                });
+                self.show_plugins();
+                return Err(CommandError::new("disabled_plugin_depends", reason));
+            }
+            self.plugins.saved.enabled.retain(|on| on != &id);
             self.plugins.saved.enabled.push(id.clone());
             self.start_runtime(&id);
         } else {
+            let cascaded = self.disable_enabled_dependents(&id);
+            self.plugins.saved.enabled.retain(|on| on != &id);
             self.stop_runtime(&id);
             // A plugin that unlocked the downloader takes it back with it.
-            if self
-                .plugins
-                .find(&id)
-                .is_some_and(|plugin| plugin.pack.has("system.override"))
-            {
+            if pack.has("system.override") {
                 self.plugins.saved.downloader = false;
                 self.unlock_downloader(false);
             }
+            if !cascaded.is_empty() {
+                self.notify(Notice::PluginDependentsDisabled {
+                    names: cascaded.join("、"),
+                });
+            }
         }
         self.plugins.saved.save(&self.db);
+        self.apply_extensions();
         self.rerun_plugin_danmaku();
         self.refresh_enhancements();
         self.apply_enhancement();

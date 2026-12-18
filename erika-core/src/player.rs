@@ -240,6 +240,11 @@ pub fn initial() -> PlayerState {
         danmaku_density: Vec::new(),
         danmaku_density_shown: false,
         danmaku_density_color: PluginColor::Accent,
+        hud_layout: PlayerHudLayout::Default,
+        window_drag_anywhere: false,
+        rate: 1.0,
+        rate_dial_position: (1.0 - 0.25) / 3.75,
+        rate_label: speed_label(1.0),
         loading: loading_initial(),
         muted: false,
         debug_hud: false,
@@ -811,6 +816,7 @@ impl ErikaEngine {
             self.state.elapsed = if start.is_finite() { start.max(0.) } else { 0. };
             self.state.duration = 0.;
             self.state.progress = 0.;
+            self.sync_remaining();
             clear_tracks(&mut self.state.player);
             self.resolve_source(source, self.state.elapsed, entry);
             return;
@@ -878,6 +884,7 @@ impl ErikaEngine {
                 self.state.progress = 0.0;
                 self.state.elapsed = start;
                 self.state.duration = 0.0;
+                self.sync_remaining();
                 clear_tracks(&mut self.state.player);
                 self.observed_kernel_muted = None;
                 self.observed_kernel_debug_hud = None;
@@ -1066,6 +1073,9 @@ impl ErikaEngine {
     /// running plugins add, the one playing selected.
     pub(crate) fn show_speeds(&mut self) {
         let current = self.rate();
+        self.state.player.rate = current;
+        self.state.player.rate_dial_position = ((current - 0.25) / 3.75).clamp(0.0, 1.0);
+        self.state.player.rate_label = speed_label(current);
         let mut rates: Vec<f64> = PRESET_RATES.iter().map(|(_, rate)| *rate).collect();
         rates.extend(self.plugins.extensions().speeds);
         rates.sort_by(f64::total_cmp);
@@ -1151,6 +1161,36 @@ impl ErikaEngine {
         Ok(())
     }
 
+    /// Set a continuous playback rate from an inline speed dial (`0.25×`–`4.0×`,
+    /// quantized to `0.05×` steps) without spamming toast notices during drags.
+    pub(crate) fn set_dial_rate_value(&mut self, rate: f64) -> Result<(), CommandError> {
+        if !self.state.playing || !rate.is_finite() {
+            return Ok(());
+        }
+        let quantized = ((rate.clamp(0.25, 4.0) * 20.0).round() / 20.0).clamp(0.25, 4.0);
+        if (quantized - self.rate()).abs() < 1e-6 {
+            return Ok(());
+        }
+        match PRESET_RATES
+            .iter()
+            .find(|(_, preset)| (preset - quantized).abs() < 1e-6)
+        {
+            Some((speed, _)) => erika::Commands::set_speed(self, speed.clone()),
+            None => {
+                self.set_rate_override(Some(quantized));
+                Ok(())
+            }
+        }
+    }
+
+    /// Nudge the inline speed dial up or down by `delta` (clamped to `0.25×`–`4.0×`).
+    pub(crate) fn step_dial_rate_by(&mut self, delta: f64) -> Result<(), CommandError> {
+        if !self.state.playing || !delta.is_finite() || delta == 0.0 {
+            return Ok(());
+        }
+        self.set_dial_rate_value(self.rate() + delta)
+    }
+
     /// Play at `rate` in place of the speed preference, or at its own
     /// again.
     pub(crate) fn set_rate_override(&mut self, rate: Option<f64>) {
@@ -1165,6 +1205,10 @@ impl ErikaEngine {
         {
             kernel.set_rate(self.rate());
         }
+    }
+
+    pub(crate) fn sync_remaining(&mut self) {
+        self.state.remaining = (self.state.duration - self.state.elapsed).max(0.0);
     }
 
     pub(super) fn update_position(&mut self, seconds: f64) {
@@ -1184,6 +1228,7 @@ impl ErikaEngine {
             }
             self.seek_wanted = Some((seconds, 0));
             self.state.elapsed = seconds;
+            self.sync_remaining();
             self.plugin_event(
                 "seek",
                 serde_json::json!({ "time": seconds, "duration": duration }),
@@ -1199,6 +1244,7 @@ impl ErikaEngine {
         }
         self.state.progress = seconds.clamp(0.0, LENGTH) / LENGTH;
         self.state.elapsed = self.state.progress * LENGTH;
+        self.sync_remaining();
     }
 
     /// Pause, or play on: from the start once it ended.
@@ -1391,6 +1437,7 @@ impl ErikaEngine {
             self.state.elapsed = duration;
             self.state.paused = true;
         }
+        self.sync_remaining();
         if let Some(caps) = playback.capabilities {
             self.update_kernel_capabilities(caps);
         }
@@ -4460,5 +4507,40 @@ pub(crate) mod tests {
         e.step_speed(-1).unwrap();
         assert_eq!(e.rate(), 0.25);
         assert_eq!(e.state.notice_revision, rev_plugin_min + 1);
+    }
+
+    #[test]
+    fn dial_rate_adjusts_continuously_without_toast_and_updates_label_and_position() {
+        let (mut e, _kernel) = with_kernel();
+        e.state.preferences.auto_match = false;
+        e.state.features.danmaku = false;
+        e.open_file(MediaSource::new("file:///Videos/dial-test.mkv"))
+            .unwrap();
+        let notice_before = e.state.notice_revision;
+
+        e.set_dial_rate(2.52).unwrap();
+        assert_eq!(e.rate(), 2.5);
+        assert_eq!(e.state.player.rate, 2.5);
+        assert_eq!(e.state.player.rate_label, "2.5×");
+        assert!((e.state.player.rate_dial_position - (2.5 - 0.25) / 3.75).abs() < 1e-6);
+        assert_eq!(e.state.notice_revision, notice_before);
+
+        e.step_dial_rate(0.1).unwrap();
+        assert_eq!(e.rate(), 2.6);
+        assert_eq!(e.state.player.rate_label, "2.6×");
+
+        e.set_dial_rate(9.0).unwrap();
+        assert_eq!(e.rate(), 4.0);
+        assert!((e.state.player.rate_dial_position - 1.0).abs() < 1e-6);
+
+        e.set_dial_rate(0.05).unwrap();
+        assert_eq!(e.rate(), 0.25);
+        assert!(e.state.player.rate_dial_position.abs() < 1e-6);
+
+        // Matching a preset speed clears the override and syncs the preference.
+        e.set_dial_rate(1.5).unwrap();
+        assert_eq!(e.rate_override, None);
+        assert_eq!(e.state.preferences.speed, PlaybackSpeed::Faster);
+        assert_eq!(e.state.player.rate_label, "1.5×");
     }
 }
