@@ -1331,6 +1331,30 @@ pub fn settings_keys(app: erika::Client) -> impl View {
                     }
                     ShortcutInput(id: key_toggle_debug_hud, label: tr! { "zh-Hans" => "调试信息", "en" => "Debug HUD" }, label_hidden: true, current: app.keys.toggle_debug_hud) => app.set_shortcut(KeyAction::ToggleDebugHud, app.keys.toggle_debug_hud)
                 }
+                Row(gap: 8, align: center) {
+                    Text(content: tr! { "zh-Hans" => "减速", "en" => "Slower" }, style: body)
+                    Spacer
+                    if app.keys.speed_down != app.default_keys.speed_down {
+                        IconButton(id: key_speed_down_default, icon: "arrow.triangle.2.circlepath", label: tr! { "zh-Hans" => "恢复默认", "en" => "Restore default" }, prominence: plain) => app.reset_shortcut(KeyAction::SpeedDown)
+                    }
+                    ShortcutInput(id: key_speed_down, label: tr! { "zh-Hans" => "减速", "en" => "Slower" }, label_hidden: true, current: app.keys.speed_down) => app.set_shortcut(KeyAction::SpeedDown, app.keys.speed_down)
+                }
+                Row(gap: 8, align: center) {
+                    Text(content: tr! { "zh-Hans" => "加速", "en" => "Faster" }, style: body)
+                    Spacer
+                    if app.keys.speed_up != app.default_keys.speed_up {
+                        IconButton(id: key_speed_up_default, icon: "arrow.triangle.2.circlepath", label: tr! { "zh-Hans" => "恢复默认", "en" => "Restore default" }, prominence: plain) => app.reset_shortcut(KeyAction::SpeedUp)
+                    }
+                    ShortcutInput(id: key_speed_up, label: tr! { "zh-Hans" => "加速", "en" => "Faster" }, label_hidden: true, current: app.keys.speed_up) => app.set_shortcut(KeyAction::SpeedUp, app.keys.speed_up)
+                }
+                Row(gap: 8, align: center) {
+                    Text(content: tr! { "zh-Hans" => "恢复原速", "en" => "Reset speed" }, style: body)
+                    Spacer
+                    if app.keys.speed_reset != app.default_keys.speed_reset {
+                        IconButton(id: key_speed_reset_default, icon: "arrow.triangle.2.circlepath", label: tr! { "zh-Hans" => "恢复默认", "en" => "Restore default" }, prominence: plain) => app.reset_shortcut(KeyAction::SpeedReset)
+                    }
+                    ShortcutInput(id: key_speed_reset, label: tr! { "zh-Hans" => "恢复原速", "en" => "Reset speed" }, label_hidden: true, current: app.keys.speed_reset) => app.set_shortcut(KeyAction::SpeedReset, app.keys.speed_reset)
+                }
             }
             Section(title: tr! { "zh-Hans" => "通用", "en" => "General" }) {
                 Row(gap: 8, align: center) {

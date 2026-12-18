@@ -584,6 +584,12 @@ impl erika::Commands for ErikaEngine {
     fn set_rate(&mut self, rate: f64) -> Result<(), CommandError> {
         self.play_at(rate)
     }
+    fn step_speed(&mut self, delta: i64) -> Result<(), CommandError> {
+        self.step_speed_by(delta)
+    }
+    fn reset_speed(&mut self) -> Result<(), CommandError> {
+        self.reset_playback_speed()
+    }
     fn set_danmaku_area(&mut self, value: DanmakuArea) -> Result<(), CommandError> {
         self.db
             .set_setting("danmaku.area", Some(&format!("{value:?}")));

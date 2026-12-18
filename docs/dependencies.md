@@ -2,7 +2,7 @@
 
 仓库内 `Cargo.toml` 的 Bern 固定到提交 `be0fa4c3d7917e99e2af8c4d8b0a3bf5f64dda35`（Bern `0.7.1`），其中包含六端（macOS / Windows / Linux GTK 4 & Qt 6 & GPUI / iOS / Android / Web）低延迟与低内存优化、WinUI 3 `LazyRow` 挂载后视口刷新与判空加固、`Section` 横向铺满契约修复、包体积精简、`bern-script` 按上下文可配置执行资源上限（`ScriptLimits`）、进程内 Agent（含流式响应上限分离、空闲超时与瞬时重试、上下文摘要容错、防循环查询与末步自动总结收敛及工具发现/脚本调用增强）、流式文本、视觉查看（`see_screen`）、跨设备局域网助手互联（`peer`，含局域网免密直连与自动发现）、全端 `Text(lines: 0)` 多行完整显示、六端原生 GIF/WebP 动图、嵌套原生气泡、工具栏局部深浅外观、SwiftUI 条件 `Toolbar` 挂载与全窗口覆盖页抑制底层 `SplitView` 顶栏/侧栏切换按钮修复、详情覆盖页顶栏对齐与标题栏修复、WinUI 3 叠层 `Modal`/`Alert` 弹窗栈与宽气泡 `FlyoutPresenter` 宽度上限修复，以及按需自动学习。liberika 用 Git 依赖，固定到提交。GitHub 或另一台电脑检出 Erika 后，Cargo 会下载同一份源码，无需本机的绝对路径。
 
-liberika 当前固定到提交 `29fc8d601d70210ec4fbed2c7e10eb5a707cc540`（0.3.9 + HDR→SDR 跨帧复用缓存、同色域 SDR 跳过恒等色调映射、Web SoundTouch 保音调倍速、Windows GPU 适配器选择、显式 HTTP 代理、`opening_profile_with_request`、HTTP 统一音频提前量、>2 GiB Range Seek 修复、wgpu 字幕图集分页等）。后续升级时更新版本或 `rev`，以及 `Cargo.lock`。
+liberika 当前固定到提交 `173b002126e5a74c1d69ae71202598cfd3eec658`（0.3.9 + 倍速播放爆音与欠载修复、HDR→SDR 跨帧复用缓存、同色域 SDR 跳过恒等色调映射、Web SoundTouch 保音调倍速、Windows GPU 适配器选择、显式 HTTP 代理、`opening_profile_with_request`、HTTP 统一音频提前量、>2 GiB Range Seek 修复、wgpu 字幕图集分页等）。后续升级时更新版本或 `rev`，以及 `Cargo.lock`。
 
 ## 构建工具 bern
 

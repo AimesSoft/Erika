@@ -16,6 +16,9 @@ const ACTIONS: &[(KeyAction, &str, &str)] = &[
     (KeyAction::Screenshot, "screenshot", "cmd+s"),
     (KeyAction::Mute, "mute", "m"),
     (KeyAction::ToggleDebugHud, "toggle_debug_hud", "i"),
+    (KeyAction::SpeedDown, "speed_down", "["),
+    (KeyAction::SpeedUp, "speed_up", "]"),
+    (KeyAction::SpeedReset, "speed_reset", "\\"),
     (KeyAction::Back, "back", "escape"),
     (KeyAction::Confirm, "confirm", "return"),
     (KeyAction::OpenFile, "open_file", "cmd+o"),
@@ -55,6 +58,9 @@ fn keys_of<'a>(keys: &'a KeyBindings, action: &KeyAction) -> &'a String {
         KeyAction::Screenshot => &keys.screenshot,
         KeyAction::Mute => &keys.mute,
         KeyAction::ToggleDebugHud => &keys.toggle_debug_hud,
+        KeyAction::SpeedDown => &keys.speed_down,
+        KeyAction::SpeedUp => &keys.speed_up,
+        KeyAction::SpeedReset => &keys.speed_reset,
         KeyAction::Back => &keys.back,
         KeyAction::Confirm => &keys.confirm,
         KeyAction::OpenFile => &keys.open_file,
@@ -79,6 +85,9 @@ fn keys_of_mut<'a>(keys: &'a mut KeyBindings, action: &KeyAction) -> &'a mut Str
         KeyAction::Screenshot => &mut keys.screenshot,
         KeyAction::Mute => &mut keys.mute,
         KeyAction::ToggleDebugHud => &mut keys.toggle_debug_hud,
+        KeyAction::SpeedDown => &mut keys.speed_down,
+        KeyAction::SpeedUp => &mut keys.speed_up,
+        KeyAction::SpeedReset => &mut keys.speed_reset,
         KeyAction::Back => &mut keys.back,
         KeyAction::Confirm => &mut keys.confirm,
         KeyAction::OpenFile => &mut keys.open_file,
@@ -113,6 +122,9 @@ pub(crate) fn defaults() -> KeyBindings {
         screenshot: String::new(),
         mute: String::new(),
         toggle_debug_hud: String::new(),
+        speed_down: String::new(),
+        speed_up: String::new(),
+        speed_reset: String::new(),
         back: String::new(),
         confirm: String::new(),
         open_file: String::new(),
@@ -286,6 +298,15 @@ mod tests {
                 assert_ne!(action, other);
             }
         }
+        assert_eq!(keys.speed_down, "[");
+        assert_eq!(keys.speed_up, "]");
+        assert_eq!(keys.speed_reset, "\\");
+        assert!(here(&KeyAction::SpeedDown));
+        assert!(here(&KeyAction::SpeedUp));
+        assert!(here(&KeyAction::SpeedReset));
+        assert_eq!(display(&keys.speed_down), "[");
+        assert_eq!(display(&keys.speed_up), "]");
+        assert_eq!(display(&keys.speed_reset), "\\");
     }
 
     #[test]

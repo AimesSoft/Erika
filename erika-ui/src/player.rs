@@ -105,6 +105,10 @@ pub fn player(
                             MenuItem(id: ctx_prev, label: tr! { "zh-Hans" => "上一集", "en" => "Previous episode" }, icon: "backward.end.fill", enabled: app.player.has_previous, shortcut: app.keys.previous_episode) => app.change_episode(-1)
                             MenuItem(id: ctx_next, label: tr! { "zh-Hans" => "下一集", "en" => "Next episode" }, icon: "forward.end.fill", enabled: app.player.has_next, shortcut: app.keys.next_episode) => app.change_episode(1)
                             Divider
+                            MenuItem(id: ctx_speed_down, label: tr! { "zh-Hans" => "减速", "en" => "Slower" }, icon: "minus", shortcut: app.keys.speed_down) => app.step_speed(-1)
+                            MenuItem(id: ctx_speed_up, label: tr! { "zh-Hans" => "加速", "en" => "Faster" }, icon: "plus", shortcut: app.keys.speed_up) => app.step_speed(1)
+                            MenuItem(id: ctx_speed_reset, label: tr! { "zh-Hans" => "恢复原速", "en" => "Reset speed" }, icon: "speedometer", shortcut: app.keys.speed_reset) => app.reset_speed()
+                            Divider
                             MenuItem(
                                 id: ctx_danmaku,
                                 label: tr! { "zh-Hans" => "显示 / 隐藏弹幕", "en" => "Toggle danmaku" },
@@ -137,6 +141,9 @@ pub fn player(
             }
             Shortcut(key: app.keys.mute) => app.toggle_mute()
             Shortcut(key: app.keys.toggle_debug_hud) => app.toggle_debug_hud()
+            Shortcut(key: app.keys.speed_down) => app.step_speed(-1)
+            Shortcut(key: app.keys.speed_up) => app.step_speed(1)
+            Shortcut(key: app.keys.speed_reset) => app.reset_speed()
             player_notice_toast(app: app)
         }
     }

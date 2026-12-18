@@ -782,6 +782,13 @@ impl Plugins {
         }
         all
     }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_speeds(&mut self, plugin_id: &str, speeds: Vec<f64>) {
+        let mut ext = Extensions::default();
+        ext.speeds = speeds;
+        self.extensions.insert(plugin_id.into(), ext);
+    }
 }
 
 /// The settings sheet with no plugin open.

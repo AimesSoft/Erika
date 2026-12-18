@@ -789,6 +789,10 @@ pub fn app(
                     CommandItem(id: menu_next, label: tr! { "zh-Hans" => "下一集", "en" => "Next Episode" }, shortcut: app.keys.next_episode, enabled: app.playing && app.player.has_next) => app.change_episode(1)
                     Divider
                     CommandMenu(label: tr! { "zh-Hans" => "倍速", "en" => "Speed" }) {
+                        CommandItem(id: menu_speed_down, label: tr! { "zh-Hans" => "减速", "en" => "Slower" }, shortcut: app.keys.speed_down, enabled: app.playing) => app.step_speed(-1)
+                        CommandItem(id: menu_speed_up, label: tr! { "zh-Hans" => "加速", "en" => "Faster" }, shortcut: app.keys.speed_up, enabled: app.playing) => app.step_speed(1)
+                        CommandItem(id: menu_speed_reset, label: tr! { "zh-Hans" => "恢复原速", "en" => "Reset Speed" }, shortcut: app.keys.speed_reset, enabled: app.playing) => app.reset_speed()
+                        Divider
                         CommandItem(id: menu_speed_half, label: tr! { "zh-Hans" => "0.5×", "en" => "0.5×" }, checked: app.preferences.speed == PlaybackSpeed::Half) => app.set_speed(PlaybackSpeed::Half)
                         CommandItem(id: menu_speed_slow, label: tr! { "zh-Hans" => "0.75×", "en" => "0.75×" }, checked: app.preferences.speed == PlaybackSpeed::Slow) => app.set_speed(PlaybackSpeed::Slow)
                         CommandItem(id: menu_speed_normal, label: tr! { "zh-Hans" => "1.0×", "en" => "1.0×" }, checked: app.preferences.speed == PlaybackSpeed::Normal) => app.set_speed(PlaybackSpeed::Normal)

@@ -1044,6 +1044,50 @@ impl ErikaEngine {
         }
     }
 
+    /// Step the playback rate up (`delta > 0`) or down (`delta < 0`) across
+    /// `state.speeds`, clamping at either end and always showing a notice.
+    pub(crate) fn step_speed_by(&mut self, delta: i64) -> Result<(), CommandError> {
+        if !self.state.playing || delta == 0 {
+            return Ok(());
+        }
+        if self.state.speeds.is_empty() {
+            self.show_speeds();
+        }
+        let current = self.rate();
+        let target = if delta > 0 {
+            self.state
+                .speeds
+                .iter()
+                .find(|option| option.rate > current + 1e-6)
+                .map(|option| option.rate)
+        } else {
+            self.state
+                .speeds
+                .iter()
+                .rfind(|option| option.rate < current - 1e-6)
+                .map(|option| option.rate)
+        };
+        if let Some(target_rate) = target {
+            self.play_at(target_rate)?;
+        }
+        self.notify(Notice::PlaybackSpeed {
+            label: speed_label(self.rate()),
+        });
+        Ok(())
+    }
+
+    /// Reset playback speed to `1.0×` and show a notice.
+    pub(crate) fn reset_playback_speed(&mut self) -> Result<(), CommandError> {
+        if !self.state.playing {
+            return Ok(());
+        }
+        erika::Commands::set_speed(self, PlaybackSpeed::Normal)?;
+        self.notify(Notice::PlaybackSpeed {
+            label: speed_label(self.rate()),
+        });
+        Ok(())
+    }
+
     /// Play at `rate` in place of the speed preference, or at its own
     /// again.
     pub(crate) fn set_rate_override(&mut self, rate: Option<f64>) {
@@ -4095,5 +4139,160 @@ pub(crate) mod tests {
             e.remove_subtitle_track(1000).unwrap_err().code,
             "cannot_remove_track"
         );
+    }
+
+    #[test]
+    fn speed_shortcuts_step_clamp_reset_and_respect_plugin_speeds() {
+        let (mut e, kernel) = with_kernel();
+        e.state.preferences.auto_match = false;
+        e.state.features.danmaku = false;
+
+        // Ignored while not playing: rate and notice remain untouched.
+        assert!(!e.state.playing);
+        let initial_rev = e.state.notice_revision;
+        e.step_speed(1).unwrap();
+        e.step_speed(-1).unwrap();
+        e.reset_speed().unwrap();
+        assert_eq!(e.rate(), 1.0);
+        assert_eq!(e.state.notice_revision, initial_rev);
+        assert_eq!(e.state.notice, None);
+
+        // Start playback with a real file backed by FakeKernel.
+        e.open_file(MediaSource::new("file:///Videos/speed-test.mkv"))
+            .unwrap();
+        assert!(e.state.playing);
+        let _ = kernel.calls();
+
+        // delta == 0 is a no-op.
+        let rev = e.state.notice_revision;
+        e.step_speed(0).unwrap();
+        assert_eq!(e.rate(), 1.0);
+        assert_eq!(e.state.notice_revision, rev);
+
+        // If speeds list happens to be empty, step_speed populates it first.
+        e.state.speeds.clear();
+        e.step_speed(1).unwrap();
+        assert_eq!(e.rate(), 1.25);
+        assert_eq!(e.state.preferences.speed, PlaybackSpeed::Fast);
+        assert_eq!(
+            e.state.notice,
+            Some(Notice::PlaybackSpeed {
+                label: "1.25×".into()
+            })
+        );
+        assert!(kernel.calls().iter().any(|call| call == "rate 1.25"));
+
+        // Step up through presets to the top (2.0×) and verify clamping.
+        e.step_speed(1).unwrap();
+        assert_eq!(e.rate(), 1.5);
+        assert_eq!(
+            e.state.notice,
+            Some(Notice::PlaybackSpeed {
+                label: "1.5×".into()
+            })
+        );
+        e.step_speed(1).unwrap();
+        assert_eq!(e.rate(), 2.0);
+        assert_eq!(
+            e.state.notice,
+            Some(Notice::PlaybackSpeed {
+                label: "2.0×".into()
+            })
+        );
+        let rev_at_max = e.state.notice_revision;
+        let _ = kernel.calls();
+        e.step_speed(1).unwrap();
+        assert_eq!(e.rate(), 2.0);
+        assert_eq!(e.state.notice_revision, rev_at_max + 1);
+        assert_eq!(
+            e.state.notice,
+            Some(Notice::PlaybackSpeed {
+                label: "2.0×".into()
+            })
+        );
+        assert!(kernel.calls().is_empty());
+
+        // Step down all the way to the bottom (0.5×) and verify clamping.
+        for expected in [1.5, 1.25, 1.0, 0.75, 0.5] {
+            e.step_speed(-1).unwrap();
+            assert!((e.rate() - expected).abs() < 1e-6);
+        }
+        assert_eq!(
+            e.state.notice,
+            Some(Notice::PlaybackSpeed {
+                label: "0.5×".into()
+            })
+        );
+        let rev_at_min = e.state.notice_revision;
+        e.step_speed(-1).unwrap();
+        assert_eq!(e.rate(), 0.5);
+        assert_eq!(e.state.notice_revision, rev_at_min + 1);
+        assert_eq!(
+            e.state.notice,
+            Some(Notice::PlaybackSpeed {
+                label: "0.5×".into()
+            })
+        );
+
+        // Reset restores 1.0× and notifies.
+        let _ = kernel.calls();
+        e.reset_speed().unwrap();
+        assert_eq!(e.rate(), 1.0);
+        assert_eq!(e.state.preferences.speed, PlaybackSpeed::Normal);
+        assert_eq!(e.rate_override, None);
+        assert_eq!(
+            e.state.notice,
+            Some(Notice::PlaybackSpeed {
+                label: "1.0×".into()
+            })
+        );
+        assert!(kernel.calls().iter().any(|call| call == "rate 1"));
+
+        // Plugin-extended speeds (0.25× and 3.0×) participate in stepping and reset cleanly.
+        e.plugins.insert_test_speeds("test.speed", vec![0.25, 3.0]);
+        e.show_speeds();
+        e.play_at(2.0).unwrap();
+        e.step_speed(1).unwrap();
+        assert_eq!(e.rate(), 3.0);
+        assert_eq!(e.rate_override, Some(3.0));
+        assert_eq!(
+            e.state.notice,
+            Some(Notice::PlaybackSpeed {
+                label: "3.0×".into()
+            })
+        );
+        // Clamp at plugin max (3.0×).
+        let rev_plugin_max = e.state.notice_revision;
+        e.step_speed(1).unwrap();
+        assert_eq!(e.rate(), 3.0);
+        assert_eq!(e.state.notice_revision, rev_plugin_max + 1);
+
+        // Reset from plugin override back to 1.0×.
+        e.reset_speed().unwrap();
+        assert_eq!(e.rate(), 1.0);
+        assert_eq!(e.rate_override, None);
+        assert_eq!(e.state.preferences.speed, PlaybackSpeed::Normal);
+        assert_eq!(
+            e.state.notice,
+            Some(Notice::PlaybackSpeed {
+                label: "1.0×".into()
+            })
+        );
+
+        // Step down into plugin min (0.25×) and clamp there.
+        e.play_at(0.5).unwrap();
+        e.step_speed(-1).unwrap();
+        assert_eq!(e.rate(), 0.25);
+        assert_eq!(e.rate_override, Some(0.25));
+        assert_eq!(
+            e.state.notice,
+            Some(Notice::PlaybackSpeed {
+                label: "0.25×".into()
+            })
+        );
+        let rev_plugin_min = e.state.notice_revision;
+        e.step_speed(-1).unwrap();
+        assert_eq!(e.rate(), 0.25);
+        assert_eq!(e.state.notice_revision, rev_plugin_min + 1);
     }
 }

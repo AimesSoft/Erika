@@ -1049,6 +1049,11 @@ pub mod erika {
         },
         #[label(tr! { "zh-Hans" => "快捷键已全部恢复默认", "en" => "Every shortcut is back to its default" })]
         ShortcutsReset,
+        #[label(tr! { "zh-Hans" => "倍速 {label}", "en" => "Speed {label}" })]
+        PlaybackSpeed {
+            #[content]
+            label: String,
+        },
         #[label(tr! { "zh-Hans" => "正在导出 GIF 动图…", "en" => "Exporting GIF…" })]
         GifExportStarted,
         #[label(tr! { "zh-Hans" => "已导出 GIF：图片 › Erika › {file}", "en" => "GIF exported: Pictures › Erika › {file}" })]
@@ -1523,6 +1528,12 @@ pub mod erika {
         Mute,
         #[label(tr! { "zh-Hans" => "调试信息", "en" => "Debug HUD" })]
         ToggleDebugHud,
+        #[label(tr! { "zh-Hans" => "减速", "en" => "Slower" })]
+        SpeedDown,
+        #[label(tr! { "zh-Hans" => "加速", "en" => "Faster" })]
+        SpeedUp,
+        #[label(tr! { "zh-Hans" => "恢复原速", "en" => "Reset Speed" })]
+        SpeedReset,
         #[label(tr! { "zh-Hans" => "返回 / 关闭", "en" => "Back / Close" })]
         Back,
         #[label(tr! { "zh-Hans" => "确认", "en" => "Confirm" })]
@@ -1559,6 +1570,9 @@ pub mod erika {
         pub screenshot: String,
         pub mute: String,
         pub toggle_debug_hud: String,
+        pub speed_down: String,
+        pub speed_up: String,
+        pub speed_reset: String,
         pub back: String,
         pub confirm: String,
         pub open_file: String,
@@ -1933,6 +1947,10 @@ pub mod erika {
         /// Play at `rate`, one of `speeds`.
         #[errors("invalid_rate")]
         fn set_rate(&mut self, rate: f64) -> Result<(), CommandError>;
+        /// Step the playback rate up (`delta > 0`) or down (`delta < 0`) in `speeds`.
+        fn step_speed(&mut self, delta: i64) -> Result<(), CommandError>;
+        /// Reset the playback rate back to `1.0×`.
+        fn reset_speed(&mut self) -> Result<(), CommandError>;
         fn set_danmaku_area(&mut self, value: DanmakuArea) -> Result<(), CommandError>;
         /// Select the active danmaku layout engine (`""` for built-in liberika native).
         #[errors("unknown_danmaku_engine")]
