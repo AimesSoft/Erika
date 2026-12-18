@@ -1087,6 +1087,10 @@ pub mod erika {
         LanPeerTokenCopied,
         #[label(tr! { "zh-Hans" => "已重新生成访问密钥", "en" => "Access token regenerated" })]
         LanPeerTokenRegenerated,
+        #[label(tr! { "zh-Hans" => "已复制外部 AI 提示词", "en" => "External AI prompt copied" })]
+        ExternalAiPromptCopied,
+        #[label(tr! { "zh-Hans" => "当前版本暂不支持对接外部 AI", "en" => "External AI handoff is unavailable in this build" })]
+        ExternalAiUnavailable,
     }
 
     /// The line under the title of what plays.
@@ -1722,6 +1726,8 @@ pub mod erika {
         /// The version the app is, as Bern.toml names it.
         #[content]
         pub version: String,
+        /// Whether this build ships a local `SKILL.md` for external AI handoff.
+        pub external_ai_available: bool,
         /// Whether something is playing. The player layer or the mini
         /// player shows it.
         pub player: PlayerState,
@@ -2413,6 +2419,8 @@ pub mod erika {
         /// Open an http(s) address in the system's browser.
         #[errors("invalid_url", "platform_unavailable")]
         fn open_url(&mut self, url: String) -> Result<(), CommandError>;
+        /// Copy the localized external-AI handoff prompt to the clipboard.
+        fn copy_external_ai_prompt(&mut self) -> Result<(), CommandError>;
 
         /// Give `action` the shortcut `keys`, as Bern writes them
         /// (`cmd+o`, `space`); empty for none. Keys another action has stay

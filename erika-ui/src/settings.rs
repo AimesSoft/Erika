@@ -1464,6 +1464,13 @@ pub fn settings_about(app: erika::Client) -> impl View {
                     Spacer
                     Button(id: source_code, label: tr! { "zh-Hans" => "GitHub ›", "en" => "GitHub ›" }, prominence: plain) => app.open_url("https://github.com/AimesSoft/liberika")
                 }
+                if app.external_ai_available {
+                    Row(gap: 12, align: center) {
+                        Text(content: tr! { "zh-Hans" => "对接外部 AI", "en" => "External AI" }, style: body)
+                        Spacer
+                        Button(id: copy_external_ai_prompt, label: tr! { "zh-Hans" => "复制提示词", "en" => "Copy prompt" }, prominence: plain) => app.copy_external_ai_prompt()
+                    }
+                }
             }
         }
     }

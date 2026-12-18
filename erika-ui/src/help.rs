@@ -12,7 +12,7 @@ pub fn info_dialogs(app: erika::Client) -> impl View {
         if app.about_dialog {
             // The settings' form keeps its own size: the panel gives it
             // the height its two sections take.
-            Modal(width: 420, height: 376, appear: pop_in, disappear: fade) {
+            Modal(width: 420, height: if app.external_ai_available { 420 } else { 376 }, appear: pop_in, disappear: fade) {
                 Column(gap: 0) {
                     settings_about(app: app)
                     Row(gap: 12, align: center, padding_x: 20, padding_y: 16) {

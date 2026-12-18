@@ -884,6 +884,11 @@ pub fn main_window(
             if app.plugin_panel.has_message {
                 plugin_message(app: app)
             }
+            if !(app.playing && app.expanded) {
+                if let Some(notice) = app.notice {
+                    Toast(content: notice, key: app.notice_revision, duration: 3)
+                }
+            }
         }
     }
 }

@@ -168,6 +168,7 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
         appearance,
         app_icon,
         version,
+        external_ai_available,
         player,
         matching,
         danmaku_settings,
@@ -310,6 +311,12 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
     sync_eq(appearance, &src.appearance, F::APPEARANCE, dirty);
     sync_eq(app_icon, &src.app_icon, F::APP_ICON, dirty);
     sync_eq(version, &src.version, F::VERSION, dirty);
+    sync_copy(
+        external_ai_available,
+        src.external_ai_available,
+        F::EXTERNAL_AI_AVAILABLE,
+        dirty,
+    );
     sync_eq(
         danmaku_settings,
         &src.danmaku_settings,

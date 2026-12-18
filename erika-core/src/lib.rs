@@ -245,6 +245,7 @@ impl Default for ErikaEngine {
             appearance: Appearance::System,
             app_icon: AppIcon::Default,
             version: env!("CARGO_PKG_VERSION").into(),
+            external_ai_available: bern::external_ai::available(),
             player: player::initial(),
             matching: matching::initial(),
             danmaku_settings: danmaku::initial(),
@@ -1975,6 +1976,24 @@ impl erika::Commands for ErikaEngine {
     }
     fn open_url(&mut self, url: String) -> Result<(), CommandError> {
         links::open(&url)
+    }
+
+    fn copy_external_ai_prompt(&mut self) -> Result<(), CommandError> {
+        match bern::external_ai::copy_prompt() {
+            Ok(_) => {
+                self.notify(Notice::ExternalAiPromptCopied);
+            }
+            Err(error) => {
+                if error.code == "skill_unavailable" {
+                    self.notify(Notice::ExternalAiUnavailable);
+                } else {
+                    self.notify(Notice::OperationFailed {
+                        reason: error.message,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn set_shortcut(&mut self, action: KeyAction, keys: String) -> Result<(), CommandError> {
