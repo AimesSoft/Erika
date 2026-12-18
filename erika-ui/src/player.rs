@@ -140,6 +140,9 @@ pub fn player(
                     player_desktop_hud(app: app, windows: windows)
                 }
             }
+            if !window.tv {
+                Shortcut(key: app.keys.play_pause) => app.toggle_pause()
+            }
             Shortcut(key: app.keys.mute) => app.toggle_mute()
             Shortcut(key: app.keys.toggle_debug_hud) => app.toggle_debug_hud()
             Shortcut(key: app.keys.speed_down) => app.step_speed(-1)
