@@ -39,14 +39,14 @@ pub fn stage(anime: anime::Client) -> impl View {
         if window.medium {
             Column(gap: 16) {
                 phone_stage(anime: anime)
-                stage_side(anime: anime)
+                stage_side(anime: anime, side_by_side: false)
             }
         } else {
-            // A television's stage is 560 × 315 with 36 points beside it
-            // (`.h-stage`, `.h-frame` on the television).
+            // Side-by-side stage: desktop 528×297 (+28 gap), TV 608×342 (+36 gap);
+            // the right column locks to the same height with two cards flush to the bottom.
             Row(gap: if window.tv { 36 } else { 28 }, align: top) {
                 stage_frame(anime: anime)
-                stage_side(anime: anime)
+                stage_side(anime: anime, side_by_side: true)
             }
         }
     }
@@ -82,7 +82,7 @@ pub fn stage_empty(height: f64, edge_height: f64, dash_height: f64) -> impl View
 
 /// Detailed watch history sheet opened from the home page or foldable stage column.
 #[component]
-pub fn watch_history_modal(anime: anime::Client) -> impl View {
+pub fn watch_history_modal(app: erika::Client, anime: anime::Client) -> impl View {
     ui! {
         Modal(width: 640, cover: compact, from: watch_history) {
             Column(gap: 12, padding: 18) {
@@ -92,6 +92,7 @@ pub fn watch_history_modal(anime: anime::Client) -> impl View {
                         Text(content: tr! { "zh-Hans" => "{count} 条", "en" => "{count}"; count: anime.watch_history_count }, style: caption, emphasis: secondary)
                     }
                     Spacer
+                    IconButton(id: close_watch_history, icon: "xmark", label: tr! { "zh-Hans" => "关闭", "en" => "Close" }, prominence: plain, shortcut: app.keys.back) => anime.show_watch_history(false)
                 }
                 if anime.has_watch_history {
                     Column(height: 420) {
@@ -184,7 +185,7 @@ pub fn stage_column(anime: anime::Client) -> impl View {
                 }
                 if anime.has_stage {
                     phone_stage(anime: anime)
-                    stage_side(anime: anime)
+                    stage_side(anime: anime, side_by_side: false)
                 } else {
                     stage_empty(height: 180.0, edge_height: 178.0, dash_height: 160.0)
                 }
@@ -199,7 +200,7 @@ pub fn stage_frame(anime: anime::Client) -> impl View {
             Button(id: stage, label: anime.stage.title, variant: stage) {
                 Stack(align: center) {
                     Stack(align: bottom_leading) {
-                        Image(source: anime.stage.still, width: if window.tv { 560 } else { 528 }, height: if window.tv { 315 } else { 297 }, corner: card, fit: cover, label: anime.stage.title, hero: frame, hero_key: anime.stage.title)
+                        Image(source: anime.stage.still, width: if window.tv { 608 } else { 528 }, height: if window.tv { 342 } else { 297 }, corner: card, fit: cover, label: anime.stage.title, hero: frame, hero_key: anime.stage.title)
                         Rail {
                             Canvas(from: 0, to: anime.stage.progress, height: 5) {
                                 Shape(kind: rect, fill: accent)
@@ -230,85 +231,109 @@ pub fn stage_frame(anime: anime::Client) -> impl View {
 }
 
 #[component]
-pub fn stage_side(anime: anime::Client) -> impl View {
+pub fn stage_side(anime: anime::Client, side_by_side: bool) -> impl View {
     ui! {
-            // The prototype's `528px 1fr`: this column takes the rest, so the
-            // page never asks for more room than the window leaves it.
+        if side_by_side {
+            // Side-by-side layout locks to the exact height of `stage_frame`
+            // (desktop 297, TV 342) with a `Spacer` so the bottom of the two
+            // side cards always sits flush with the bottom of the stage frame.
+            Column(gap: 0, height: if window.tv { 342 } else { 297 }) {
+                stage_side_header(anime: anime)
+                Spacer
+                stage_side_rows(anime: anime)
+            }
+        } else {
             Column(gap: 0) {
-                Canvas(height: 4)
-                Text(content: tr! { "zh-Hans" => "继续观看", "en" => "Continue watching" }, style: caption, emphasis: secondary)
-                Canvas(height: 6)
-                Text(content: anime.stage.title, style: title2, lines: 1)
-                Canvas(height: 8)
-                Row(gap: 6, align: baseline) {
-                    if anime.stage.chapter != "" {
-                        Text(content: anime.stage.chapter, mark: accent)
-                    }
-                    Text(content: tr! { "zh-Hans" => "剩 {left} 分钟", "en" => "{left} min left"; left: anime.stage.left }, emphasis: secondary)
-                }
+                stage_side_header(anime: anime)
                 Canvas(height: 16)
-                Button(id: resume, label: tr! { "zh-Hans" => "继续播放", "en" => "Continue" }, icon: "play.fill", prominence: prominent, variant: primary) => anime.resume(anime.stage.id)
-                Canvas(height: 24)
-                Column(gap: 4) {
-                    ForEach(items: anime.also, key: id) |watching| {
-                        Stack(align: leading) {
-                            Button(id: swap, label: watching.title, variant: row) {
-                                Row(gap: 12, align: center) {
-                                    Stack(align: bottom_leading, variant: thumbnail) {
-                                        Image(source: watching.still, width: if window.tv { 120 } else { 96 }, height: if window.tv { 68 } else { 54 }, fit: cover, corner: thumb, label: watching.title, hero: frame, hero_key: watching.title)
-                                        Rail {
-                                            Canvas(from: 0, to: watching.progress, height: 3) {
-                                                Shape(kind: rect, fill: accent)
-                                            }
-                                        }
-                                        // The television's way to play it, a small disc
-                                        // in the corner (`.h-pl`).
-                                        if window.tv {
-                                            Stack(width: 120, height: 68, align: bottom_trailing) {
-                                                Column(gap: 0, padding_x: 6, padding_y: 8) {
-                                                    Stack(width: 30, height: 30, align: center, appearance: dark) {
-                                                        Canvas(width: 30, height: 30) {
-                                                            Shape(kind: ellipse, fill: surface.canvas, opacity: 0.55)
-                                                        }
-                                                        Label(title: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill", display: icon, style: caption)
-                                                    }
-                                                }
-                                            }
-                                        }
+                stage_side_rows(anime: anime)
+            }
+        }
+    }
+}
+
+#[component]
+pub fn stage_side_header(anime: anime::Client) -> impl View {
+    ui! {
+        Column(gap: 0) {
+            Text(content: tr! { "zh-Hans" => "继续观看", "en" => "Continue watching" }, style: caption, emphasis: secondary, lines: 1, line_height: if window.tv { 18 } else { 16 })
+            Canvas(height: 6)
+            Text(content: anime.stage.title, style: title2, lines: 1, line_height: if window.tv { 38 } else { 34 })
+            Canvas(height: 6)
+            Row(gap: 6, align: baseline) {
+                if anime.stage.chapter != "" {
+                    Text(content: anime.stage.chapter, mark: accent, lines: 1, line_height: if window.tv { 22 } else { 20 })
+                }
+                Text(content: tr! { "zh-Hans" => "剩 {left} 分钟", "en" => "{left} min left"; left: anime.stage.left }, emphasis: secondary, lines: 1, line_height: if window.tv { 22 } else { 20 })
+            }
+            Canvas(height: 14)
+            Button(id: resume, label: tr! { "zh-Hans" => "继续播放", "en" => "Continue" }, icon: "play.fill", shape: capsule, height: if window.tv { 44 } else { 38 }, prominence: prominent, variant: primary) => anime.resume(anime.stage.id)
+        }
+    }
+}
+
+#[component]
+pub fn stage_side_rows(anime: anime::Client) -> impl View {
+    ui! {
+        Column(gap: 4) {
+            ForEach(items: anime.also, key: id) |watching| {
+                Stack(align: leading) {
+                    Button(id: swap, label: watching.title, variant: row) {
+                        Row(gap: 12, align: center) {
+                            Stack(align: bottom_leading, variant: thumbnail) {
+                                Image(source: watching.still, width: if window.tv { 120 } else { 96 }, height: if window.tv { 68 } else { 54 }, fit: cover, corner: thumb, label: watching.title, hero: frame, hero_key: watching.title)
+                                Rail {
+                                    Canvas(from: 0, to: watching.progress, height: 3) {
+                                        Shape(kind: rect, fill: accent)
                                     }
-                                    Column(gap: 3) {
-                                        Text(content: watching.title, style: headline, lines: 1)
-                                        Row(gap: 6) {
-                                            if watching.chapter != "" {
-                                                Text(content: watching.chapter, style: caption, emphasis: secondary)
-                                            }
-                                            Text(content: tr! { "zh-Hans" => "剩 {left} 分钟", "en" => "{left} min left"; left: watching.left }, style: caption, emphasis: secondary)
-                                        }
-                                    }
-                                    Spacer
                                 }
-                            } => anime.stage(watching.id)
-                            // A pointer's way to play it at once; the remote
-                            // puts it on the stage first.
-                            if !window.tv {
-                            Row(gap: 0, padding: 6, reveal: hover) {
-                                Button(id: play_also, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, variant: preview_play) {
-                                    Stack(align: center, width: 96, height: 54, appearance: dark) {
-                                        Label(title: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill", display: icon, style: title3)
+                                // The television's way to play it, a small disc
+                                // in the corner (`.h-pl`).
+                                if window.tv {
+                                    Stack(width: 120, height: 68, align: bottom_trailing) {
+                                        Column(gap: 0, padding_x: 6, padding_y: 8) {
+                                            Stack(width: 30, height: 30, align: center, appearance: dark) {
+                                                Canvas(width: 30, height: 30) {
+                                                    Shape(kind: ellipse, fill: surface.canvas, opacity: 0.55)
+                                                }
+                                                Label(title: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill", display: icon, style: caption)
+                                            }
+                                        }
                                     }
-                                } => anime.resume(watching.id)
+                                }
                             }
+                            Column(gap: 3) {
+                                Text(content: watching.title, style: headline, lines: 1)
+                                Row(gap: 6) {
+                                    if watching.chapter != "" {
+                                        Text(content: watching.chapter, style: caption, emphasis: secondary, lines: 1)
+                                    }
+                                    Text(content: tr! { "zh-Hans" => "剩 {left} 分钟", "en" => "{left} min left"; left: watching.left }, style: caption, emphasis: secondary, lines: 1)
+                                }
                             }
-                            ContextMenu {
-                                MenuItem(id: ctx_also_play, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => anime.resume(watching.id)
-                                MenuItem(id: ctx_also_details, label: tr! { "zh-Hans" => "查看番剧详情", "en" => "Show Details" }, icon: "info.circle") => anime.open(watching.id)
-                                Divider
-                                MenuItem(id: ctx_also_remove, label: tr! { "zh-Hans" => "移除观看记录", "en" => "Remove from History" }, icon: "trash", role: destructive) => anime.remove_watching(watching.id)
-                            }
+                            Spacer
                         }
+                    } => anime.stage(watching.id)
+                    // A pointer's way to play it at once; the remote
+                    // puts it on the stage first.
+                    if !window.tv {
+                        Row(gap: 0, padding: 6, reveal: hover) {
+                            Button(id: play_also, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, variant: preview_play) {
+                                Stack(align: center, width: 96, height: 54, appearance: dark) {
+                                    Label(title: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill", display: icon, style: title3)
+                                }
+                            } => anime.resume(watching.id)
+                        }
+                    }
+                    ContextMenu {
+                        MenuItem(id: ctx_also_play, label: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill") => anime.resume(watching.id)
+                        MenuItem(id: ctx_also_details, label: tr! { "zh-Hans" => "查看番剧详情", "en" => "Show Details" }, icon: "info.circle") => anime.open(watching.id)
+                        Divider
+                        MenuItem(id: ctx_also_remove, label: tr! { "zh-Hans" => "移除观看记录", "en" => "Remove from History" }, icon: "trash", role: destructive) => anime.remove_watching(watching.id)
                     }
                 }
             }
+        }
     }
 }
 
@@ -498,6 +523,7 @@ pub fn episode_list_modal(
                         Text(content: tr! { "zh-Hans" => "{count} 话", "en" => "{count} ep"; count: anime.show.episodes }, style: caption, emphasis: secondary)
                     }
                     Spacer
+                    IconButton(id: close_episode_list, icon: "xmark", label: tr! { "zh-Hans" => "关闭", "en" => "Close" }, prominence: plain, shortcut: app.keys.back) => anime.show_episode_list(false)
                 }
                 if anime.has_seasons {
                     ScrollView(axis: horizontal, indicators: hidden) {

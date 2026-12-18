@@ -861,7 +861,7 @@ pub fn main_window(
                 account_dialogs(app: app, settings_window: false)
             }
             if build.modules.anime && app.modules.anime && anime.watch_history_open {
-                watch_history_modal(anime: anime)
+                watch_history_modal(app: app, anime: anime)
             }
             if app.chat.enabled && !app.onboarding.visible && draft.assistant_context != "" {
                 assistant_overlay(app: app)

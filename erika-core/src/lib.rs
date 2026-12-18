@@ -15,6 +15,7 @@ mod catalog_matching;
 mod catalog_playback;
 mod chapters;
 mod danmaku;
+mod danmaku_cache;
 mod enhance;
 mod history;
 mod kernel;
@@ -125,7 +126,7 @@ pub struct ErikaEngine {
     match_previews_active: usize,
     online_danmaku_count: usize,
     pending_playback: Option<player::PendingPlayback>,
-    preloaded_danmaku: Option<(String, usize)>,
+    preloaded_danmaku: Option<player::PreloadedDanmaku>,
     preload_revision: u64,
     notice_at: Option<web_time::Instant>,
 }
@@ -562,6 +563,12 @@ impl erika::Commands for ErikaEngine {
         self.db
             .set_setting("playback.end", Some(&format!("{value:?}")));
         self.state.preferences.playback_end = value;
+        Ok(())
+    }
+    fn set_player_back(&mut self, value: PlayerBackAction) -> Result<(), CommandError> {
+        self.db
+            .set_setting("playback.back", Some(&format!("{value:?}")));
+        self.state.preferences.player_back = value;
         Ok(())
     }
     fn set_language(&mut self, value: InterfaceLanguage) -> Result<(), CommandError> {

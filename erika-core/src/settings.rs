@@ -175,6 +175,7 @@ pub fn default_preferences() -> Preferences {
         library_sources_only: false,
         startup: StartupPage::Home,
         playback_end: PlaybackEnd::Next,
+        player_back: PlayerBackAction::Minimize,
         language: InterfaceLanguage::System,
         update_channel: UpdateChannel::Stable,
         speed: PlaybackSpeed::Normal,

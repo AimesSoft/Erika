@@ -95,6 +95,13 @@ pub(crate) fn settings(text: &str, features: &FeatureSelection) -> Vec<SettingRe
             true,
         ),
         (
+            I::PlayerBack,
+            P::Player,
+            "播放时返回 back while playing",
+            "退出播放 小窗口 收起 迷你播放器 exit close minimize mini player",
+            true,
+        ),
+        (
             I::HardwareDecode,
             P::Player,
             "硬件解码 hardware decoding",

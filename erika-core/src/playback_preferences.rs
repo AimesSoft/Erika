@@ -251,6 +251,10 @@ impl ErikaEngine {
             Some("Stop") => PlaybackEnd::Stop,
             _ => PlaybackEnd::Next,
         };
+        self.state.preferences.player_back = match self.db.setting("playback.back").as_deref() {
+            Some("Close") => PlayerBackAction::Close,
+            _ => PlayerBackAction::Minimize,
+        };
         self.apply_engine_config();
         self.apply_subtitle_style();
         self.apply_danmaku();

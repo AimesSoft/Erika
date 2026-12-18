@@ -94,10 +94,33 @@ impl ErikaEngine {
         #[cfg(target_arch = "wasm32")]
         let fingerprint = None; // Session storage has no fingerprint lookup; avoid reading 16 MiB on the UI thread.
         #[cfg(not(target_arch = "wasm32"))]
-        let fingerprint = source.open().ok().and_then(|file| {
-            let size = file.len();
-            erika_store::fingerprint(file, size).ok()
-        });
+        {
+            if let Some((file_id, stored_fp, seen_at)) = self.db.address_fingerprint(&source.url)
+                && !stored_fp.md5.is_empty()
+                && let Some(path) = bern::files::file_path(&source.url)
+                && let Ok(meta) = std::fs::metadata(&path)
+                && meta.is_file()
+                && meta.len() == stored_fp.size
+                && let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+                && (dur.as_secs() as i64) < seen_at
+            {
+                let file = self
+                    .db
+                    .opened(&source.url, Some(&stored_fp))
+                    .or(Some(file_id));
+                return (file, Some(stored_fp));
+            }
+            let fingerprint = source.open().ok().and_then(|file| {
+                let size = file.len();
+                erika_store::fingerprint(file, size).ok()
+            });
+            return (
+                self.db.opened(&source.url, fingerprint.as_ref()),
+                fingerprint,
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
         (
             self.db.opened(&source.url, fingerprint.as_ref()),
             fingerprint,

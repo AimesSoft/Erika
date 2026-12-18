@@ -244,6 +244,19 @@ impl Db {
             )
         }))
     }
+    pub fn address_fingerprint(&self, url: &str) -> Option<(FileId, Fingerprint, i64)> {
+        self.read(|s| {
+            s.addresses
+                .iter()
+                .filter(|a| a.url == url)
+                .filter_map(|a| {
+                    let file = a.file?;
+                    let fp = s.fingerprint(file)?;
+                    (!fp.md5.is_empty()).then_some((file, fp, a.seen))
+                })
+                .max_by_key(|(_, _, seen)| *seen)
+        })
+    }
     pub fn progress(&self, file: FileId) -> Option<(f64, f64)> {
         self.read(|s| s.progress.get(&file).map(|p| (p.0, p.1)))
     }

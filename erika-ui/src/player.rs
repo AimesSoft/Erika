@@ -93,6 +93,7 @@ pub fn player(
                 Stack(under_bars: true, variant: player_black) {
                     Button(id: picture, label: tr! { "zh-Hans" => "播放或暂停画面", "en" => "Play or pause picture" }, variant: player_picture, idle_area: 1) {
                         player_picture_content(app: app, players: players)
+                        DoubleTap => windows.main.toggle_fullscreen()
                         ContextMenu {
                             MenuItem(
                                 id: ctx_play_pause,
@@ -172,6 +173,7 @@ pub fn player_scene(
                 } else {
                     Button(id: picture, label: tr! { "zh-Hans" => "播放或暂停画面", "en" => "Play or pause picture" }, variant: player_picture, idle_area: 1) {
                         player_picture_content(app: app, players: players)
+                        DoubleTap => windows.main.toggle_fullscreen()
                     } => app.toggle_pause()
                 }
             }
@@ -516,6 +518,8 @@ pub fn player_tv_scene(
                 Shortcut(key: app.keys.back) => app.player_panel(false)
             } else if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
                 Shortcut(key: app.keys.back) => app.return_to_frame()
+            } else if app.preferences.player_back == PlayerBackAction::Close {
+                Shortcut(key: app.keys.back) => app.close_player()
             } else {
                 Shortcut(key: app.keys.back) => app.minimize()
             }
@@ -646,6 +650,8 @@ pub fn player_top_back_shortcut(app: erika::Client, #[session] draft: PlayerDraf
             Shortcut(key: app.keys.back) => app.player_panel(false)
         } else if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
             Shortcut(key: app.keys.back) => app.return_to_frame()
+        } else if app.preferences.player_back == PlayerBackAction::Close {
+            Shortcut(key: app.keys.back) => app.close_player()
         } else {
             Shortcut(key: app.keys.back) => app.minimize()
         }
@@ -662,6 +668,8 @@ pub fn player_top_back_button(app: erika::Client, desktop: bool) -> impl View {
                     // the empty frame (design 10.2).
                     if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
                         IconButton(id: back_to_frame, icon: "chevron.left", font_size: 16, label: tr! { "zh-Hans" => "返回", "en" => "Back" }) => app.return_to_frame()
+                    } else if app.preferences.player_back == PlayerBackAction::Close {
+                        IconButton(id: back_close, icon: "chevron.left", font_size: 16, label: tr! { "zh-Hans" => "退出播放", "en" => "Exit playback" }) => app.close_player()
                     } else {
                         IconButton(id: back, icon: "chevron.left", font_size: 16, label: tr! { "zh-Hans" => "返回", "en" => "Back" }) => app.minimize()
                     }

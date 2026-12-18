@@ -133,6 +133,13 @@ pub(super) struct PlaybackLaunch {
     pub preserve_start_elapsed: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PreloadedDanmaku {
+    pub episode: i64,
+    pub json: String,
+    pub count: usize,
+}
+
 pub(super) struct PendingPlayback {
     pub launch: PlaybackLaunch,
     pub file: erika_store::FileId,
@@ -142,7 +149,8 @@ pub(super) struct PendingPlayback {
     pub waiting_comments: bool,
     pub recognition_job: Option<String>,
     pub episode: Option<i64>,
-    pub preloaded_danmaku: Option<(String, usize)>,
+    pub preloaded_danmaku: Option<PreloadedDanmaku>,
+    pub stale_refresh: Option<(i64, String)>,
 }
 
 pub(super) fn loading_initial() -> PlayerLoading {
@@ -515,30 +523,52 @@ impl ErikaEngine {
                 None
             }
         };
-        let mut episode = danmaku.as_ref().and_then(matching::danmaku_episode_id);
-        let waiting_comments = match episode {
-            Some(id) => self.spawn_preload_danmaku(preload_revision, file, &source, id),
-            None => false,
-        };
-        if !waiting_comments {
-            episode = None;
-        }
-        let (waiting_recognition, recognition_job) = if binding.is_none() {
-            match self.spawn_preload_recognition(
-                preload_revision,
-                file,
-                &source,
-                launch.fingerprint.clone(),
-            ) {
-                matching::PreloadRecognition::None => (false, None),
-                matching::PreloadRecognition::LocalJob(job) => (true, Some(job)),
-                matching::PreloadRecognition::PluginSource => (true, None),
+        let matched_episode = danmaku.as_ref().and_then(matching::danmaku_episode_id);
+        let remote = self.online_danmaku_remote(Some(&source));
+        let mut preloaded_danmaku: Option<PreloadedDanmaku> = None;
+        let mut stale_refresh: Option<(i64, String)> = None;
+        let mut episode: Option<i64> = None;
+        let waiting_comments = match matched_episode {
+            Some(id) if self.can_fetch_online_danmaku(id, remote.as_deref()) => {
+                if let Some(cached) = danmaku_cache::get(id, remote.as_deref()) {
+                    if cached.stale {
+                        stale_refresh = Some((id, cached.json.clone()));
+                    }
+                    preloaded_danmaku = Some(PreloadedDanmaku {
+                        episode: id,
+                        json: cached.json,
+                        count: cached.count,
+                    });
+                    false
+                } else if self.spawn_preload_danmaku(preload_revision, file, &source, id) {
+                    episode = Some(id);
+                    true
+                } else {
+                    false
+                }
             }
-        } else {
-            (false, None)
+            _ => false,
         };
+        let (waiting_recognition, recognition_job) =
+            if binding.is_none() && matched_episode.is_none() {
+                match self.spawn_preload_recognition(
+                    preload_revision,
+                    file,
+                    &source,
+                    launch.fingerprint.clone(),
+                ) {
+                    matching::PreloadRecognition::None => (false, None),
+                    matching::PreloadRecognition::LocalJob(job) => (true, Some(job)),
+                    matching::PreloadRecognition::PluginSource => (true, None),
+                }
+            } else {
+                (false, None)
+            };
         if !waiting_recognition && !waiting_comments {
-            self.commit_launch(launch, None);
+            self.commit_launch(launch, preloaded_danmaku);
+            if let Some((id, cached_json)) = stale_refresh {
+                self.refresh_online_danmaku_if_changed(id, cached_json);
+            }
             return;
         }
         let title = self.preload_title(file, &launch.title);
@@ -560,7 +590,8 @@ impl ErikaEngine {
             waiting_comments,
             recognition_job,
             episode,
-            preloaded_danmaku: None,
+            preloaded_danmaku,
+            stale_refresh,
         });
     }
 
@@ -576,7 +607,9 @@ impl ErikaEngine {
                     pending.preload_revision,
                     pending.launch.source.clone()?,
                     pending.launch.title.clone(),
-                    !pending.waiting_comments && pending.episode.is_none(),
+                    !pending.waiting_comments
+                        && pending.episode.is_none()
+                        && pending.preloaded_danmaku.is_none(),
                 ))
             })
         else {
@@ -589,16 +622,32 @@ impl ErikaEngine {
         if need_danmaku
             && let Ok(Some(danmaku)) = self.db.catalog_danmaku(file)
             && let Some(id) = matching::danmaku_episode_id(&danmaku)
-            && self.spawn_preload_danmaku(preload_revision, file, &source, id)
         {
-            if let Some(pending) = self.pending_playback.as_mut() {
-                pending.waiting_comments = true;
-                pending.episode = Some(id);
+            let remote = self.online_danmaku_remote(Some(&source));
+            if self.can_fetch_online_danmaku(id, remote.as_deref()) {
+                if let Some(cached) = danmaku_cache::get(id, remote.as_deref()) {
+                    if let Some(pending) = self.pending_playback.as_mut() {
+                        pending.episode = Some(id);
+                        if cached.stale {
+                            pending.stale_refresh = Some((id, cached.json.clone()));
+                        }
+                        pending.preloaded_danmaku = Some(PreloadedDanmaku {
+                            episode: id,
+                            json: cached.json,
+                            count: cached.count,
+                        });
+                    }
+                } else if self.spawn_preload_danmaku(preload_revision, file, &source, id) {
+                    if let Some(pending) = self.pending_playback.as_mut() {
+                        pending.waiting_comments = true;
+                        pending.episode = Some(id);
+                    }
+                    if self.state.player.loading.active {
+                        self.state.player.loading.stage = LoadingStage::LoadingDanmaku;
+                    }
+                    return;
+                }
             }
-            if self.state.player.loading.active {
-                self.state.player.loading.stage = LoadingStage::LoadingDanmaku;
-            }
-            return;
         }
         let still_waiting = self
             .pending_playback
@@ -609,12 +658,22 @@ impl ErikaEngine {
         }
     }
 
-    pub(super) fn on_preload_comments_finished(&mut self, result: Result<(String, usize), String>) {
+    pub(super) fn on_preload_comments_finished(
+        &mut self,
+        episode: i64,
+        result: Result<(String, usize), String>,
+    ) {
         let still_recognizing = match self.pending_playback.as_mut() {
             Some(pending) => {
                 pending.waiting_comments = false;
                 match result {
-                    Ok(danmaku) => pending.preloaded_danmaku = Some(danmaku),
+                    Ok((json, count)) => {
+                        pending.preloaded_danmaku = Some(PreloadedDanmaku {
+                            episode,
+                            json,
+                            count,
+                        })
+                    }
                     Err(reason) => {
                         let waiting = pending.waiting_recognition;
                         self.notify(Notice::OperationFailed { reason });
@@ -650,9 +709,12 @@ impl ErikaEngine {
         }
         self.state.player.loading = loading_initial();
         self.commit_launch(pending.launch, pending.preloaded_danmaku);
+        if let Some((id, cached_json)) = pending.stale_refresh {
+            self.refresh_online_danmaku_if_changed(id, cached_json);
+        }
     }
 
-    fn commit_launch(&mut self, launch: PlaybackLaunch, preloaded: Option<(String, usize)>) {
+    fn commit_launch(&mut self, launch: PlaybackLaunch, preloaded: Option<PreloadedDanmaku>) {
         let entering = !(self.state.playing && self.state.expanded);
         self.start(launch.title, launch.subtitle, launch.still, launch.progress);
         if entering {
@@ -847,10 +909,11 @@ impl ErikaEngine {
                 self.source = Some(source.clone());
                 self.ensure_playback_plugins();
                 self.plugins_new_video();
-                if let Some((json, count)) = self.preloaded_danmaku.take() {
-                    if self.load_danmaku(&kernel, "弹弹play", &json).is_ok() {
-                        self.online_danmaku_count = count;
-                        self.add_danmaku_source("弹弹play".into(), count);
+                if let Some(preloaded) = self.preloaded_danmaku.take() {
+                    if self.load_danmaku(&kernel, "弹弹play", &preloaded.json).is_ok() {
+                        self.episode_playing = Some(preloaded.episode);
+                        self.online_danmaku_count = preloaded.count;
+                        self.add_danmaku_source("弹弹play".into(), preloaded.count);
                     }
                 } else if let Some(episode) = self.episode_playing {
                     // Metadata may have arrived before an asynchronous source
@@ -3796,6 +3859,109 @@ pub(crate) mod tests {
         let calls = kernel.calls();
         assert!(calls.iter().any(|c| c.starts_with("open ")));
         assert!(calls.contains(&"add danmaku 弹弹play".to_string()));
+    }
+
+    #[test]
+    fn danmaku_cache_replay_opens_instantly_and_swr_refreshes_silently() {
+        let (mut e, kernel) = with_kernel();
+        e.state.features.danmaku = true;
+        e.set_preference("load_danmaku_before_play".into(), true)
+            .unwrap();
+        e.db.add_source("dandanplay", "remote", "http://127.0.0.1:9", "anime")
+            .unwrap();
+
+        let url = "http://127.0.0.1:9/api/v1/stream/id/ep_cached_instant";
+        let file = e
+            .db
+            .opened(
+                url,
+                Some(&erika_store::Fingerprint {
+                    md5: "99999999999999999999999999999999".into(),
+                    size: 4096,
+                }),
+            )
+            .unwrap();
+        // Only a manual danmaku binding (no content binding): replay must not block on recognition.
+        let danmaku = erika_catalog::DanmakuBinding {
+            file,
+            reference: erika_catalog::ProviderRef {
+                provider: erika_catalog::Provider::Dandanplay,
+                scope: String::new(),
+                kind: erika_catalog::Kind::Episode,
+                id: "54321".into(),
+            },
+            media: None,
+            manual: true,
+            fingerprint_verified: false,
+            shift_seconds: 0.0,
+            user_shift_seconds: 0.0,
+            revision: 0,
+        };
+        e.db.catalog_apply(&[], &[], &[], &[danmaku]).unwrap();
+
+        // Seed a stale cached payload for this remote stream.
+        danmaku_cache::put_with_timestamp_for_test(54321, Some(url), "15", 15, 1);
+
+        // Opening starts immediately without any loading modal and mounts cached danmaku.
+        e.open_file(MediaSource::new(url)).unwrap();
+        assert!(e.pending_playback.is_none());
+        assert!(!e.state.player.loading.active);
+        assert!(e.state.playing);
+        assert!(e.state.expanded);
+        assert!(e.state.video);
+        assert_eq!(e.episode_playing, Some(54321));
+        assert_eq!(e.online_danmaku_count, 15);
+        assert_eq!(e.state.player.danmaku_count, 15);
+        assert!(kernel.calls().contains(&"add danmaku 弹弹play".to_string()));
+
+        // A failing background SWR refresh stays silent (no error notice).
+        e.state.notice = None;
+        e.found
+            .lock()
+            .unwrap()
+            .push(matching::Found::RefreshedComments {
+                revision: e.match_revision,
+                request_generation: e.danmaku_generation,
+                episode: 54321,
+                remote: Some(url.into()),
+                previous_json: "15".into(),
+                result: Err("network offline".into()),
+            });
+        e.take_found();
+        assert!(e.state.notice.is_none());
+        assert_eq!(e.state.player.danmaku_count, 15);
+
+        // A changed background SWR payload reloads danmaku and updates the cache.
+        e.found
+            .lock()
+            .unwrap()
+            .push(matching::Found::RefreshedComments {
+                revision: e.match_revision,
+                request_generation: e.danmaku_generation,
+                episode: 54321,
+                remote: Some(url.into()),
+                previous_json: "15".into(),
+                result: Ok(("28".into(), 28)),
+            });
+        e.take_found();
+        assert_eq!(e.online_danmaku_count, 28);
+        assert_eq!(e.state.player.danmaku_count, 28);
+        let refreshed = danmaku_cache::get(54321, Some(url)).unwrap();
+        assert_eq!(refreshed.count, 28);
+        assert!(!refreshed.stale);
+
+        // With `load_danmaku_before_play == false`, cached danmaku also loads synchronously.
+        e.close_player().unwrap();
+        e.set_preference("load_danmaku_before_play".into(), false)
+            .unwrap();
+        e.open_file(MediaSource::new(url)).unwrap();
+        assert!(e.state.playing);
+        assert!(e.state.video);
+        assert_eq!(e.episode_playing, Some(54321));
+        assert_eq!(e.online_danmaku_count, 28);
+        assert_eq!(e.state.player.danmaku_count, 28);
+
+        danmaku_cache::remove_for_test(54321, Some(url));
     }
 
     #[test]

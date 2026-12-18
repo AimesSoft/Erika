@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use sync::Intent;
 
 /// The most shows the stage and the rows beside it hold.
-const WATCHING: usize = 5;
+const WATCHING: usize = 3;
 /// The most entries loaded into the detailed watch history sheet.
 const WATCH_HISTORY_LIMIT: usize = 200;
 /// Bounded LRU cache of recently opened detail snapshots for instant reopen.

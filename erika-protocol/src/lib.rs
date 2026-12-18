@@ -96,6 +96,14 @@ pub mod erika {
     }
 
     #[value]
+    pub enum PlayerBackAction {
+        #[label(tr! { "zh-Hans" => "收起为小窗口", "en" => "Minimize to mini player" })]
+        Minimize,
+        #[label(tr! { "zh-Hans" => "退出播放", "en" => "Exit playback" })]
+        Close,
+    }
+
+    #[value]
     pub enum InterfaceLanguage {
         #[label(tr! { "zh-Hans" => "跟随系统", "en" => "System" })]
         System,
@@ -384,6 +392,7 @@ pub mod erika {
         pub library_sources_only: bool,
         pub startup: StartupPage,
         pub playback_end: PlaybackEnd,
+        pub player_back: PlayerBackAction,
         pub language: InterfaceLanguage,
         pub update_channel: UpdateChannel,
         pub speed: PlaybackSpeed,
@@ -454,6 +463,8 @@ pub mod erika {
         RememberPosition,
         #[label(tr! { "zh-Hans" => "自动连播下一集", "en" => "Automatically Play Next Episode" })]
         Autoplay,
+        #[label(tr! { "zh-Hans" => "播放时返回", "en" => "Back While Playing" })]
+        PlayerBack,
         #[label(tr! { "zh-Hans" => "画框圆角", "en" => "Frame Corners" })]
         FrameCorners,
         #[label(tr! { "zh-Hans" => "硬件解码", "en" => "Hardware Decoding" })]
@@ -1941,6 +1952,7 @@ pub mod erika {
 
         fn set_startup(&mut self, value: StartupPage) -> Result<(), CommandError>;
         fn set_playback_end(&mut self, value: PlaybackEnd) -> Result<(), CommandError>;
+        fn set_player_back(&mut self, value: PlayerBackAction) -> Result<(), CommandError>;
         fn set_language(&mut self, value: InterfaceLanguage) -> Result<(), CommandError>;
         fn set_update_channel(&mut self, value: UpdateChannel) -> Result<(), CommandError>;
         fn set_speed(&mut self, value: PlaybackSpeed) -> Result<(), CommandError>;

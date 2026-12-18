@@ -497,6 +497,7 @@ impl Pack {
                     policy = policy.allow_many([
                         "erika.set_startup",
                         "erika.set_playback_end",
+                        "erika.set_player_back",
                         "erika.set_language",
                         "erika.set_update_channel",
                         "erika.set_preference",

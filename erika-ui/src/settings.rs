@@ -759,6 +759,7 @@ pub fn settings_player(app: erika::Client, #[session] draft: SettingsDraft) -> i
                 Switch(id: skip_segments, label: tr! { "zh-Hans" => "片头／片尾跳过提示", "en" => "Opening / ending skip hint" }, checked: app.player.skip_intro, style: switch) => app.set_skip_intro(app.player.skip_intro)
                 Switch(id: remember_position, label: tr! { "zh-Hans" => "记住播放位置", "en" => "Remember playback position" }, checked: app.preferences.remember_position, style: switch) => app.set_preference("remember_position", app.preferences.remember_position)
                 Switch(id: autoplay, label: tr! { "zh-Hans" => "自动连播下一集", "en" => "Automatically play next episode" }, checked: app.preferences.autoplay, style: switch) => app.set_preference("autoplay", app.preferences.autoplay)
+                Picker(id: player_back, label: tr! { "zh-Hans" => "播放时返回", "en" => "Back while playing" }, selected: app.preferences.player_back, style: menu) => app.set_player_back(app.preferences.player_back)
             }
             Section(title: tr! { "zh-Hans" => "输出与渲染", "en" => "Output and Rendering" }) {
                 Switch(id: hardware_decode, label: tr! { "zh-Hans" => "硬件解码", "en" => "Hardware decoding" }, checked: app.preferences.hardware_decode, style: switch) => app.set_preference("hardware_decode", app.preferences.hardware_decode)

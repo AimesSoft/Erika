@@ -346,6 +346,45 @@ impl Db {
         .flatten()
     }
 
+    /// Which file the video at `url` was last identified as, with its stored
+    /// fingerprint and the timestamp (`seen_at`) when it was recorded.
+    pub fn address_fingerprint(&self, url: &str) -> Option<(FileId, Fingerprint, i64)> {
+        let conn = self.conn();
+        logged(
+            conn.query_row(
+                "SELECT a.file_id, f.md5, f.size, a.seen_at
+                     FROM address a
+                     JOIN file f ON f.id = a.file_id
+                     WHERE a.path = ?1
+                       AND a.file_id IS NOT NULL
+                       AND f.md5 IS NOT NULL
+                       AND f.md5 != ''
+                       AND f.size IS NOT NULL
+                       AND f.size >= 0
+                     ORDER BY a.seen_at DESC
+                     LIMIT 1",
+                [url],
+                |row| {
+                    let file_id: FileId = row.get(0)?;
+                    let md5: String = row.get(1)?;
+                    let size: i64 = row.get(2)?;
+                    let seen_at: i64 = row.get(3)?;
+                    Ok((
+                        file_id,
+                        Fingerprint {
+                            md5,
+                            size: size as u64,
+                        },
+                        seen_at,
+                    ))
+                },
+            )
+            .optional(),
+            "find an address's fingerprint",
+        )
+        .flatten()
+    }
+
     /// Where file `file` stopped and how long it is, in seconds.
     pub fn progress(&self, file: FileId) -> Option<(f64, f64)> {
         let conn = self.conn();
@@ -1284,5 +1323,43 @@ impl Db {
                  image = CASE WHEN excluded.image = '' THEN image ELSE excluded.image END",
             params![anime.dandanplay_id, anime.title, anime.image, now()],
         )
+    }
+}
+
+#[cfg(test)]
+mod address_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn address_fingerprint_returns_latest_stored_fingerprint_and_ignores_missing() {
+        let db = Db::in_memory();
+        let url = "file:///Videos/ep01.mkv";
+        assert!(db.address_fingerprint(url).is_none());
+
+        // An address without a file fingerprint returns None.
+        assert!(db.opened(url, None).is_none());
+        assert!(db.address_fingerprint(url).is_none());
+
+        let fp = Fingerprint {
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            size: 123_456_789,
+        };
+        let file_id = db.opened(url, Some(&fp)).unwrap();
+        let (found_id, found_fp, seen_at) = db.address_fingerprint(url).unwrap();
+        assert_eq!(found_id, file_id);
+        assert_eq!(found_fp, fp);
+        assert!(seen_at > 0);
+    }
+
+    #[test]
+    fn address_fingerprint_ignores_empty_md5() {
+        let db = Db::in_memory();
+        let url = "file:///Videos/empty_md5.mkv";
+        let fp = Fingerprint {
+            md5: String::new(),
+            size: 4096,
+        };
+        db.opened(url, Some(&fp)).unwrap();
+        assert!(db.address_fingerprint(url).is_none());
     }
 }

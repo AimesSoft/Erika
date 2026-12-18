@@ -329,6 +329,14 @@ pub(super) enum Found {
         episode: i64,
         result: Result<(String, usize), String>,
     },
+    RefreshedComments {
+        revision: u64,
+        request_generation: u64,
+        episode: i64,
+        remote: Option<String>,
+        previous_json: String,
+        result: Result<(String, usize), String>,
+    },
     PreloadResolved {
         preload_revision: u64,
         file: FileId,
@@ -601,11 +609,16 @@ impl ErikaEngine {
         Ok(decided)
     }
 
-    fn online_danmaku_remote(&self, source: Option<&MediaSource>) -> Option<String> {
+    pub(super) fn online_danmaku_remote(&self, source: Option<&MediaSource>) -> Option<String> {
         source
             .map(|s| self.remote_transport(s).unwrap_or_else(|| s.clone()).url)
             .filter(|s| erika_dandanplay::remote::comment_url(s).is_some())
             .filter(|_| erika_dandanplay::token().is_none())
+    }
+
+    pub(super) fn can_fetch_online_danmaku(&self, id: i64, remote: Option<&str>) -> bool {
+        self.state.features.danmaku
+            && !(id > 0 && erika_dandanplay::token().is_none() && remote.is_none())
     }
 
     pub(super) fn fetch_online_danmaku(&mut self, id: i64) {
@@ -613,7 +626,20 @@ impl ErikaEngine {
             return;
         }
         let remote = self.online_danmaku_remote(self.current_source());
-        if id > 0 && erika_dandanplay::token().is_none() && remote.is_none() {
+        if !self.can_fetch_online_danmaku(id, remote.as_deref()) {
+            return;
+        }
+        if let Some(cached) = danmaku_cache::get(id, remote.as_deref()) {
+            self.danmaku_generation += 1;
+            if let Some(kernel) = self.kernel().filter(|_| self.state.video)
+                && self.load_danmaku(&kernel, "弹弹play", &cached.json).is_ok()
+            {
+                self.online_danmaku_count = cached.count;
+                self.add_danmaku_source("弹弹play".into(), cached.count);
+            }
+            if cached.stale {
+                self.refresh_online_danmaku_if_changed(id, cached.json);
+            }
             return;
         }
         self.danmaku_generation += 1;
@@ -643,6 +669,43 @@ impl ErikaEngine {
         });
     }
 
+    pub(super) fn refresh_online_danmaku_if_changed(&mut self, id: i64, cached_json: String) {
+        if !self.state.features.danmaku || !self.state.playing {
+            return;
+        }
+        let remote = self.online_danmaku_remote(self.current_source());
+        if !self.can_fetch_online_danmaku(id, remote.as_deref()) {
+            return;
+        }
+        let revision = self.match_revision;
+        let request_generation = self.danmaku_generation;
+        let inbox = self.found.clone();
+        let waker = bern::wake::waker();
+        erika_catalog::client::spawn(async move {
+            let result = match remote.as_deref() {
+                Some(stream) => erika_dandanplay::remote::comments(stream),
+                None if id < 0 => erika_dandanplay::custom::comments(id).map_err(|e| e.message),
+                None => erika_dandanplay::catalog::comments(id)
+                    .await
+                    .map_err(|e| e.message),
+            };
+            inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Found::RefreshedComments {
+                    revision,
+                    request_generation,
+                    episode: id,
+                    remote,
+                    previous_json: cached_json,
+                    result,
+                });
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+    }
+
     pub(super) fn spawn_preload_danmaku(
         &self,
         preload_revision: u64,
@@ -650,11 +713,8 @@ impl ErikaEngine {
         source: &MediaSource,
         id: i64,
     ) -> bool {
-        if !self.state.features.danmaku {
-            return false;
-        }
         let remote = self.online_danmaku_remote(Some(source));
-        if id > 0 && erika_dandanplay::token().is_none() && remote.is_none() {
+        if !self.can_fetch_online_danmaku(id, remote.as_deref()) {
             return false;
         }
         let inbox = self.found.clone();
@@ -795,6 +855,8 @@ impl ErikaEngine {
                     }
                     match result {
                         Ok((json, count)) => {
+                            let remote = self.online_danmaku_remote(self.current_source());
+                            danmaku_cache::put(episode, remote.as_deref(), &json, count);
                             if let Some(kernel) = self.kernel().filter(|_| self.state.video) {
                                 if self.load_danmaku(&kernel, "弹弹play", &json).is_ok() {
                                     self.online_danmaku_count = count;
@@ -803,6 +865,43 @@ impl ErikaEngine {
                             }
                         }
                         Err(reason) => self.notify(Notice::OperationFailed { reason }),
+                    }
+                }
+                Found::RefreshedComments {
+                    revision,
+                    request_generation,
+                    episode,
+                    remote,
+                    previous_json,
+                    result,
+                } => {
+                    let Ok((json, count)) = result else {
+                        continue;
+                    };
+                    danmaku_cache::put(episode, remote.as_deref(), &json, count);
+                    if revision != self.match_revision
+                        || self.danmaku_generation != request_generation
+                        || self.episode_playing != Some(episode)
+                        || !self.state.playing
+                        || json == previous_json
+                    {
+                        continue;
+                    }
+                    if let Some(kernel) = self.kernel().filter(|_| self.state.video) {
+                        if self.load_danmaku(&kernel, "弹弹play", &json).is_ok() {
+                            self.online_danmaku_count = count;
+                            self.add_danmaku_source("弹弹play".into(), count);
+                        }
+                    } else if self
+                        .preloaded_danmaku
+                        .as_ref()
+                        .is_some_and(|preloaded| preloaded.episode == episode)
+                    {
+                        self.preloaded_danmaku = Some(player::PreloadedDanmaku {
+                            episode,
+                            json,
+                            count,
+                        });
                     }
                 }
                 Found::PreloadComments {
@@ -820,7 +919,15 @@ impl ErikaEngine {
                     if !active {
                         continue;
                     }
-                    self.on_preload_comments_finished(result);
+                    if let Ok((ref json, count)) = result {
+                        let remote = self
+                            .pending_playback
+                            .as_ref()
+                            .and_then(|p| p.launch.source.as_ref())
+                            .and_then(|source| self.online_danmaku_remote(Some(source)));
+                        danmaku_cache::put(episode, remote.as_deref(), json, count);
+                    }
+                    self.on_preload_comments_finished(episode, result);
                 }
                 Found::Search { revision, result } => {
                     if revision != self.search_revision {
