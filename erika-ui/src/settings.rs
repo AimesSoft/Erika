@@ -135,7 +135,7 @@ pub fn settings(
                         #[cfg(feature = "bern-module-remote")]
                         SettingsPage::Remote => { Slot(id: settings_remote) }
                         #[cfg(feature = "bern-module-downloads")]
-                        SettingsPage::Downloads => { settings_module_placeholder(app: app) }
+                        SettingsPage::Downloads => { settings_downloads(app: app) }
                         #[cfg(feature = "bern-module-enhance")]
                         SettingsPage::Enhance => { settings_enhance(app: app) }
                         SettingsPage::Optional => { settings_optional(app: app) }
@@ -154,6 +154,9 @@ pub fn settings(
         }
         if build.modules.account && app.features.account {
             account_dialogs(app: app, settings_window: true)
+        }
+        if app.plugin_panel.has_message {
+            plugin_message(app: app)
         }
         // 「关于 Erika」 and 「Erika 帮助」 open over the main window, which
         // comes forward when they open from in front of the settings.
@@ -240,7 +243,7 @@ pub fn settings_page(
                 #[cfg(feature = "bern-module-remote")]
                 SettingsPage::Remote => { Slot(id: settings_remote) }
                 #[cfg(feature = "bern-module-downloads")]
-                SettingsPage::Downloads => { settings_module_placeholder(app: app) }
+                SettingsPage::Downloads => { settings_downloads(app: app) }
                 #[cfg(feature = "bern-module-enhance")]
                 SettingsPage::Enhance => { settings_enhance(app: app) }
                 SettingsPage::Optional => { settings_optional(app: app) }
@@ -569,6 +572,7 @@ pub fn settings_account(
 pub fn settings_general(app: erika::Client) -> impl View {
     ui! {
         Form(title: tr! { "zh-Hans" => "通用", "en" => "General" }, variant: settings_form, appear: settings_page_in) {
+            Watch(value: app.features.plugins) => app.visit_settings_page(SettingsPage::General)
             Section(title: tr! { "zh-Hans" => "启动", "en" => "Startup" }) {
                 Picker(id: startup, label: tr! { "zh-Hans" => "启动时打开", "en" => "Open at startup" }, selected: app.preferences.startup, style: menu) => app.set_startup(app.preferences.startup)
                 Picker(id: playback_end, label: tr! { "zh-Hans" => "播放结束后", "en" => "When playback ends" }, selected: app.preferences.playback_end, style: menu) => app.set_playback_end(app.preferences.playback_end)
@@ -576,6 +580,7 @@ pub fn settings_general(app: erika::Client) -> impl View {
             Section(title: tr! { "zh-Hans" => "语言", "en" => "Language" }) {
                 Picker(id: language, label: tr! { "zh-Hans" => "界面语言", "en" => "Interface language" }, selected: app.preferences.language, style: menu) => app.set_language(app.preferences.language)
             }
+            plugin_settings_sections(app: app, page: SettingsPage::General)
         }
     }
 }
@@ -583,12 +588,14 @@ pub fn settings_general(app: erika::Client) -> impl View {
 pub fn settings_appearance(app: erika::Client) -> impl View {
     ui! {
         Form(title: tr! { "zh-Hans" => "外观", "en" => "Appearance" }, variant: settings_form, appear: settings_page_in) {
+            Watch(value: app.features.plugins) => app.visit_settings_page(SettingsPage::Appearance)
             appearance_accent(app: app)
             appearance_mode(app: app)
             // The television's icon cannot change.
             if !window.tv {
                 app_icon_choices(app: app)
             }
+            plugin_settings_sections(app: app, page: SettingsPage::Appearance)
         }
     }
 }
@@ -810,6 +817,7 @@ pub fn settings_player(app: erika::Client, #[session] draft: SettingsDraft) -> i
                     Button(id: export_diagnostics, label: tr! { "zh-Hans" => "导出", "en" => "Export" }) => app.export_diagnostics()
                 }
             }
+            plugin_settings_sections(app: app, page: SettingsPage::Player)
         }
     }
 }
@@ -818,6 +826,7 @@ pub fn settings_player(app: erika::Client, #[session] draft: SettingsDraft) -> i
 pub fn settings_danmaku(app: erika::Client, #[session] draft: SettingsDraft) -> impl View {
     ui! {
         Form(title: tr! { "zh-Hans" => "弹幕", "en" => "Danmaku" }, variant: settings_form, appear: settings_page_in) {
+            Watch(value: app.features.plugins) => app.visit_settings_page(SettingsPage::Danmaku)
             Watch(value: app.danmaku_settings.font_family) => draft.danmaku_font_family.set(app.danmaku_settings.font_family)
             Section(title: tr! { "zh-Hans" => "显示", "en" => "Display" }) {
                 Switch(id: show_danmaku, label: tr! { "zh-Hans" => "显示弹幕", "en" => "Show danmaku" }, checked: app.preferences.show_danmaku, style: switch) => app.set_preference("show_danmaku", app.preferences.show_danmaku)
@@ -911,6 +920,7 @@ pub fn settings_danmaku(app: erika::Client, #[session] draft: SettingsDraft) -> 
                     }
                 }
             }
+            plugin_settings_sections(app: app, page: SettingsPage::Danmaku)
         }
     }
 }
@@ -918,10 +928,12 @@ pub fn settings_danmaku(app: erika::Client, #[session] draft: SettingsDraft) -> 
 pub fn settings_library(app: erika::Client) -> impl View {
     ui! {
         Form(title: tr! { "zh-Hans" => "媒体库", "en" => "Library" }, variant: settings_form, appear: settings_page_in) {
+            Watch(value: app.features.plugins) => app.visit_settings_page(SettingsPage::Library)
             Section {
                 Switch(id: merge_seasons, label: tr! { "zh-Hans" => "合并同系列多季番剧", "en" => "Merge seasons of the same series" }, checked: app.preferences.merge_seasons, style: switch) => app.set_preference("merge_seasons", app.preferences.merge_seasons)
                 Switch(id: sync_storage, label: tr! { "zh-Hans" => "同步与存储", "en" => "Sync and storage" }, checked: app.preferences.sync_storage, style: switch) => app.set_preference("sync_storage", app.preferences.sync_storage)
             }
+            plugin_settings_sections(app: app, page: SettingsPage::Library)
         }
     }
 }
@@ -999,6 +1011,22 @@ pub fn settings_enhance(app: erika::Client) -> impl View {
                     }
                 }
             }
+            plugin_settings_sections(app: app, page: SettingsPage::Enhance)
+        }
+    }
+}
+
+/// 「设置 › 下载」: storage sync toggle and plugin sections targeting Downloads.
+#[cfg(feature = "bern-module-downloads")]
+#[component]
+pub fn settings_downloads(app: erika::Client) -> impl View {
+    ui! {
+        Form(title: tr! { "zh-Hans" => "下载", "en" => "Downloads" }, variant: settings_form, appear: settings_page_in) {
+            Watch(value: app.features.downloads) => app.visit_settings_page(SettingsPage::Downloads)
+            Section {
+                Switch(id: downloads_sync_storage, label: tr! { "zh-Hans" => "同步与存储", "en" => "Sync and storage" }, checked: app.preferences.sync_storage, style: switch) => app.set_preference("sync_storage", app.preferences.sync_storage)
+            }
+            plugin_settings_sections(app: app, page: SettingsPage::Downloads)
         }
     }
 }
@@ -1440,15 +1468,221 @@ pub fn settings_about(app: erika::Client) -> impl View {
         }
     }
 }
-/// What the plugin page holds while the user picks a plugin to import or
-/// edits a text setting.
+/// What the plugin page holds while the user picks a plugin to import.
 #[bern::session]
 pub struct PluginsDraft {
     pub folder: MediaSource,
     pub script: MediaSource,
-    /// The text entry being edited, and what is typed.
+}
+
+/// Draft text input state shared across plugin settings injected into native Settings forms.
+#[bern::session]
+pub struct PluginSettingsDraft {
     pub editing: String,
     pub text: String,
+}
+
+/// Draft inputs for the native LAN assistant interop section in Settings › LAN and Remote.
+#[allow(dead_code)]
+#[bern::session]
+pub struct LanPeersDraft {
+    pub device_name: String,
+    pub port: String,
+    pub custom_token: String,
+    pub peer_name: String,
+    pub peer_url: String,
+    pub peer_token: String,
+    pub peer_permissions: LanPeerPermissions,
+}
+
+/// Native plugin settings sections seamlessly embedded inside each Settings page's `Form`.
+#[component]
+pub fn plugin_settings_sections(
+    app: erika::Client,
+    page: SettingsPage,
+    #[session] draft: PluginSettingsDraft,
+) -> impl View {
+    ui! {
+        ForEach(items: app.plugin_settings, key: key) |section| {
+            if section.page == page {
+                Section(title: section.title) {
+                    Watch(value: app.plugin_settings_saved) => draft.editing.set("")
+                    ForEach(items: section.entries, key: key) |entry| {
+                        match entry.kind {
+                            PluginSettingKind::Switch => {
+                                Switch(id: plugin_setting_switch, label: entry.label, checked: entry.checked, style: switch) => app.plugin_setting_toggle(entry.plugin_id, entry.id, entry.checked)
+                            }
+                            PluginSettingKind::Select => {
+                                Picker(id: plugin_setting_select, label: entry.label, items: entry.options, key: value, item_label: label, selected: entry.value, style: menu) => app.plugin_setting_select(entry.plugin_id, entry.id, entry.value)
+                            }
+                            PluginSettingKind::Text => {
+                                if draft.editing == entry.key {
+                                    Row(gap: 8, align: center) {
+                                        Text(content: entry.label, style: body)
+                                        Spacer
+                                        TextInput(id: plugin_setting_text, label: entry.label, label_hidden: true, value: draft.text, prompt: entry.prompt, submit: clear) => app.plugin_setting_text(entry.plugin_id, entry.id, draft.text)
+                                        Button(id: plugin_setting_text_apply, label: tr! { "zh-Hans" => "应用", "en" => "Apply" }, clears: draft.text) => app.plugin_setting_text(entry.plugin_id, entry.id, draft.text)
+                                        Button(id: plugin_setting_text_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, prominence: plain, clears: draft.text) => draft.editing.set("")
+                                    }
+                                } else {
+                                    Row(gap: 12, align: center) {
+                                        Text(content: entry.label, style: body)
+                                        Spacer
+                                        if "" != entry.value {
+                                            Text(content: entry.value, style: caption, emphasis: secondary, lines: 1)
+                                        }
+                                        Button(id: plugin_setting_text_edit, label: tr! { "zh-Hans" => "编辑", "en" => "Edit" }, prominence: plain) => draft.editing.set(entry.key)
+                                    }
+                                }
+                            }
+                            PluginSettingKind::Secret => {
+                                if draft.editing == entry.key {
+                                    Row(gap: 8, align: center) {
+                                        Text(content: entry.label, style: body)
+                                        Spacer
+                                        TextInput(id: plugin_setting_secret, label: entry.label, label_hidden: true, value: draft.text, kind: secure, prompt: entry.prompt, submit: clear) => app.plugin_setting_text(entry.plugin_id, entry.id, draft.text)
+                                        Button(id: plugin_setting_secret_apply, label: tr! { "zh-Hans" => "应用", "en" => "Apply" }, clears: draft.text) => app.plugin_setting_text(entry.plugin_id, entry.id, draft.text)
+                                        Button(id: plugin_setting_secret_cancel, label: tr! { "zh-Hans" => "取消", "en" => "Cancel" }, prominence: plain, clears: draft.text) => draft.editing.set("")
+                                    }
+                                } else {
+                                    Row(gap: 12, align: center) {
+                                        Text(content: entry.label, style: body)
+                                        Spacer
+                                        if "" != entry.value {
+                                            Text(content: tr! { "zh-Hans" => "••••••", "en" => "••••••" }, style: caption, emphasis: secondary, lines: 1)
+                                        }
+                                        Button(id: plugin_setting_secret_edit, label: tr! { "zh-Hans" => "编辑", "en" => "Edit" }, prominence: plain) => draft.editing.set(entry.key)
+                                    }
+                                }
+                            }
+                            PluginSettingKind::Action => {
+                                Row(gap: 12, align: center) {
+                                    Text(content: entry.label, style: body)
+                                    Spacer
+                                    Button(id: plugin_setting_action, label: tr! { "zh-Hans" => "运行", "en" => "Run" }) => app.plugin_setting_action(entry.plugin_id, entry.id)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Native LAN assistant interop sections and remote-page plugin sections,
+/// contributed into `Settings › LAN and Remote` via `Slot(id: settings_remote_extra)`.
+#[component]
+pub fn settings_remote_lan_peers(
+    app: erika::Client,
+    #[session] draft: LanPeersDraft,
+) -> impl View {
+    ui! {
+        if app.lan_peers.active || app.features.plugins {
+            Watch(value: app.features.plugins) => app.visit_settings_page(SettingsPage::Remote)
+            if app.lan_peers.active {
+                Watch(value: app.lan_peers.saved_revision) => draft.peer_name.set("")
+                Watch(value: app.lan_peers.saved_revision) => draft.peer_url.set("")
+                Section(title: tr! { "zh-Hans" => "局域网助手互联", "en" => "LAN Assistant Interop" }) {
+                    Switch(id: lan_peer_enabled, label: tr! { "zh-Hans" => "允许同局域网助手操作本机", "en" => "Allow LAN Assistants to Control This Device" }, checked: app.lan_peers.server_enabled, style: switch) => app.lan_peer_set_enabled(app.lan_peers.server_enabled)
+                    Switch(id: lan_peer_discoverable, label: tr! { "zh-Hans" => "自动发现", "en" => "Auto Discovery" }, checked: app.lan_peers.discoverable, style: switch) => app.lan_peer_set_discoverable(app.lan_peers.discoverable)
+                    Picker(id: lan_peer_auth_mode, label: tr! { "zh-Hans" => "访问方式", "en" => "Access Mode" }, selected: app.lan_peers.auth_mode, style: menu) => app.lan_peer_set_auth_mode(app.lan_peers.auth_mode)
+                    Row(gap: 12, align: center) {
+                        TextInput(id: lan_peer_device_name, label: tr! { "zh-Hans" => "本机名称", "en" => "Device Name" }, value: draft.device_name, prompt: app.lan_peers.device_name)
+                        Button(id: lan_peer_name_apply, label: tr! { "zh-Hans" => "应用", "en" => "Apply" }, enabled: "" != draft.device_name, clears: draft.device_name) => app.lan_peer_set_device_name(draft.device_name)
+                    }
+                    Row(gap: 12, align: center) {
+                        TextInput(id: lan_peer_port, label: tr! { "zh-Hans" => "监听端口", "en" => "Port" }, value: draft.port, prompt: tr! { "zh-Hans" => "{port}", "en" => "{port}"; port: app.lan_peers.port })
+                        Button(id: lan_peer_port_apply, label: tr! { "zh-Hans" => "应用", "en" => "Apply" }, enabled: "" != draft.port, clears: draft.port) => app.lan_peer_set_port(draft.port)
+                    }
+                    if app.lan_peers.auth_mode != LanPeerAuthMode::Open || app.lan_peers.has_token {
+                        Row(gap: 8, align: center) {
+                            Text(content: tr! { "zh-Hans" => "访问密钥", "en" => "Access Token" }, style: body)
+                            Spacer
+                            if app.lan_peers.has_token {
+                                Text(content: app.lan_peers.token_preview, style: caption, emphasis: secondary, lines: 1)
+                                Button(id: lan_peer_token_copy, label: tr! { "zh-Hans" => "复制", "en" => "Copy" }) => app.lan_peer_copy_token()
+                                Button(id: lan_peer_token_regen, label: tr! { "zh-Hans" => "重新生成", "en" => "Regenerate" }) => app.lan_peer_regenerate_token()
+                            } else {
+                                Button(id: lan_peer_token_gen, label: tr! { "zh-Hans" => "生成密钥", "en" => "Generate" }) => app.lan_peer_regenerate_token()
+                            }
+                        }
+                        Row(gap: 8, align: center) {
+                            TextInput(id: lan_peer_custom_token, label: tr! { "zh-Hans" => "自定义密钥", "en" => "Custom Token" }, label_hidden: true, value: draft.custom_token, kind: secure, prompt: tr! { "zh-Hans" => "自定义密钥", "en" => "Custom token" })
+                            Button(id: lan_peer_token_apply, label: tr! { "zh-Hans" => "应用", "en" => "Apply" }, enabled: "" != draft.custom_token, clears: draft.custom_token) => app.lan_peer_set_custom_token(draft.custom_token)
+                            if app.lan_peers.has_token && app.lan_peers.auth_mode != LanPeerAuthMode::TokenOnly {
+                                Button(id: lan_peer_token_clear, label: tr! { "zh-Hans" => "清除", "en" => "Clear" }, prominence: plain) => app.lan_peer_set_custom_token("")
+                            }
+                        }
+                    }
+                    if app.lan_peers.server_running {
+                        ForEach(items: app.lan_peers.lan_urls, key: url) |item| {
+                            Row(gap: 12, align: center) {
+                                Text(content: item.url, style: body, lines: 1)
+                                Spacer
+                                Button(id: lan_peer_url_copy, label: tr! { "zh-Hans" => "复制", "en" => "Copy" }) => app.lan_peer_copy_url(item.url)
+                            }
+                        }
+                    }
+                    if "" != app.lan_peers.error {
+                        Text(content: app.lan_peers.error, style: caption, emphasis: secondary, lines: 2)
+                    }
+                }
+                Section(title: tr! { "zh-Hans" => "局域网设备", "en" => "LAN Devices" }) {
+                    Row(gap: 12, align: center) {
+                        Text(content: tr! { "zh-Hans" => "同网段设备", "en" => "Nearby Devices" }, style: body)
+                        Spacer
+                        if app.lan_peers.scanning {
+                            Progress(label: tr! { "zh-Hans" => "扫描中", "en" => "Scanning" })
+                        }
+                        Button(id: lan_peer_scan, label: tr! { "zh-Hans" => "扫描", "en" => "Scan" }, enabled: !app.lan_peers.scanning) => app.lan_peer_scan()
+                    }
+                    if "" != app.lan_peers.status {
+                        Text(content: app.lan_peers.status, style: caption, emphasis: secondary, lines: 2)
+                    }
+                    ForEach(items: app.lan_peers.discovered, key: peer_id) |dev| {
+                        Row(gap: 12, align: center) {
+                            Column(gap: 2) {
+                                Text(content: dev.name, style: body, lines: 1)
+                                Text(content: dev.base_url, style: caption, emphasis: secondary, lines: 1)
+                            }
+                            Spacer
+                            if dev.paired {
+                                Text(content: tr! { "zh-Hans" => "已配对", "en" => "Paired" }, style: caption, emphasis: secondary)
+                            } else if !dev.requires_token {
+                                Text(content: tr! { "zh-Hans" => "可直连", "en" => "Direct" }, style: caption, emphasis: secondary)
+                            } else {
+                                Text(content: tr! { "zh-Hans" => "需密钥", "en" => "Token Required" }, style: caption, emphasis: secondary)
+                            }
+                        }
+                    }
+                    ForEach(items: app.lan_peers.peers, key: id) |peer| {
+                        Row(gap: 10, align: center) {
+                            Column(gap: 2) {
+                                Text(content: peer.name, style: body, lines: 1)
+                                Text(content: peer.base_url, style: caption, emphasis: secondary, lines: 1)
+                                if "" != peer.status_text {
+                                    Text(content: peer.status_text, style: caption, emphasis: secondary, lines: 1)
+                                }
+                            }
+                            Spacer
+                            Button(id: lan_peer_probe, label: tr! { "zh-Hans" => "测试", "en" => "Test" }) => app.lan_peer_probe(peer.id)
+                            Button(id: lan_peer_remove, label: tr! { "zh-Hans" => "移除", "en" => "Remove" }, role: destructive, prominence: plain) => app.lan_peer_remove(peer.id)
+                        }
+                    }
+                    TextInput(id: lan_peer_add_name, label: tr! { "zh-Hans" => "设备名称", "en" => "Device Name" }, value: draft.peer_name, prompt: tr! { "zh-Hans" => "客厅电脑", "en" => "Living Room PC" })
+                    TextInput(id: lan_peer_add_url, label: tr! { "zh-Hans" => "地址", "en" => "Address" }, value: draft.peer_url, prompt: tr! { "zh-Hans" => "http://192.168.1.20:19840", "en" => "http://192.168.1.20:19840" })
+                    Picker(id: lan_peer_add_permissions, label: tr! { "zh-Hans" => "权限", "en" => "Permissions" }, value: draft.peer_permissions, style: menu)
+                    TextInput(id: lan_peer_add_token, label: tr! { "zh-Hans" => "访问密钥", "en" => "Access Token" }, value: draft.peer_token, kind: secure, prompt: tr! { "zh-Hans" => "免密直连可留空", "en" => "Leave blank for direct" })
+                    Row(gap: 8, align: center) {
+                        Spacer
+                        Button(id: lan_peer_add_submit, label: tr! { "zh-Hans" => "添加并测试", "en" => "Add & Test" }, prominence: prominent, enabled: "" != draft.peer_name && "" != draft.peer_url, clears: draft.peer_token) => app.lan_peer_upsert(draft.peer_name, draft.peer_url, draft.peer_token, draft.peer_permissions)
+                    }
+                }
+            }
+            plugin_settings_sections(app: app, page: SettingsPage::Remote)
+        }
+    }
 }
 
 #[component]
@@ -1517,11 +1751,6 @@ pub fn settings_plugins(app: erika::Client, #[session] draft: PluginsDraft) -> i
         if app.plugin_info.open {
             plugin_info(app: app)
         }
-        if app.plugin_panel.has_message {
-            plugin_message(app: app)
-        } else if app.plugin_panel.open {
-            plugin_settings(app: app)
-        }
         }
     }
 }
@@ -1572,9 +1801,6 @@ pub fn plugin_card(app: erika::Client, plugin: Plugin) -> impl View {
                 } => app.open_plugin_info(plugin.id)
                 if plugin.installed {
                     Row(gap: 8, align: center) {
-                        if plugin.has_settings && plugin.enabled {
-                            Button(id: plugin_settings, label: tr! { "zh-Hans" => "设置", "en" => "Settings" }, icon: "gearshape", prominence: plain) => app.open_plugin(plugin.id)
-                        }
                         Spacer
                         Button(id: uninstall_plugin, label: tr! { "zh-Hans" => "卸载", "en" => "Uninstall" }, role: destructive, prominence: plain) => app.uninstall_plugin(plugin.id)
                     }
@@ -1624,69 +1850,6 @@ pub fn plugin_icon(plugin: Plugin) -> impl View {
     }
 }
 
-/// The open plugin's settings, from its `pluginUIEntries`: switches, text
-/// it keeps, and buttons whose answers it shows.
-#[component]
-pub fn plugin_settings(app: erika::Client, #[session] draft: PluginsDraft) -> impl View {
-    ui! {
-        Modal(width: 460, appear: pop_in, disappear: fade) {
-            Column(gap: 12, padding: 20) {
-                Text(content: tr! { "zh-Hans" => "{name} · 插件设置", "en" => "{name} · Plugin Settings"; name: app.plugin_panel.name }, style: title3, lines: 1)
-                ScrollView {
-                    Column(gap: 14) {
-                        ForEach(items: app.plugin_panel.entries, key: id) |entry| {
-                            Column(gap: 4) {
-                                match entry.kind {
-                                    PluginEntryKind::Switch => {
-                                        Row(gap: 12, align: center) {
-                                            Text(content: entry.title, style: body)
-                                            Spacer
-                                            Switch(id: plugin_entry_switch, label: entry.title, label_hidden: true, checked: entry.on, style: switch) => app.set_plugin_switch(entry.id, entry.on)
-                                        }
-                                    }
-                                    PluginEntryKind::Text => {
-                                        Row(gap: 12, align: center) {
-                                            Text(content: entry.title, style: body)
-                                            Spacer
-                                            if draft.editing != entry.id {
-                                                Button(id: plugin_entry_edit, label: tr! { "zh-Hans" => "修改", "en" => "Edit" }, prominence: plain) => draft.editing.set(entry.id)
-                                            }
-                                        }
-                                        if draft.editing == entry.id {
-                                            TextInput(id: plugin_entry_text, label: entry.title, label_hidden: true, value: draft.text, prompt: entry.hint, submit: clear) => app.set_plugin_text(entry.id, draft.text)
-                                            if "" != entry.text {
-                                                Text(content: tr! { "zh-Hans" => "现在是：{text}", "en" => "Now: {text}"; text: entry.text }, style: caption, emphasis: secondary, lines: 2)
-                                            }
-                                        } else if "" != entry.text {
-                                            Text(content: entry.text, style: caption, emphasis: secondary, lines: 2)
-                                        }
-                                    }
-                                    PluginEntryKind::Action => {
-                                        Row(gap: 12, align: center) {
-                                            Text(content: entry.title, style: body)
-                                            Spacer
-                                            Button(id: plugin_entry_action, label: tr! { "zh-Hans" => "运行", "en" => "Run" }) => app.plugin_action(entry.id)
-                                        }
-                                    }
-                                    // Colors are only in the danmaku menu.
-                                    PluginEntryKind::Color => {}
-                                }
-                                if "" != entry.description {
-                                    Text(content: entry.description, style: caption, emphasis: secondary, lines: 3)
-                                }
-                            }
-                        }
-                    }
-                }
-                Row(gap: 10, align: center) {
-                    Spacer
-                    Button(id: plugin_settings_done, label: tr! { "zh-Hans" => "完成", "en" => "Done" }, prominence: prominent, shortcut: app.keys.back) => app.close_plugin()
-                }
-            }
-        }
-    }
-}
-
 /// What a plugin answered or showed with `ui.showDialog`.
 #[component]
 pub fn plugin_message(app: erika::Client) -> impl View {
@@ -1695,7 +1858,7 @@ pub fn plugin_message(app: erika::Client) -> impl View {
             Column(gap: 12, padding: 20) {
                 Text(content: app.plugin_panel.message_title, style: title3, lines: 2)
                 ScrollView {
-                    Text(content: app.plugin_panel.message, lines: 0)
+                    Text(content: app.plugin_panel.message, lines: 0, selectable: true)
                 }
                 Row(gap: 10, align: center) {
                     Spacer

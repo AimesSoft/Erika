@@ -753,35 +753,141 @@ pub mod erika {
         pub blocks: Vec<DocBlock>,
     }
 
-    /// One item of a plugin's settings, from its `pluginUIEntries`.
+    /// One selectable option of a plugin's `selectSetting`.
     #[value]
-    pub struct PluginEntry {
-        pub id: String,
+    pub struct PluginSettingOption {
+        pub value: String,
         #[content]
-        pub title: String,
-        #[content]
-        pub description: String,
-        pub kind: PluginEntryKind,
-        pub on: bool,
-        #[content]
-        pub text: String,
-        #[content]
-        pub hint: String,
+        pub label: String,
     }
 
-    /// The settings of the plugin open, and what it said last.
+    /// The native control kind for one plugin setting injected into Settings.
+    #[value]
+    pub enum PluginSettingKind {
+        Switch,
+        Select,
+        Text,
+        Secret,
+        Action,
+    }
+
+    /// One setting entry contributed by an enabled plugin into native Settings.
+    #[value]
+    pub struct PluginSettingEntry {
+        pub plugin_id: String,
+        pub id: String,
+        /// Unique key `"{plugin_id}:{id}"`.
+        pub key: String,
+        #[content]
+        pub label: String,
+        #[content]
+        pub prompt: String,
+        pub kind: PluginSettingKind,
+        pub checked: bool,
+        #[content]
+        pub value: String,
+        pub options: Vec<PluginSettingOption>,
+    }
+
+    /// One plugin's grouped native `Section` inside a target `SettingsPage`.
+    #[value]
+    pub struct PluginSettingSection {
+        /// Unique section key `"{plugin_id}:{page:?}"`.
+        pub key: String,
+        pub plugin_id: String,
+        #[content]
+        pub title: String,
+        pub page: SettingsPage,
+        pub entries: Vec<PluginSettingEntry>,
+    }
+
+    /// Message dialog shown when a plugin action returns text or calls `ui.showDialog`.
     #[value]
     pub struct PluginPanel {
-        pub open: bool,
-        pub id: String,
-        #[content]
-        pub name: String,
-        pub entries: Vec<PluginEntry>,
         pub has_message: bool,
         #[content]
         pub message_title: String,
         #[content]
         pub message: String,
+    }
+
+    /// Inbound access policy for the native LAN assistant interop server.
+    #[value]
+    pub enum LanPeerAuthMode {
+        #[label(tr! { "zh-Hans" => "免密直连", "en" => "Direct (No Token)" })]
+        Open,
+        #[label(tr! { "zh-Hans" => "密钥验证", "en" => "Token Only" })]
+        TokenOnly,
+        #[label(tr! { "zh-Hans" => "本机确认", "en" => "Host Approval" })]
+        TokenAndApproval,
+        #[label(tr! { "zh-Hans" => "仅只读", "en" => "Read Only" })]
+        ReadOnly,
+    }
+
+    /// Permission bundle when pairing a remote LAN peer device.
+    #[value]
+    pub enum LanPeerPermissions {
+        #[label(tr! { "zh-Hans" => "对话与命令", "en" => "Ask & CLI" })]
+        Full,
+        #[label(tr! { "zh-Hans" => "仅对话", "en" => "Ask Only" })]
+        DelegateOnly,
+        #[label(tr! { "zh-Hans" => "仅命令", "en" => "CLI Only" })]
+        CliOnly,
+    }
+
+    #[value]
+    pub struct LanPeerUrl {
+        #[content]
+        pub url: String,
+    }
+
+    #[value]
+    pub struct LanDiscoveredPeer {
+        pub peer_id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub base_url: String,
+        pub requires_token: bool,
+        pub paired: bool,
+    }
+
+    #[value]
+    pub struct LanConfiguredPeer {
+        pub id: String,
+        #[content]
+        pub name: String,
+        #[content]
+        pub base_url: String,
+        pub allow_delegate: bool,
+        pub allow_cli: bool,
+        #[content]
+        pub status_text: String,
+    }
+
+    /// Native state for LAN cross-device assistant interop shown in Settings › LAN and Remote.
+    #[value]
+    pub struct LanPeersState {
+        pub active: bool,
+        pub server_enabled: bool,
+        pub server_running: bool,
+        pub discoverable: bool,
+        #[content]
+        pub device_name: String,
+        pub port: i64,
+        pub auth_mode: LanPeerAuthMode,
+        pub has_token: bool,
+        #[content]
+        pub token_preview: String,
+        pub lan_urls: Vec<LanPeerUrl>,
+        pub discovered: Vec<LanDiscoveredPeer>,
+        pub peers: Vec<LanConfiguredPeer>,
+        pub scanning: bool,
+        #[content]
+        pub status: String,
+        #[content]
+        pub error: String,
+        pub saved_revision: i64,
     }
 
     #[value]
@@ -975,6 +1081,12 @@ pub mod erika {
         },
         #[label(tr! { "zh-Hans" => "已清除自定义弹幕字体", "en" => "Custom danmaku font cleared" })]
         DanmakuFontCleared,
+        #[label(tr! { "zh-Hans" => "已复制地址", "en" => "Address copied" })]
+        LanPeerUrlCopied,
+        #[label(tr! { "zh-Hans" => "已复制访问密钥", "en" => "Access token copied" })]
+        LanPeerTokenCopied,
+        #[label(tr! { "zh-Hans" => "已重新生成访问密钥", "en" => "Access token regenerated" })]
+        LanPeerTokenRegenerated,
     }
 
     /// The line under the title of what plays.
@@ -1573,6 +1685,8 @@ pub mod erika {
         #[content]
         pub plugins_error: String,
         pub plugin_panel: PluginPanel,
+        pub plugin_settings: Vec<PluginSettingSection>,
+        pub plugin_settings_saved: i64,
         pub plugin_info: PluginInfo,
         /// A plugin turned the downloader on where Erika hides it.
         pub downloader_unlocked: bool,
@@ -1600,6 +1714,8 @@ pub mod erika {
         pub resource_search: ResourceSearchState,
         /// An inbound LAN peer assistant request waiting for user approval.
         pub peer_asking: Option<PeerAsking>,
+        /// Native settings projection for LAN cross-device assistant interop.
+        pub lan_peers: LanPeersState,
         pub accent: Accent,
         pub appearance: Appearance,
         pub app_icon: AppIcon,
@@ -1799,18 +1915,41 @@ pub mod erika {
         fn set_plugin_enabled(&mut self, id: String, enabled: bool) -> Result<(), CommandError>;
         /// Read the market again.
         fn refresh_plugins(&mut self) -> Result<(), CommandError>;
-        /// Open the settings of an installed plugin.
-        #[errors("unknown_plugin")]
-        fn open_plugin(&mut self, id: String) -> Result<(), CommandError>;
-        fn close_plugin(&mut self) -> Result<(), CommandError>;
         /// Open a plugin's page, with its `README.md`.
         #[errors("unknown_plugin")]
         fn open_plugin_info(&mut self, id: String) -> Result<(), CommandError>;
         fn close_plugin_info(&mut self) -> Result<(), CommandError>;
-        /// Press a button of the open plugin's settings.
-        fn plugin_action(&mut self, entry: String) -> Result<(), CommandError>;
-        fn set_plugin_switch(&mut self, entry: String, value: bool) -> Result<(), CommandError>;
-        fn set_plugin_text(&mut self, entry: String, value: String) -> Result<(), CommandError>;
+        /// Toggle a plugin switch injected into native Settings.
+        #[errors("unknown_plugin")]
+        fn plugin_setting_toggle(
+            &mut self,
+            plugin_id: String,
+            entry: String,
+            checked: bool,
+        ) -> Result<(), CommandError>;
+        /// Select an option of a plugin picker injected into native Settings.
+        #[errors("unknown_plugin")]
+        fn plugin_setting_select(
+            &mut self,
+            plugin_id: String,
+            entry: String,
+            value: String,
+        ) -> Result<(), CommandError>;
+        /// Save text or secret value of a plugin entry injected into native Settings.
+        #[errors("unknown_plugin")]
+        fn plugin_setting_text(
+            &mut self,
+            plugin_id: String,
+            entry: String,
+            value: String,
+        ) -> Result<(), CommandError>;
+        /// Run a plugin action button injected into native Settings.
+        #[errors("unknown_plugin")]
+        fn plugin_setting_action(
+            &mut self,
+            plugin_id: String,
+            entry: String,
+        ) -> Result<(), CommandError>;
         /// Turn a plugin's switch in the danmaku menu on or off.
         fn set_plugin_menu_switch(
             &mut self,
@@ -1884,6 +2023,26 @@ pub mod erika {
         fn peer_probe(&mut self, id: String) -> Result<String, CommandError>;
         /// Allow or deny the currently displayed inbound LAN peer request.
         fn peer_decide_inbound(&mut self, allow: bool) -> Result<(), CommandError>;
+        /// Native UI controls for LAN cross-device assistant interop.
+        fn lan_peer_set_enabled(&mut self, enabled: bool) -> Result<(), CommandError>;
+        fn lan_peer_set_discoverable(&mut self, discoverable: bool) -> Result<(), CommandError>;
+        fn lan_peer_set_auth_mode(&mut self, mode: LanPeerAuthMode) -> Result<(), CommandError>;
+        fn lan_peer_set_device_name(&mut self, name: String) -> Result<(), CommandError>;
+        fn lan_peer_set_port(&mut self, port: String) -> Result<(), CommandError>;
+        fn lan_peer_set_custom_token(&mut self, token: String) -> Result<(), CommandError>;
+        fn lan_peer_copy_url(&mut self, url: String) -> Result<(), CommandError>;
+        fn lan_peer_copy_token(&mut self) -> Result<(), CommandError>;
+        fn lan_peer_regenerate_token(&mut self) -> Result<(), CommandError>;
+        fn lan_peer_scan(&mut self) -> Result<(), CommandError>;
+        fn lan_peer_upsert(
+            &mut self,
+            name: String,
+            base_url: String,
+            token: String,
+            permissions: LanPeerPermissions,
+        ) -> Result<(), CommandError>;
+        fn lan_peer_probe(&mut self, id: String) -> Result<(), CommandError>;
+        fn lan_peer_remove(&mut self, id: String) -> Result<(), CommandError>;
         /// Start the plugins that wait; the interface's clock calls it.
         fn plugins_tick(&mut self) -> Result<(), CommandError>;
         fn show_notice(&mut self, notice: Notice) -> Result<(), CommandError>;
@@ -2450,6 +2609,41 @@ impl Default for erika::SubtitleStyleSettings {
             font_family: String::new(),
             font_file: String::new(),
             override_ass: false,
+        }
+    }
+}
+
+impl Default for erika::LanPeerAuthMode {
+    fn default() -> Self {
+        Self::Open
+    }
+}
+
+impl Default for erika::LanPeerPermissions {
+    fn default() -> Self {
+        Self::Full
+    }
+}
+
+impl Default for erika::LanPeersState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            server_enabled: true,
+            server_running: false,
+            discoverable: true,
+            device_name: String::new(),
+            port: 19840,
+            auth_mode: erika::LanPeerAuthMode::Open,
+            has_token: false,
+            token_preview: String::new(),
+            lan_urls: Vec::new(),
+            discovered: Vec::new(),
+            peers: Vec::new(),
+            scanning: false,
+            status: String::new(),
+            error: String::new(),
+            saved_revision: 0,
         }
     }
 }

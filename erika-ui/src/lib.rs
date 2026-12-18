@@ -41,7 +41,7 @@ use help::{info_dialogs, info_dialogs_props};
 mod home;
 use home::{home_page, home_page_props};
 mod settings;
-use settings::{settings, settings_props};
+use settings::{plugin_message, plugin_message_props, settings, settings_props};
 mod plugin_info;
 mod pure;
 use pure::{PureDraft, link_resolving, link_resolving_props, pure_link, pure_link_props, pure_window, pure_window_props};
@@ -880,6 +880,9 @@ pub fn main_window(
                         }
                     }
                 }
+            }
+            if app.plugin_panel.has_message {
+                plugin_message(app: app)
             }
         }
     }

@@ -48,6 +48,7 @@ pub fn remote_settings(remote: remote::Client, #[session] draft: RemoteDraft) ->
                     }
                 }
             }
+            Slot(id: settings_remote_extra)
         }
     }
 }

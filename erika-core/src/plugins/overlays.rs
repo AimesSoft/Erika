@@ -24,10 +24,13 @@ const DENSITY_SECONDS: f64 = 1.0;
 
 /// Whether a `pluginUIEntries` item goes in playback settings.
 pub(super) fn in_menu(entry: &Value) -> bool {
-    matches!(
-        text_of(entry, "placement").as_str(),
-        PLAYER_MENU | LEGACY_DANMAKU_MENU
-    )
+    let raw = text_of(entry, "placement");
+    let placement = if raw.is_empty() {
+        text_of(entry, "target")
+    } else {
+        raw
+    };
+    matches!(placement.trim(), PLAYER_MENU | LEGACY_DANMAKU_MENU)
 }
 
 /// The theme color a plugin names: `accent`, `red`, `orange` or `green`.

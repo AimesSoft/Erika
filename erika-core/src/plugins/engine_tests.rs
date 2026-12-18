@@ -97,33 +97,35 @@ fn a_nipaplay_plugin_runs_as_it_did_there() {
         "pluginOnInitialize ran with its storage"
     );
 
-    // Its settings: a button, a switch and a text field.
-    engine.open_plugin_command("test.echo".into()).unwrap();
-    let kinds: Vec<_> = engine
+    // Its settings are seamlessly injected into Settings › Danmaku (category fallback).
+    let section = engine
         .state
-        .plugin_panel
-        .entries
+        .plugin_settings
         .iter()
-        .map(|e| e.kind.clone())
-        .collect();
+        .find(|s| s.plugin_id == "test.echo")
+        .expect("test.echo section should be injected into plugin_settings");
+    assert_eq!(section.page, SettingsPage::Danmaku);
+    let kinds: Vec<_> = section.entries.iter().map(|e| e.kind.clone()).collect();
     assert_eq!(
         kinds,
         [
-            PluginEntryKind::Action,
-            PluginEntryKind::Switch,
-            PluginEntryKind::Text
+            PluginSettingKind::Action,
+            PluginSettingKind::Switch,
+            PluginSettingKind::Text
         ]
     );
-    assert_eq!(engine.state.plugin_panel.entries[2].text, "世界");
-    assert_eq!(engine.state.plugin_panel.entries[2].hint, "谁");
+    assert_eq!(section.entries[2].value, "世界");
+    assert_eq!(section.entries[2].prompt, "谁");
 
     engine
-        .set_plugin_text_command("name".into(), "Erika".into())
+        .plugin_setting_text_command("test.echo".into(), "name".into(), "Erika".into())
         .unwrap();
     engine
-        .set_plugin_switch_command("loud".into(), true)
+        .plugin_setting_toggle_command("test.echo".into(), "loud".into(), true)
         .unwrap();
-    engine.plugin_action_command("hello".into()).unwrap();
+    engine
+        .plugin_setting_action_command("test.echo".into(), "hello".into())
+        .unwrap();
     settle(&mut engine, |engine| engine.state.plugin_panel.has_message);
     assert_eq!(engine.state.plugin_panel.message_title, "你好");
     assert_eq!(engine.state.plugin_panel.message, "你好，Erika！！");
@@ -137,14 +139,146 @@ fn a_nipaplay_plugin_runs_as_it_did_there() {
         Some(Notice::PluginSays { name, message }) if name == "回声" && message == "开始了"
     ));
 
-    // Turned off, it stops; uninstalled, its folder goes.
+    // Turned off, it stops and disappears from native settings; uninstalled, its folder goes.
     engine
         .set_plugin_enabled_command("test.echo".into(), false)
         .unwrap();
+    assert!(
+        engine
+            .state
+            .plugin_settings
+            .iter()
+            .all(|s| s.plugin_id != "test.echo")
+    );
     assert!(!engine.plugins.block_words().contains(&"剧透".to_string()));
     engine.uninstall_plugin_command("test.echo".into()).unwrap();
     assert!(!folder.join("test.echo").exists());
     assert!(row(&engine, "test.echo").is_none());
+}
+
+#[test]
+fn plugin_settings_inject_all_kinds_and_route_by_placement() {
+    let folder = folder();
+    let plugin_dir = folder.join("src-native-settings");
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("pack.json"),
+        serde_json::to_vec(&json!({
+            "id": "test.native_settings",
+            "name": "原生设置测试",
+            "version": "1.0.0",
+            "category": "tools",
+            "permissions": ["ui.dialog"],
+            "main": "main.js"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("main.js"),
+        r#"
+var pluginUIEntries = [
+  { id: 'menu_only', title: '播放器内开关', placement: 'playerMenu', enabled: true },
+  { id: 'auto_dl', title: '自动抓取', placement: 'settings.downloads', enabled: false },
+  { id: 'quality', title: '默认画质', target: 'settings.downloads', selectSetting: { default: '1080p', options: [{ value: '720p', label: '720P' }, { value: '1080p', label: '1080P' }] } },
+  { id: 'token', title: '接口密钥', placement: 'settings.remote', textSetting: { hintText: '输入密钥', secret: true } },
+  { id: 'ping', title: '测试连通' },
+];
+function pluginHandleUIAction(id) {
+  if (id === 'ping') {
+    return {
+      type: 'text',
+      title: '结果',
+      content: settings.getText('quality') + ':' + settings.getText('token') + ':' + settings.getSwitch('auto_dl'),
+    };
+  }
+  return null;
+}
+"#,
+    )
+    .unwrap();
+
+    let mut engine = ErikaEngine::default();
+    engine.plugins_wake();
+    engine
+        .import_plugin_command(MediaSource::file(&plugin_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        row(e, "test.native_settings").is_some_and(|p| p.loaded)
+    });
+
+    // playerMenu entry must stay out of native settings sections.
+    assert!(
+        engine
+            .state
+            .plugin_settings
+            .iter()
+            .flat_map(|s| s.entries.iter())
+            .all(|e| e.id != "menu_only")
+    );
+
+    let dl = engine
+        .state
+        .plugin_settings
+        .iter()
+        .find(|s| s.plugin_id == "test.native_settings" && s.page == SettingsPage::Downloads)
+        .expect("downloads section missing");
+    assert_eq!(dl.entries.len(), 2);
+    assert_eq!(dl.entries[0].kind, PluginSettingKind::Switch);
+    assert!(!dl.entries[0].checked);
+    assert_eq!(dl.entries[1].kind, PluginSettingKind::Select);
+    assert_eq!(dl.entries[1].value, "1080p");
+    assert_eq!(dl.entries[1].options.len(), 2);
+
+    let remote = engine
+        .state
+        .plugin_settings
+        .iter()
+        .find(|s| s.plugin_id == "test.native_settings" && s.page == SettingsPage::Remote)
+        .expect("remote section missing");
+    assert_eq!(remote.entries.len(), 1);
+    assert_eq!(remote.entries[0].kind, PluginSettingKind::Secret);
+    assert_eq!(remote.entries[0].prompt, "输入密钥");
+
+    // Category fallback: Tools -> General.
+    let general = engine
+        .state
+        .plugin_settings
+        .iter()
+        .find(|s| s.plugin_id == "test.native_settings" && s.page == SettingsPage::General)
+        .expect("general fallback section missing");
+    assert_eq!(general.entries.len(), 1);
+    assert_eq!(general.entries[0].kind, PluginSettingKind::Action);
+
+    // Mutate all setting kinds and trigger Action.
+    engine
+        .plugin_setting_toggle_command("test.native_settings".into(), "auto_dl".into(), true)
+        .unwrap();
+    engine
+        .plugin_setting_select_command(
+            "test.native_settings".into(),
+            "quality".into(),
+            "720p".into(),
+        )
+        .unwrap();
+    engine
+        .plugin_setting_text_command(
+            "test.native_settings".into(),
+            "token".into(),
+            "s3cr3t".into(),
+        )
+        .unwrap();
+    engine
+        .plugin_setting_action_command("test.native_settings".into(), "ping".into())
+        .unwrap();
+    settle(&mut engine, |e| e.state.plugin_panel.has_message);
+    assert_eq!(engine.state.plugin_panel.message, "720p:s3cr3t:true");
+
+    engine
+        .uninstall_plugin_command("test.native_settings".into())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&plugin_dir);
 }
 
 /// Every plugin of NipaPlay's real market installs and loads. It reads the
@@ -909,9 +1043,16 @@ function pluginDownloadSuggestions(torrent) {{
     );
     assert!(row(&engine, "test.lazy_playback").unwrap().has_settings);
 
-    // 4. Opening a plugin's settings panel lazily boots ONLY that plugin.
+    // 4. Native settings stay projected from cache after recycle, and editing a setting lazily boots ONLY that plugin.
+    assert!(
+        engine
+            .state
+            .plugin_settings
+            .iter()
+            .any(|s| s.plugin_id == "test.lazy_playback" && s.page == SettingsPage::Danmaku)
+    );
     engine
-        .open_plugin_command("test.lazy_playback".into())
+        .plugin_setting_text_command("test.lazy_playback".into(), "offset".into(), "1.5".into())
         .unwrap();
     settle(&mut engine, |e| {
         e.plugins
@@ -919,7 +1060,7 @@ function pluginDownloadSuggestions(torrent) {{
             .is_some_and(|p| p.loaded)
     });
     assert_eq!(engine.plugins.runtimes.len(), 1);
-    engine.close_plugin_command().unwrap();
+    assert!(engine.plugins.runtimes.contains_key("test.lazy_playback"));
 
     // 5. Download folder suggestion lazily boots ONLY the download plugin.
     engine.suggest_download_folders("Frieren - 01.mkv");

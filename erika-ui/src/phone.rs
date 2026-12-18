@@ -680,6 +680,7 @@ pub fn phone_settings(
                     } else if section == PhoneSettings::Appearance {
                         // Appearance pushes 「应用图标」, as GitHub does.
                         Form(title: tr! { "zh-Hans" => "外观", "en" => "Appearance" }, variant: settings_form, appear: settings_page_in) {
+                            Watch(value: app.features.plugins) => app.visit_settings_page(SettingsPage::Appearance)
                             appearance_accent(app: app)
                             appearance_mode(app: app)
                             Section {
@@ -687,6 +688,7 @@ pub fn phone_settings(
                                     Text(content: tr! { "zh-Hans" => "应用图标", "en" => "App Icon" }, font_size: 17, line_height: 22)
                                 }
                             }
+                            plugin_settings_sections(app: app, page: SettingsPage::Appearance)
                         }
                     } else {
                         phone_settings_section(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, section: section)
@@ -737,7 +739,7 @@ pub fn phone_settings_section(
             #[cfg(feature = "bern-module-remote")]
             PhoneSettings::Remote => { Slot(id: settings_remote) }
             #[cfg(feature = "bern-module-downloads")]
-            PhoneSettings::Downloads => { settings_module_placeholder(app: app) }
+            PhoneSettings::Downloads => { settings_downloads(app: app) }
             #[cfg(feature = "bern-module-enhance")]
             PhoneSettings::Enhance => { settings_enhance(app: app) }
             PhoneSettings::Optional => { settings_optional(app: app) }

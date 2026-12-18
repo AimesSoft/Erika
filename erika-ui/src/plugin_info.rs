@@ -48,9 +48,6 @@ pub fn plugin_info(app: erika::Client) -> impl View {
                 Row(gap: 10, align: center) {
                     if let Some(plugin) = app.plugin_info.plugin {
                         if plugin.installed {
-                            if plugin.has_settings && plugin.enabled {
-                                Button(id: plugin_info_settings, label: tr! { "zh-Hans" => "设置", "en" => "Settings" }, icon: "gearshape", prominence: plain) => app.open_plugin(plugin.id)
-                            }
                             Button(id: plugin_info_uninstall, label: tr! { "zh-Hans" => "卸载", "en" => "Uninstall" }, role: destructive, prominence: plain) => app.uninstall_plugin(plugin.id)
                         }
                         if "" != plugin.github {

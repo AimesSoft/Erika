@@ -192,3 +192,5 @@ page_header = ["phone_header"]
 phone_header_settings = ["phone_settings_button"]
 # The title over the plugins page on the phone, which has no form to title.
 scroll_header = ["phone_scroll_header"]
+# Native LAN assistant interop and remote-page plugin sections appended to Settings › LAN and Remote.
+settings_remote_extra = ["settings_remote_lan_peers"]

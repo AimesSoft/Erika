@@ -221,6 +221,8 @@ impl Default for ErikaEngine {
             plugins_loading: false,
             plugins_error: String::new(),
             plugin_panel: plugins::closed_panel(),
+            plugin_settings: Vec::new(),
+            plugin_settings_saved: 0,
             plugin_info: plugins::closed_info(),
             downloader_unlocked: false,
             downloads_hidden: settings::downloader_hidden(),
@@ -237,6 +239,7 @@ impl Default for ErikaEngine {
             resource_search_sources: Vec::new(),
             resource_search: plugins::closed_resource_search(),
             peer_asking: None,
+            lan_peers: LanPeersState::default(),
 
             accent: Accent::Crimson,
             appearance: Appearance::System,
@@ -710,26 +713,42 @@ impl erika::Commands for ErikaEngine {
     fn refresh_plugins(&mut self) -> Result<(), CommandError> {
         self.refresh_plugins_command()
     }
-    fn open_plugin(&mut self, id: String) -> Result<(), CommandError> {
-        self.open_plugin_command(id)
-    }
-    fn close_plugin(&mut self) -> Result<(), CommandError> {
-        self.close_plugin_command()
-    }
     fn open_plugin_info(&mut self, id: String) -> Result<(), CommandError> {
         self.open_plugin_info_command(id)
     }
     fn close_plugin_info(&mut self) -> Result<(), CommandError> {
         self.close_plugin_info_command()
     }
-    fn plugin_action(&mut self, entry: String) -> Result<(), CommandError> {
-        self.plugin_action_command(entry)
+    fn plugin_setting_toggle(
+        &mut self,
+        plugin_id: String,
+        entry: String,
+        checked: bool,
+    ) -> Result<(), CommandError> {
+        self.plugin_setting_toggle_command(plugin_id, entry, checked)
     }
-    fn set_plugin_switch(&mut self, entry: String, value: bool) -> Result<(), CommandError> {
-        self.set_plugin_switch_command(entry, value)
+    fn plugin_setting_select(
+        &mut self,
+        plugin_id: String,
+        entry: String,
+        value: String,
+    ) -> Result<(), CommandError> {
+        self.plugin_setting_select_command(plugin_id, entry, value)
     }
-    fn set_plugin_text(&mut self, entry: String, value: String) -> Result<(), CommandError> {
-        self.set_plugin_text_command(entry, value)
+    fn plugin_setting_text(
+        &mut self,
+        plugin_id: String,
+        entry: String,
+        value: String,
+    ) -> Result<(), CommandError> {
+        self.plugin_setting_text_command(plugin_id, entry, value)
+    }
+    fn plugin_setting_action(
+        &mut self,
+        plugin_id: String,
+        entry: String,
+    ) -> Result<(), CommandError> {
+        self.plugin_setting_action_command(plugin_id, entry)
     }
     fn set_plugin_menu_switch(
         &mut self,
@@ -829,6 +848,51 @@ impl erika::Commands for ErikaEngine {
     }
     fn peer_decide_inbound(&mut self, allow: bool) -> Result<(), CommandError> {
         self.peer_decide_inbound_command(allow)
+    }
+    fn lan_peer_set_enabled(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.lan_peer_set_enabled_command(enabled)
+    }
+    fn lan_peer_set_discoverable(&mut self, discoverable: bool) -> Result<(), CommandError> {
+        self.lan_peer_set_discoverable_command(discoverable)
+    }
+    fn lan_peer_set_auth_mode(&mut self, mode: LanPeerAuthMode) -> Result<(), CommandError> {
+        self.lan_peer_set_auth_mode_command(mode)
+    }
+    fn lan_peer_set_device_name(&mut self, name: String) -> Result<(), CommandError> {
+        self.lan_peer_set_device_name_command(name)
+    }
+    fn lan_peer_set_port(&mut self, port: String) -> Result<(), CommandError> {
+        self.lan_peer_set_port_command(port)
+    }
+    fn lan_peer_set_custom_token(&mut self, token: String) -> Result<(), CommandError> {
+        self.lan_peer_set_custom_token_command(token)
+    }
+    fn lan_peer_copy_url(&mut self, url: String) -> Result<(), CommandError> {
+        self.lan_peer_copy_url_command(url)
+    }
+    fn lan_peer_copy_token(&mut self) -> Result<(), CommandError> {
+        self.lan_peer_copy_token_command()
+    }
+    fn lan_peer_regenerate_token(&mut self) -> Result<(), CommandError> {
+        self.lan_peer_regenerate_token_command()
+    }
+    fn lan_peer_scan(&mut self) -> Result<(), CommandError> {
+        self.lan_peer_scan_command()
+    }
+    fn lan_peer_upsert(
+        &mut self,
+        name: String,
+        base_url: String,
+        token: String,
+        permissions: LanPeerPermissions,
+    ) -> Result<(), CommandError> {
+        self.lan_peer_upsert_command(name, base_url, token, permissions)
+    }
+    fn lan_peer_probe(&mut self, id: String) -> Result<(), CommandError> {
+        self.lan_peer_probe_command(id)
+    }
+    fn lan_peer_remove(&mut self, id: String) -> Result<(), CommandError> {
+        self.lan_peer_remove_command(id)
     }
     fn plugins_tick(&mut self) -> Result<(), CommandError> {
         self.plugins_wake();
@@ -1902,8 +1966,11 @@ impl erika::Commands for ErikaEngine {
             SettingsPage::Plugins => self.ensure_plugins_market(),
             SettingsPage::Enhance => self.ensure_enhancements_probed(),
             SettingsPage::Player => self.refresh_gpu_adapters(),
+            #[cfg(feature = "bern-agent")]
+            SettingsPage::Remote => self.sync_lan_peers_state(),
             _ => {}
         }
+        self.ensure_settings_plugins_for(page);
         Ok(())
     }
     fn open_url(&mut self, url: String) -> Result<(), CommandError> {

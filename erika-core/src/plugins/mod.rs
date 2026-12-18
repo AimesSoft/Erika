@@ -146,7 +146,9 @@ fn scan_static_hints(pack: &Pack, dir: &std::path::Path) -> StaticHints {
     let has_resolve_url = pack.has("url.resolve") || text.contains("pluginResolveUrl");
     let has_settings_ui = text.contains("pluginUIEntries")
         && ((!text.contains("playerMenu") && !text.contains("danmakuMenu"))
-            || text.contains("textSetting"));
+            || text.contains("textSetting")
+            || text.contains("selectSetting")
+            || text.contains("settings."));
     StaticHints {
         fingerprint,
         watched_button,
@@ -579,8 +581,6 @@ pub(crate) struct Plugins {
     opening_profiled_revision: u64,
     /// What `danmaku.addFilter` added.
     filters: Vec<String>,
-    /// The plugin whose settings are open.
-    open: Option<String>,
     /// What handlers' promises answer, by their tags.
     later: HashMap<u64, Purpose>,
     /// What each running plugin added to the controls.
@@ -636,7 +636,6 @@ impl Default for Plugins {
             pending_suggest: None,
             opening_profiled_revision: 0,
             filters: Vec::new(),
-            open: None,
             later: HashMap::new(),
             extensions: HashMap::new(),
             next_tag: 1,
@@ -1106,10 +1105,6 @@ mod market_readme_tests {
 
 pub(crate) fn closed_panel() -> PluginPanel {
     PluginPanel {
-        open: false,
-        id: String::new(),
-        name: String::new(),
-        entries: Vec::new(),
         has_message: false,
         message_title: String::new(),
         message: String::new(),
@@ -1435,10 +1430,17 @@ impl ErikaEngine {
             return;
         }
         if plugin.pack.main.is_empty() {
+            let is_peer_plugin = plugin.pack.has("agent.peers");
             if let Some(plugin) = self.plugins.find_mut(id) {
                 plugin.loaded = true;
                 plugin.error.clear();
             }
+            #[cfg(feature = "bern-agent")]
+            if is_peer_plugin {
+                let _ = self.peer_set_enabled_command(true);
+            }
+            #[cfg(not(feature = "bern-agent"))]
+            let _ = is_peer_plugin;
             return;
         }
         let version = plugin.pack.version.clone();
@@ -1469,7 +1471,6 @@ impl ErikaEngine {
         let should_boot = self.plugins.find(id).is_some_and(|p| {
             p.is_eager_host(has_valid_cache)
                 || (self.state.video && p.is_playback_plugin())
-                || self.plugins.open.as_deref() == Some(id)
         });
         if should_boot
             && !self.plugins.runtimes.contains_key(id)
@@ -1537,7 +1538,6 @@ impl ErikaEngine {
             .iter()
             .filter(|id| {
                 self.plugins.find(id).is_some_and(|p| p.is_playback_only())
-                    && self.plugins.open.as_deref() != Some(id.as_str())
                     && !self.plugins.pending_actions.iter().any(|(pid, _)| pid == *id)
             })
             .cloned()
@@ -1555,7 +1555,6 @@ impl ErikaEngine {
                 let id = plugin.pack.id.as_str();
                 plugin.is_playback_only()
                     && self.plugins.runtimes.contains_key(id)
-                    && self.plugins.open.as_deref() != Some(id)
                     && !self.process_running(id)
                     && !self.plugins.tool_calls.values().any(|t| t.plugin_id == id)
                     && !self
@@ -1696,10 +1695,17 @@ impl ErikaEngine {
                 continue;
             }
             if plugin.pack.main.is_empty() {
+                let is_peer_plugin = plugin.pack.has("agent.peers");
                 if let Some(plugin) = self.plugins.find_mut(&id) {
                     plugin.loaded = true;
                     plugin.error.clear();
                 }
+                #[cfg(feature = "bern-agent")]
+                if is_peer_plugin {
+                    let _ = self.peer_set_enabled_command(true);
+                }
+                #[cfg(not(feature = "bern-agent"))]
+                let _ = is_peer_plugin;
                 self.refresh_enhancements();
                 self.apply_enhancement();
                 self.apply_filter();
@@ -1794,7 +1800,9 @@ impl ErikaEngine {
             let any_peer_plugin_running = self.plugins.installed.iter().any(|plugin| {
                 plugin.pack.id != id
                     && plugin.pack.has("agent.peers")
-                    && self.plugins.runtimes.contains_key(&plugin.pack.id)
+                    && self.plugins.enabled(&plugin.pack.id)
+                    && (self.plugins.runtimes.contains_key(&plugin.pack.id)
+                        || (plugin.pack.main.is_empty() && plugin.loaded))
             });
             if !any_peer_plugin_running {
                 let _ = self.peer_set_enabled_command(false);
@@ -2046,6 +2054,10 @@ impl ErikaEngine {
         }
         if entries_changed {
             self.show_plugin_menu();
+            self.show_plugin_settings();
+            if purpose != Purpose::Load && error.is_none() {
+                self.update_plugin_cache(id);
+            }
         }
         if let Purpose::Action(_) = purpose
             && error.is_none()
@@ -2803,7 +2815,7 @@ impl ErikaEngine {
         self.state.plugins_loading = self.plugins.loading;
         self.state.plugins_starting = !self.plugins.waiting.is_empty();
         self.state.plugins_error = self.plugins.error.clone();
-        self.show_plugin_panel();
+        self.show_plugin_settings();
     }
 
     fn plugin_row(
@@ -2889,72 +2901,229 @@ impl ErikaEngine {
         }
     }
 
-    /// The settings of the plugin open, from its `pluginUIEntries`: a
-    /// switch where an entry has `enabled`, a text field where it has
-    /// `textSetting`, a button otherwise.
-    fn show_plugin_panel(&mut self) {
-        let Some(id) = self.plugins.open.clone() else {
-            self.state.plugin_panel.open = false;
+    /// Lazily boot enabled dormant plugins that declare settings UI entries
+    /// and do not yet have cached `pluginUIEntries` when the user visits a
+    /// native settings page.
+    pub(crate) fn ensure_settings_plugins_for(&mut self, page: SettingsPage) {
+        if !self.state.features.plugins || page == SettingsPage::Plugins {
             return;
-        };
-        let Some(plugin) = self.plugins.find(&id) else {
-            self.plugins.open = None;
-            self.state.plugin_panel.open = false;
-            return;
-        };
-        let saved_text = self.plugins.saved.text.get(&id);
-        let saved_switch = self.plugins.saved.switches.get(&id);
-        let entries = plugin
-            .entries
+        }
+        let ids: Vec<String> = self
+            .plugins
+            .installed
             .iter()
-            .filter(|entry| !overlays::in_menu(entry))
-            .filter_map(|entry| {
-                let entry_id = text_of(entry, "id");
-                let title = text_of(entry, "title");
-                if entry_id.is_empty() || title.is_empty() || entry.get("colorSetting").is_some() {
-                    return None;
-                }
-                let (kind, on, text, hint) = if let Some(enabled) = entry.get("enabled") {
-                    let on = saved_switch
-                        .and_then(|values| values.get(&entry_id).copied())
-                        .unwrap_or(enabled.as_bool().unwrap_or(false));
-                    (PluginEntryKind::Switch, on, String::new(), String::new())
-                } else if let Some(setting) = entry.get("textSetting") {
-                    let text = saved_text
-                        .and_then(|values| values.get(&entry_id).cloned())
-                        .unwrap_or_else(|| text_of(setting, "default"));
-                    (
-                        PluginEntryKind::Text,
-                        false,
-                        text,
-                        text_of(setting, "hintText"),
-                    )
-                } else {
-                    (PluginEntryKind::Action, false, String::new(), String::new())
-                };
-                Some(PluginEntry {
-                    id: entry_id,
-                    title,
-                    description: text_of(entry, "description"),
-                    kind,
-                    on,
-                    text,
-                    hint,
-                })
+            .filter(|plugin| {
+                self.plugins.enabled(&plugin.pack.id)
+                    && plugin.pack.unsupported().is_empty()
+                    && !plugin.pack.main.is_empty()
+                    && plugin.entries.is_empty()
+                    && !plugin.loaded
+                    && plugin.hints.has_settings_ui
+                    && !self.plugins.runtimes.contains_key(&plugin.pack.id)
+                    && !self.plugins.starting_runtimes.contains(&plugin.pack.id)
+                    && !self.plugins.waiting.iter().any(|w| w == &plugin.pack.id)
             })
+            .map(|plugin| plugin.pack.id.clone())
             .collect();
-        let panel = &mut self.state.plugin_panel;
-        panel.open = true;
-        panel.id = id;
-        panel.name = plugin.pack.name.clone();
-        panel.entries = entries;
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.plugins.waiting.push(id);
+        }
+        self.pump_plugin_starts();
     }
 
-    fn open_plugin_id(&self) -> Result<String, CommandError> {
-        self.plugins
-            .open
-            .clone()
-            .ok_or_else(|| CommandError::new("unknown_plugin", "没有打开的插件设置"))
+    /// Map a `pluginUIEntries` item to its target native `SettingsPage`,
+    /// falling back to the plugin's category for legacy / third-party scripts
+    /// that omit `placement` / `target`.
+    fn settings_page_for(entry: &Value, category: &PluginCategory) -> SettingsPage {
+        let raw = text_of(entry, "placement");
+        let placement = if raw.trim().is_empty() {
+            text_of(entry, "target")
+        } else {
+            raw
+        };
+        match placement.trim().to_ascii_lowercase().as_str() {
+            "settings.general" => SettingsPage::General,
+            "settings.appearance" => SettingsPage::Appearance,
+            "settings.player" => SettingsPage::Player,
+            "settings.danmaku" => SettingsPage::Danmaku,
+            "settings.library" => SettingsPage::Library,
+            "settings.downloads" => SettingsPage::Downloads,
+            "settings.remote" => SettingsPage::Remote,
+            "settings.enhance" => SettingsPage::Enhance,
+            _ => match category {
+                PluginCategory::Danmaku => SettingsPage::Danmaku,
+                PluginCategory::Appearance => SettingsPage::Appearance,
+                PluginCategory::Picture => SettingsPage::Enhance,
+                PluginCategory::Tools | PluginCategory::All => SettingsPage::General,
+            },
+        }
+    }
+
+    /// Project every enabled plugin's non-player-menu `pluginUIEntries` into
+    /// native `SettingsPage` sections (`state.plugin_settings`).
+    pub(crate) fn show_plugin_settings(&mut self) {
+        if !self.state.features.plugins {
+            if !self.state.plugin_settings.is_empty() {
+                self.state.plugin_settings.clear();
+            }
+            return;
+        }
+        let mut sections: Vec<(i64, String, PluginSettingSection)> = Vec::new();
+        for plugin in &self.plugins.installed {
+            let id = &plugin.pack.id;
+            if !self.plugins.enabled(id) || !plugin.pack.unsupported().is_empty() {
+                continue;
+            }
+            let saved_text = self.plugins.saved.text.get(id);
+            let saved_switch = self.plugins.saved.switches.get(id);
+            let mut by_page: Vec<(SettingsPage, Vec<PluginSettingEntry>)> = Vec::new();
+            for entry in plugin.entries.iter().filter(|entry| !overlays::in_menu(entry)) {
+                let entry_id = text_of(entry, "id");
+                let raw_title = text_of(entry, "title");
+                let label = if raw_title.trim().is_empty() {
+                    text_of(entry, "label")
+                } else {
+                    raw_title
+                };
+                if entry_id.is_empty()
+                    || label.is_empty()
+                    || entry.get("colorSetting").is_some()
+                {
+                    continue;
+                }
+                let (kind, checked, value, prompt, options) =
+                    if let Some(setting) = entry.get("selectSetting").filter(|v| v.is_object()) {
+                        let options: Vec<PluginSettingOption> = setting
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .map(|list| {
+                                list.iter()
+                                    .filter_map(|item| {
+                                        let opt_val = text_of(item, "value");
+                                        if opt_val.is_empty() {
+                                            return None;
+                                        }
+                                        let opt_label = text_of(item, "label");
+                                        Some(PluginSettingOption {
+                                            label: if opt_label.is_empty() {
+                                                opt_val.clone()
+                                            } else {
+                                                opt_label
+                                            },
+                                            value: opt_val,
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let fallback = {
+                            let def = text_of(setting, "default");
+                            if !def.is_empty() {
+                                def
+                            } else {
+                                options.first().map(|o| o.value.clone()).unwrap_or_default()
+                            }
+                        };
+                        let current = saved_text
+                            .and_then(|values| values.get(&entry_id).cloned())
+                            .unwrap_or(fallback);
+                        (PluginSettingKind::Select, false, current, String::new(), options)
+                    } else if let Some(setting) = entry.get("textSetting").filter(|v| v.is_object())
+                    {
+                        let secret = setting
+                            .get("secret")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let current = saved_text
+                            .and_then(|values| values.get(&entry_id).cloned())
+                            .unwrap_or_else(|| text_of(setting, "default"));
+                        let raw_hint = text_of(setting, "hintText");
+                        let prompt = if raw_hint.is_empty() {
+                            text_of(setting, "placeholder")
+                        } else {
+                            raw_hint
+                        };
+                        let kind = if secret {
+                            PluginSettingKind::Secret
+                        } else {
+                            PluginSettingKind::Text
+                        };
+                        (kind, false, current, prompt, Vec::new())
+                    } else if let Some(enabled) = entry.get("enabled").filter(|v| v.is_boolean()) {
+                        let checked = saved_switch
+                            .and_then(|values| values.get(&entry_id).copied())
+                            .unwrap_or_else(|| enabled.as_bool().unwrap_or(false));
+                        (
+                            PluginSettingKind::Switch,
+                            checked,
+                            String::new(),
+                            String::new(),
+                            Vec::new(),
+                        )
+                    } else {
+                        (
+                            PluginSettingKind::Action,
+                            false,
+                            String::new(),
+                            String::new(),
+                            Vec::new(),
+                        )
+                    };
+                let page = Self::settings_page_for(entry, &plugin.pack.category);
+                let item = PluginSettingEntry {
+                    plugin_id: id.clone(),
+                    id: entry_id.clone(),
+                    key: format!("{id}:{entry_id}"),
+                    label,
+                    prompt,
+                    kind,
+                    checked,
+                    value,
+                    options,
+                };
+                if let Some((_, list)) = by_page.iter_mut().find(|(p, _)| *p == page) {
+                    list.push(item);
+                } else {
+                    by_page.push((page, vec![item]));
+                }
+            }
+            for (page, entries) in by_page {
+                if entries.is_empty() {
+                    continue;
+                }
+                let section = PluginSettingSection {
+                    key: format!("{id}:{page:?}"),
+                    plugin_id: id.clone(),
+                    title: plugin.pack.name.clone(),
+                    page,
+                    entries,
+                };
+                sections.push((plugin.pack.priority, plugin.pack.name.clone(), section));
+            }
+        }
+        sections.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.plugin_id.cmp(&b.2.plugin_id))
+        });
+        let next: Vec<PluginSettingSection> = sections.into_iter().map(|(_, _, s)| s).collect();
+        if self.state.plugin_settings != next {
+            self.state.plugin_settings = next;
+        }
+    }
+
+    fn require_plugin_installed(&self, plugin_id: &str) -> Result<(), CommandError> {
+        if self.plugins.find(plugin_id).is_some() {
+            Ok(())
+        } else {
+            Err(CommandError::new(
+                "unknown_plugin",
+                format!("没有安装插件 {plugin_id}"),
+            ))
+        }
     }
 
     fn invoke_action(&mut self, id: &str, entry: &str) {
@@ -3124,9 +3293,6 @@ impl ErikaEngine {
         if self.plugins.cache.remove(&id).is_some() {
             save_plugin_cache(&self.db, &self.plugins.cache);
         }
-        if self.plugins.open.as_deref() == Some(id.as_str()) {
-            self.plugins.open = None;
-        }
         self.rerun_plugin_danmaku();
         self.refresh_enhancements();
         self.apply_enhancement();
@@ -3177,71 +3343,71 @@ impl ErikaEngine {
         Ok(())
     }
 
-    pub(crate) fn open_plugin_command(&mut self, id: String) -> Result<(), CommandError> {
-        if self.plugins.find(&id).is_none() {
-            return Err(CommandError::new(
-                "unknown_plugin",
-                format!("没有安装插件 {id}"),
-            ));
-        }
-        self.plugins.open = Some(id.clone());
-        self.state.plugin_panel.has_message = false;
-        if self.state.features.plugins
-            && self.plugins.enabled(&id)
-            && !self.plugins.runtimes.contains_key(&id)
-        {
-            self.start_runtime(&id);
-        }
-        self.show_plugins();
-        Ok(())
-    }
-
-    pub(crate) fn close_plugin_command(&mut self) -> Result<(), CommandError> {
-        self.plugins.open = None;
-        self.state.plugin_panel.open = false;
-        self.state.plugin_panel.has_message = false;
-        Ok(())
-    }
-
-    pub(crate) fn plugin_action_command(&mut self, entry: String) -> Result<(), CommandError> {
-        let id = self.open_plugin_id()?;
-        self.invoke_action(&id, &entry);
-        Ok(())
-    }
-
-    pub(crate) fn set_plugin_switch_command(
+    pub(crate) fn plugin_setting_toggle_command(
         &mut self,
+        plugin_id: String,
         entry: String,
-        value: bool,
+        checked: bool,
     ) -> Result<(), CommandError> {
-        let id = self.open_plugin_id()?;
+        self.require_plugin_installed(&plugin_id)?;
         self.plugins
             .saved
             .switches
-            .entry(id.clone())
+            .entry(plugin_id.clone())
             .or_default()
-            .insert(entry.clone(), value);
+            .insert(entry.clone(), checked);
         self.plugins.saved.save(&self.db);
-        // NipaPlay calls the action for a switch, and reads the lists anew.
-        self.invoke_action(&id, &entry);
-        self.show_plugins();
+        self.show_plugin_settings();
+        self.invoke_action(&plugin_id, &entry);
         Ok(())
     }
 
-    pub(crate) fn set_plugin_text_command(
+    pub(crate) fn plugin_setting_select_command(
         &mut self,
+        plugin_id: String,
         entry: String,
         value: String,
     ) -> Result<(), CommandError> {
-        let id = self.open_plugin_id()?;
+        self.require_plugin_installed(&plugin_id)?;
         self.plugins
             .saved
             .text
-            .entry(id)
+            .entry(plugin_id.clone())
             .or_default()
-            .insert(entry, value);
+            .insert(entry.clone(), value);
         self.plugins.saved.save(&self.db);
-        self.show_plugins();
+        self.show_plugin_settings();
+        self.invoke_action(&plugin_id, &entry);
+        Ok(())
+    }
+
+    pub(crate) fn plugin_setting_text_command(
+        &mut self,
+        plugin_id: String,
+        entry: String,
+        value: String,
+    ) -> Result<(), CommandError> {
+        self.require_plugin_installed(&plugin_id)?;
+        self.plugins
+            .saved
+            .text
+            .entry(plugin_id.clone())
+            .or_default()
+            .insert(entry.clone(), value);
+        self.plugins.saved.save(&self.db);
+        self.state.plugin_settings_saved += 1;
+        self.show_plugin_settings();
+        self.invoke_action(&plugin_id, &entry);
+        Ok(())
+    }
+
+    pub(crate) fn plugin_setting_action_command(
+        &mut self,
+        plugin_id: String,
+        entry: String,
+    ) -> Result<(), CommandError> {
+        self.require_plugin_installed(&plugin_id)?;
+        self.invoke_action(&plugin_id, &entry);
         Ok(())
     }
 

@@ -11,16 +11,21 @@ use bern::CommandError;
 use bern::agent::{
     self, DEFAULT_PEER_PORT, PeerAuthMode, PeerConfig, PeerRegistry, generate_peer_token,
 };
+use erika_protocol::erika::{
+    LanConfiguredPeer, LanDiscoveredPeer, LanPeerAuthMode, LanPeerPermissions, LanPeerUrl,
+    LanPeersState, Notice,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
     atomic::{AtomicBool, Ordering},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     collections::VecDeque,
-    sync::{Condvar, Mutex},
+    sync::Condvar,
     time::{Duration, Instant},
 };
 
@@ -33,18 +38,20 @@ const INBOUND_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredServerConfig {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default = "default_port")]
     port: u16,
     #[serde(default = "default_device_name")]
     device_name: String,
-    #[serde(default)]
+    #[serde(default = "default_auth_mode")]
     auth_mode: PeerAuthMode,
     #[serde(default = "default_true")]
     discoverable: bool,
     #[serde(default)]
     peer_id: String,
+    #[serde(default)]
+    user_configured: bool,
 }
 
 fn default_port() -> u16 {
@@ -53,6 +60,10 @@ fn default_port() -> u16 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_auth_mode() -> PeerAuthMode {
+    PeerAuthMode::Open
 }
 
 fn default_device_name() -> String {
@@ -69,12 +80,13 @@ fn default_device_name() -> String {
 impl Default for StoredServerConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             port: DEFAULT_PEER_PORT,
             device_name: default_device_name(),
-            auth_mode: PeerAuthMode::TokenOnly,
+            auth_mode: PeerAuthMode::Open,
             discoverable: true,
             peer_id: String::new(),
+            user_configured: false,
         }
     }
 }
@@ -98,7 +110,7 @@ fn peer_token_secret_key(id: &str) -> String {
 
 fn parse_auth_mode(raw: &str) -> Result<PeerAuthMode, CommandError> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "open" => Ok(PeerAuthMode::Open),
+        "open" | "direct" => Ok(PeerAuthMode::Open),
         "" | "token_only" | "tokenonly" => Ok(PeerAuthMode::TokenOnly),
         "token_and_approval" | "tokenandapproval" | "approval" => {
             Ok(PeerAuthMode::TokenAndApproval)
@@ -118,6 +130,43 @@ fn auth_mode_str(mode: PeerAuthMode) -> &'static str {
         PeerAuthMode::TokenAndApproval => "token_and_approval",
         PeerAuthMode::ReadOnly => "read_only",
     }
+}
+
+fn to_protocol_auth_mode(mode: PeerAuthMode) -> LanPeerAuthMode {
+    match mode {
+        PeerAuthMode::Open => LanPeerAuthMode::Open,
+        PeerAuthMode::TokenOnly => LanPeerAuthMode::TokenOnly,
+        PeerAuthMode::TokenAndApproval => LanPeerAuthMode::TokenAndApproval,
+        PeerAuthMode::ReadOnly => LanPeerAuthMode::ReadOnly,
+    }
+}
+
+fn from_protocol_auth_mode(mode: LanPeerAuthMode) -> PeerAuthMode {
+    match mode {
+        LanPeerAuthMode::Open => PeerAuthMode::Open,
+        LanPeerAuthMode::TokenOnly => PeerAuthMode::TokenOnly,
+        LanPeerAuthMode::TokenAndApproval => PeerAuthMode::TokenAndApproval,
+        LanPeerAuthMode::ReadOnly => PeerAuthMode::ReadOnly,
+    }
+}
+
+fn redact_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        "••••".to_string()
+    } else {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}••••{tail}")
+    }
+}
+
+fn normalize_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 fn lan_urls(port: u16) -> Vec<String> {
@@ -385,6 +434,16 @@ mod native_inbound {
     }
 }
 
+enum PeerBgDone {
+    #[cfg(not(target_arch = "wasm32"))]
+    Scanned(Vec<agent::DiscoveredPeer>),
+    Probed {
+        id: String,
+        name: String,
+        result: Result<String, String>,
+    },
+}
+
 pub(crate) struct PeerHost {
     pub(crate) registry: Arc<PeerRegistry>,
     pub(crate) bridge_enabled: Arc<AtomicBool>,
@@ -392,7 +451,13 @@ pub(crate) struct PeerHost {
     pub(crate) server: Arc<Mutex<Option<(agent::PeerServer, Option<agent::PeerBeacon>)>>>,
     config: StoredServerConfig,
     server_token: String,
+    discovered: Vec<agent::DiscoveredPeer>,
+    peer_statuses: HashMap<String, String>,
+    scanning: bool,
+    status: String,
     last_error: String,
+    saved_revision: i64,
+    bg_inbox: Arc<Mutex<Vec<PeerBgDone>>>,
     #[cfg(not(target_arch = "wasm32"))]
     inbound: Arc<native_inbound::InboundApprovalQueue>,
     plugin_tools_hint: Arc<RwLock<String>>,
@@ -408,7 +473,13 @@ impl Default for PeerHost {
             server: Arc::new(Mutex::new(None)),
             config: StoredServerConfig::default(),
             server_token: String::new(),
+            discovered: Vec::new(),
+            peer_statuses: HashMap::new(),
+            scanning: false,
+            status: String::new(),
             last_error: String::new(),
+            saved_revision: 0,
+            bg_inbox: Arc::new(Mutex::new(Vec::new())),
             #[cfg(not(target_arch = "wasm32"))]
             inbound: Arc::new(native_inbound::InboundApprovalQueue::default()),
             plugin_tools_hint: Arc::new(RwLock::new(String::new())),
@@ -458,18 +529,32 @@ impl PeerHost {
             return;
         }
         self.loaded = true;
+        let mut need_persist = false;
         if let Some(raw) = db.extension(EXT_SERVER)
-            && let Ok(cfg) = serde_json::from_str::<StoredServerConfig>(&raw)
+            && let Ok(mut cfg) = serde_json::from_str::<StoredServerConfig>(&raw)
         {
+            // Smoothly upgrade old v1 default (disabled + TokenOnly written automatically)
+            // to direct LAN Open + auto-discover without overwriting explicit user choices.
+            if !cfg.user_configured && !cfg.enabled && cfg.auth_mode == PeerAuthMode::TokenOnly {
+                cfg.enabled = true;
+                cfg.auth_mode = PeerAuthMode::Open;
+                cfg.discoverable = true;
+                need_persist = true;
+            }
             self.config = cfg;
         }
         if self.config.peer_id.trim().is_empty() {
             self.config.peer_id = format!("erika-{}", &generate_peer_token()[..16]);
-            self.persist_server(db);
+            need_persist = true;
         }
         if self.config.device_name.trim().is_empty() {
             self.config.device_name = default_device_name();
         }
+        if need_persist {
+            self.persist_server(db);
+        }
+        self.registry
+            .set_local_peer_id(self.config.peer_id.clone());
         if let Ok(Some(token)) = secrets::read(SECRET_SERVER_TOKEN)
             && !token.trim().is_empty()
         {
@@ -549,11 +634,17 @@ impl PeerHost {
     fn apply_server(&mut self) -> Result<(), CommandError> {
         self.inbound.set_waker(bern::wake::waker());
         self.last_error.clear();
+        self.registry
+            .set_local_peer_id(self.config.peer_id.clone());
+        self.registry
+            .set_auto_discover(self.is_bridge_enabled() && self.config.discoverable);
         if !self.config.enabled {
             self.stop_server();
             return Ok(());
         }
-        let _ = self.ensure_token()?;
+        if self.config.auth_mode == PeerAuthMode::TokenOnly {
+            let _ = self.ensure_token()?;
+        }
         let desired = self.build_server_config();
         let mut guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
         let same_port = guard.as_ref().is_some_and(|(server, _)| {
@@ -625,6 +716,95 @@ impl PeerHost {
         Ok(())
     }
 
+    fn ui_state(&self) -> LanPeersState {
+        let active = self.is_bridge_enabled();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (server_running, bound_port) = {
+            let guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some((server, _)) => (true, server.local_addr().port()),
+                None => (false, self.config.port),
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (server_running, bound_port) = (false, self.config.port);
+
+        let manual = self.registry.list();
+        let manual_ids: std::collections::HashSet<&str> =
+            manual.iter().map(|p| p.id.as_str()).collect();
+        let manual_urls: std::collections::HashSet<String> = manual
+            .iter()
+            .map(|p| normalize_url(&p.base_url))
+            .filter(|u| !u.is_empty())
+            .collect();
+
+        let discovered = self
+            .discovered
+            .iter()
+            .filter(|item| item.peer_id != self.config.peer_id)
+            .map(|item| {
+                let norm = normalize_url(&item.base_url);
+                let paired =
+                    manual_ids.contains(item.peer_id.as_str()) || manual_urls.contains(&norm);
+                LanDiscoveredPeer {
+                    peer_id: item.peer_id.clone(),
+                    name: if item.device_name.trim().is_empty() {
+                        item.peer_id.clone()
+                    } else {
+                        item.device_name.clone()
+                    },
+                    base_url: item.base_url.clone(),
+                    requires_token: item.requires_token,
+                    paired,
+                }
+            })
+            .collect();
+
+        let peers = manual
+            .iter()
+            .map(|peer| LanConfiguredPeer {
+                id: peer.id.clone(),
+                name: peer.name.clone(),
+                base_url: peer.base_url.clone(),
+                allow_delegate: peer.allow_delegate,
+                allow_cli: peer.allow_cli,
+                status_text: self
+                    .peer_statuses
+                    .get(&peer.id)
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect();
+
+        let urls = if server_running {
+            lan_urls(bound_port)
+                .into_iter()
+                .map(|url| LanPeerUrl { url })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        LanPeersState {
+            active,
+            server_enabled: self.config.enabled,
+            server_running,
+            discoverable: self.config.discoverable,
+            device_name: self.config.device_name.clone(),
+            port: i64::from(self.config.port),
+            auth_mode: to_protocol_auth_mode(self.config.auth_mode),
+            has_token: !self.server_token.trim().is_empty(),
+            token_preview: redact_token(&self.server_token),
+            lan_urls: urls,
+            discovered,
+            peers,
+            scanning: self.scanning,
+            status: self.status.clone(),
+            error: self.last_error.clone(),
+            saved_revision: self.saved_revision,
+        }
+    }
+
     fn status_value(&self) -> Value {
         #[cfg(not(target_arch = "wasm32"))]
         let (server_running, bound_port, beacon_running) = {
@@ -657,12 +837,60 @@ impl PeerHost {
 }
 
 impl ErikaEngine {
+    pub(crate) fn sync_lan_peers_state(&mut self) {
+        self.peers.ensure_loaded(&self.db);
+        let next = self.peers.ui_state();
+        if self.state.lan_peers != next {
+            self.state.lan_peers = next;
+        }
+    }
+
     pub(crate) fn peers_wake(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.peers.inbound.set_waker(bern::wake::waker());
             self.state.peer_asking = self.peers.inbound.current_asking();
         }
+        let done: Vec<PeerBgDone> = std::mem::take(
+            &mut *self
+                .peers
+                .bg_inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if done.is_empty() {
+            return;
+        }
+        for item in done {
+            match item {
+                #[cfg(not(target_arch = "wasm32"))]
+                PeerBgDone::Scanned(found) => {
+                    self.peers.scanning = false;
+                    self.peers.registry.sync_discovered(found.clone());
+                    let count = found.len();
+                    self.peers.discovered = found;
+                    self.peers.status = if count == 0 {
+                        "未发现同网段设备".to_string()
+                    } else {
+                        format!("发现 {count} 台同网段设备")
+                    };
+                }
+                PeerBgDone::Probed { id, name, result } => match result {
+                    Ok(summary) => {
+                        self.peers.peer_statuses.insert(id, summary);
+                        self.peers.last_error.clear();
+                        self.peers.status = format!("{name} 已连接");
+                    }
+                    Err(err) => {
+                        self.peers
+                            .peer_statuses
+                            .insert(id, format!("连接失败：{err}"));
+                        self.peers.last_error = format!("{name}：{err}");
+                    }
+                },
+            }
+        }
+        self.sync_lan_peers_state();
     }
 
     pub(crate) fn peer_set_enabled_command(
@@ -671,13 +899,23 @@ impl ErikaEngine {
     ) -> Result<String, CommandError> {
         self.peers.ensure_loaded(&self.db);
         self.peers.bridge_enabled.store(enabled, Ordering::SeqCst);
+        self.peers
+            .registry
+            .set_local_peer_id(self.peers.config.peer_id.clone());
         if !enabled {
             self.peers.stop_server();
+            self.peers.registry.set_auto_discover(false);
             self.state.peer_asking = None;
-        } else if self.peers.config.enabled {
-            // Best-effort start of saved server when bridge turns on; keep error in status.
-            let _ = self.peers.apply_server();
+        } else {
+            self.peers
+                .registry
+                .set_auto_discover(self.peers.config.discoverable);
+            if self.peers.config.enabled {
+                // Best-effort start of saved server when bridge turns on; keep error in status.
+                let _ = self.peers.apply_server();
+            }
         }
+        self.sync_lan_peers_state();
         Ok(self.peers.status_value().to_string())
     }
 
@@ -710,7 +948,7 @@ impl ErikaEngine {
         if !trimmed_token.is_empty() {
             secrets::write(SECRET_SERVER_TOKEN, trimmed_token)?;
             self.peers.server_token = trimmed_token.to_string();
-        } else if enabled {
+        } else if enabled && mode == PeerAuthMode::TokenOnly {
             let _ = self.peers.ensure_token()?;
         }
         self.peers.config.enabled = enabled;
@@ -718,17 +956,21 @@ impl ErikaEngine {
         self.peers.config.device_name = name;
         self.peers.config.auth_mode = mode;
         self.peers.config.discoverable = discoverable;
+        self.peers.config.user_configured = true;
         self.peers.persist_server(&self.db);
         if enabled {
             self.peers.bridge_enabled.store(true, Ordering::SeqCst);
         }
-        self.peers.apply_server()?;
+        let result = self.peers.apply_server();
+        self.sync_lan_peers_state();
+        result?;
         Ok(self.peers.status_value().to_string())
     }
 
     pub(crate) fn peer_reveal_token_command(&mut self) -> Result<String, CommandError> {
         self.peers.ensure_loaded(&self.db);
         let token = self.peers.ensure_token()?;
+        self.sync_lan_peers_state();
         Ok(json!({ "token": token }).to_string())
     }
 
@@ -737,6 +979,8 @@ impl ErikaEngine {
         let fresh = generate_peer_token();
         secrets::write(SECRET_SERVER_TOKEN, &fresh)?;
         self.peers.server_token = fresh.clone();
+        self.peers.config.user_configured = true;
+        self.peers.persist_server(&self.db);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let desired = self.peers.build_server_config();
@@ -750,6 +994,7 @@ impl ErikaEngine {
                 server.update_config(desired);
             }
         }
+        self.sync_lan_peers_state();
         Ok(json!({ "token": fresh }).to_string())
     }
 
@@ -811,6 +1056,7 @@ impl ErikaEngine {
         let info = peer.public_info();
         self.peers.registry.upsert(peer);
         self.peers.persist_peers(&self.db);
+        self.sync_lan_peers_state();
         Ok(json!({
             "peer": info,
             "peers": self.peers.registry.public_list(),
@@ -823,7 +1069,9 @@ impl ErikaEngine {
         let id = id.trim().to_string();
         let removed = self.peers.registry.remove(&id);
         let _ = secrets::delete(&peer_token_secret_key(&id));
+        self.peers.peer_statuses.remove(&id);
         self.peers.persist_peers(&self.db);
+        self.sync_lan_peers_state();
         Ok(json!({
             "removed": removed,
             "peers": self.peers.registry.public_list(),
@@ -853,6 +1101,9 @@ impl ErikaEngine {
                 .into_iter()
                 .filter(|peer| peer.peer_id != self_peer_id)
                 .collect();
+            self.peers.registry.sync_discovered(discovered.clone());
+            self.peers.discovered = discovered.clone();
+            self.sync_lan_peers_state();
             Ok(json!({ "peers": discovered }).to_string())
         }
     }
@@ -911,6 +1162,311 @@ impl ErikaEngine {
             let _ = allow;
             self.state.peer_asking = None;
         }
+        Ok(())
+    }
+
+    // ---- Native UI commands (`Settings › LAN and Remote`) ----
+
+    pub(crate) fn lan_peer_set_enabled_command(
+        &mut self,
+        enabled: bool,
+    ) -> Result<(), CommandError> {
+        self.peers.ensure_loaded(&self.db);
+        self.peers.config.enabled = enabled;
+        self.peers.config.user_configured = true;
+        self.peers.persist_server(&self.db);
+        let result = self.peers.apply_server();
+        self.sync_lan_peers_state();
+        result
+    }
+
+    pub(crate) fn lan_peer_set_discoverable_command(
+        &mut self,
+        discoverable: bool,
+    ) -> Result<(), CommandError> {
+        self.peers.ensure_loaded(&self.db);
+        self.peers.config.discoverable = discoverable;
+        self.peers.config.user_configured = true;
+        self.peers.persist_server(&self.db);
+        let result = self.peers.apply_server();
+        self.sync_lan_peers_state();
+        result
+    }
+
+    pub(crate) fn lan_peer_set_auth_mode_command(
+        &mut self,
+        mode: LanPeerAuthMode,
+    ) -> Result<(), CommandError> {
+        self.peers.ensure_loaded(&self.db);
+        self.peers.config.auth_mode = from_protocol_auth_mode(mode);
+        self.peers.config.user_configured = true;
+        self.peers.persist_server(&self.db);
+        let result = self.peers.apply_server();
+        self.sync_lan_peers_state();
+        result
+    }
+
+    pub(crate) fn lan_peer_set_device_name_command(
+        &mut self,
+        name: String,
+    ) -> Result<(), CommandError> {
+        self.peers.ensure_loaded(&self.db);
+        let trimmed = name.trim();
+        self.peers.config.device_name = if trimmed.is_empty() {
+            default_device_name()
+        } else {
+            trimmed.to_string()
+        };
+        self.peers.config.user_configured = true;
+        self.peers.persist_server(&self.db);
+        let result = self.peers.apply_server();
+        self.sync_lan_peers_state();
+        result
+    }
+
+    pub(crate) fn lan_peer_set_port_command(&mut self, port: String) -> Result<(), CommandError> {
+        self.peers.ensure_loaded(&self.db);
+        let parsed: i64 = port.trim().parse().unwrap_or(0);
+        if !(1..=65535).contains(&parsed) {
+            self.peers.last_error = "端口须在 1 到 65535 之间".to_string();
+            self.sync_lan_peers_state();
+            return Err(CommandError::new(
+                "invalid_port",
+                "端口须在 1 到 65535 之间",
+            ));
+        }
+        self.peers.config.port = parsed as u16;
+        self.peers.config.user_configured = true;
+        self.peers.persist_server(&self.db);
+        let result = self.peers.apply_server();
+        self.sync_lan_peers_state();
+        result
+    }
+
+    pub(crate) fn lan_peer_set_custom_token_command(
+        &mut self,
+        token: String,
+    ) -> Result<(), CommandError> {
+        self.peers.ensure_loaded(&self.db);
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            let _ = secrets::delete(SECRET_SERVER_TOKEN);
+            self.peers.server_token.clear();
+        } else {
+            secrets::write(SECRET_SERVER_TOKEN, trimmed)?;
+            self.peers.server_token = trimmed.to_string();
+        }
+        self.peers.config.user_configured = true;
+        self.peers.persist_server(&self.db);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let desired = self.peers.build_server_config();
+            if let Some((server, _)) = self
+                .peers
+                .server
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                server.update_config(desired);
+            }
+        }
+        self.peers.last_error.clear();
+        self.sync_lan_peers_state();
+        Ok(())
+    }
+
+    pub(crate) fn lan_peer_copy_url_command(&mut self, url: String) -> Result<(), CommandError> {
+        bern::platform::copy_text(url.trim())?;
+        self.notify(Notice::LanPeerUrlCopied);
+        Ok(())
+    }
+
+    pub(crate) fn lan_peer_copy_token_command(&mut self) -> Result<(), CommandError> {
+        self.peers.ensure_loaded(&self.db);
+        if self.peers.server_token.trim().is_empty() {
+            return Err(CommandError::new("no_token", "尚未设置访问密钥"));
+        }
+        bern::platform::copy_text(&self.peers.server_token)?;
+        self.notify(Notice::LanPeerTokenCopied);
+        Ok(())
+    }
+
+    pub(crate) fn lan_peer_regenerate_token_command(&mut self) -> Result<(), CommandError> {
+        let _ = self.peer_regenerate_token_command()?;
+        self.notify(Notice::LanPeerTokenRegenerated);
+        Ok(())
+    }
+
+    pub(crate) fn lan_peer_scan_command(&mut self) -> Result<(), CommandError> {
+        self.peers.ensure_loaded(&self.db);
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.peers.last_error = "网页版暂不支持局域网 UDP 发现".to_string();
+            self.sync_lan_peers_state();
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.peers.scanning {
+                return Ok(());
+            }
+            self.peers.scanning = true;
+            self.peers.status.clear();
+            self.peers.last_error.clear();
+            self.sync_lan_peers_state();
+            let self_peer_id = self.peers.config.peer_id.clone();
+            let inbox = Arc::downgrade(&self.peers.bg_inbox);
+            let waker = bern::wake::waker();
+            let _ = std::thread::Builder::new()
+                .name("erika-lan-peer-scan".into())
+                .spawn(move || {
+                    let found: Vec<agent::DiscoveredPeer> = agent::discover_lan_peers(1500)
+                        .into_iter()
+                        .filter(|peer| peer.peer_id != self_peer_id)
+                        .collect();
+                    if let Some(inbox) = inbox.upgrade() {
+                        inbox
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(PeerBgDone::Scanned(found));
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                    }
+                });
+            Ok(())
+        }
+    }
+
+    fn spawn_peer_probe(&mut self, peer: PeerConfig) {
+        self.peers
+            .peer_statuses
+            .insert(peer.id.clone(), "正在测试…".to_string());
+        self.sync_lan_peers_state();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = peer;
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let inbox = Arc::downgrade(&self.peers.bg_inbox);
+            let waker = bern::wake::waker();
+            let _ = std::thread::Builder::new()
+                .name("erika-lan-peer-probe".into())
+                .spawn(move || {
+                    let cancel = agent::Cancel::new();
+                    let result = match crate::plugins::block_on(agent::probe_peer(&peer, cancel)) {
+                        Ok(info) => {
+                            let label = match info.auth_mode {
+                                PeerAuthMode::ReadOnly => "在线 · 只读",
+                                _ => "在线",
+                            };
+                            Ok(label.to_string())
+                        }
+                        Err(err) => Err(err.message),
+                    };
+                    if let Some(inbox) = inbox.upgrade() {
+                        inbox
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(PeerBgDone::Probed {
+                                id: peer.id,
+                                name: peer.name,
+                                result,
+                            });
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                    }
+                });
+        }
+    }
+
+    pub(crate) fn lan_peer_upsert_command(
+        &mut self,
+        name: String,
+        base_url: String,
+        token: String,
+        permissions: LanPeerPermissions,
+    ) -> Result<(), CommandError> {
+        self.peers.ensure_loaded(&self.db);
+        let name = name.trim().to_string();
+        let base_url = base_url.trim().trim_end_matches('/').to_string();
+        if name.is_empty() {
+            self.peers.last_error = "设备名称不能为空".to_string();
+            self.sync_lan_peers_state();
+            return Err(CommandError::new("invalid_arguments", "设备名称不能为空"));
+        }
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            self.peers.last_error = "设备地址必须以 http:// 或 https:// 开头".to_string();
+            self.sync_lan_peers_state();
+            return Err(CommandError::new(
+                "invalid_arguments",
+                "设备地址必须以 http:// 或 https:// 开头",
+            ));
+        }
+        let norm = normalize_url(&base_url);
+        let existing_id = self
+            .peers
+            .registry
+            .list()
+            .into_iter()
+            .find(|p| normalize_url(&p.base_url) == norm || p.name.eq_ignore_ascii_case(&name))
+            .map(|p| p.id);
+        let id = existing_id
+            .unwrap_or_else(|| format!("peer-{}", &generate_peer_token()[..12]));
+        let trimmed_token = token.trim();
+        let final_token = if trimmed_token.is_empty() {
+            let _ = secrets::delete(&peer_token_secret_key(&id));
+            String::new()
+        } else {
+            secrets::write(&peer_token_secret_key(&id), trimmed_token)?;
+            trimmed_token.to_string()
+        };
+        let (allow_delegate, allow_cli) = match permissions {
+            LanPeerPermissions::Full => (true, true),
+            LanPeerPermissions::DelegateOnly => (true, false),
+            LanPeerPermissions::CliOnly => (false, true),
+        };
+        let peer = PeerConfig {
+            id: id.clone(),
+            name,
+            base_url,
+            token: final_token,
+            enabled: true,
+            allow_delegate,
+            allow_cli,
+        };
+        self.peers.registry.upsert(peer.clone());
+        self.peers.persist_peers(&self.db);
+        self.peers.last_error.clear();
+        self.peers.status.clear();
+        self.peers.saved_revision += 1;
+        self.spawn_peer_probe(peer);
+        Ok(())
+    }
+
+    pub(crate) fn lan_peer_probe_command(&mut self, id: String) -> Result<(), CommandError> {
+        self.peers.ensure_loaded(&self.db);
+        let needle = id.trim();
+        let peer = self
+            .peers
+            .registry
+            .list()
+            .into_iter()
+            .find(|p| p.id == needle || p.name.eq_ignore_ascii_case(needle))
+            .ok_or_else(|| {
+                CommandError::new("unknown_peer", format!("未找到局域网节点：{needle}"))
+            })?;
+        self.peers.last_error.clear();
+        self.spawn_peer_probe(peer);
+        Ok(())
+    }
+
+    pub(crate) fn lan_peer_remove_command(&mut self, id: String) -> Result<(), CommandError> {
+        let _ = self.peer_remove_command(id)?;
         Ok(())
     }
 }
@@ -1023,5 +1579,122 @@ mod tests {
         assert!(worker.join().unwrap());
         engine.peers_wake();
         assert!(engine.state.peer_asking.is_none());
+    }
+
+    #[test]
+    fn default_open_mode_allows_tokenless_direct_probe_and_migrates_v1_default() {
+        // Legacy v1 default (enabled=false, TokenOnly, no user_configured) smoothly upgrades to Open + enabled + discoverable.
+        let mut migrated = ErikaEngine::default();
+        migrated.db.set_extension(
+            EXT_SERVER,
+            Some(
+                &json!({
+                    "enabled": false,
+                    "port": 19840,
+                    "device_name": "Legacy Host",
+                    "auth_mode": "token_only",
+                    "discoverable": true,
+                    "peer_id": "erika-legacy"
+                })
+                .to_string(),
+            ),
+        );
+        migrated.sync_lan_peers_state();
+        assert!(migrated.state.lan_peers.server_enabled);
+        assert_eq!(migrated.state.lan_peers.auth_mode, LanPeerAuthMode::Open);
+        assert!(migrated.state.lan_peers.discoverable);
+
+        // Explicit user-disabled config (user_configured=true) is respected and NOT overwritten.
+        let mut user_disabled = ErikaEngine::default();
+        user_disabled.db.set_extension(
+            EXT_SERVER,
+            Some(
+                &json!({
+                    "enabled": false,
+                    "port": 19840,
+                    "device_name": "Quiet Host",
+                    "auth_mode": "token_only",
+                    "discoverable": false,
+                    "peer_id": "erika-quiet",
+                    "user_configured": true
+                })
+                .to_string(),
+            ),
+        );
+        user_disabled.sync_lan_peers_state();
+        assert!(!user_disabled.state.lan_peers.server_enabled);
+        assert_eq!(
+            user_disabled.state.lan_peers.auth_mode,
+            LanPeerAuthMode::TokenOnly
+        );
+
+        // Live Open server starts without forcing a token and accepts empty-token direct probe.
+        let mut engine = ErikaEngine::default();
+        engine.peers.server_token.clear();
+        let status_raw = engine
+            .peer_configure_server_command(
+                true,
+                0,
+                "Open Erika".into(),
+                String::new(),
+                "open".into(),
+                false,
+            )
+            .unwrap();
+        let status: Value = serde_json::from_str(&status_raw).unwrap();
+        assert_eq!(status["server_running"], true);
+        assert_eq!(status["auth_mode"], "open");
+        assert!(engine.state.lan_peers.active);
+        assert_eq!(engine.state.lan_peers.auth_mode, LanPeerAuthMode::Open);
+        let bound_port = status["bound_port"].as_u64().unwrap();
+
+        // Native upsert with empty token probes asynchronously and marks peer online.
+        engine
+            .lan_peer_upsert_command(
+                "Direct Loopback".into(),
+                format!("http://127.0.0.1:{bound_port}"),
+                String::new(),
+                LanPeerPermissions::Full,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            engine.peers_wake();
+            if engine
+                .state
+                .lan_peers
+                .peers
+                .iter()
+                .any(|p| p.name == "Direct Loopback" && p.status_text == "在线")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "direct open peer probe did not succeed: {:?}",
+                engine.state.lan_peers
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Custom token set & clear updates redacted preview without exposing plaintext.
+        engine
+            .lan_peer_set_custom_token_command("my-super-secret-lan-token-1234".into())
+            .unwrap();
+        assert!(engine.state.lan_peers.has_token);
+        assert_eq!(engine.state.lan_peers.token_preview, "my-s••••1234");
+        engine
+            .lan_peer_set_custom_token_command(String::new())
+            .unwrap();
+        assert!(!engine.state.lan_peers.has_token);
+        assert!(engine.state.lan_peers.token_preview.is_empty());
+
+        let peer_id = engine.state.lan_peers.peers[0].id.clone();
+        engine.lan_peer_remove_command(peer_id).unwrap();
+        assert!(engine.state.lan_peers.peers.is_empty());
+
+        engine.peer_set_enabled_command(false).unwrap();
+        assert!(!engine.state.lan_peers.active);
+        assert!(!engine.peers.registry.auto_discover_enabled());
     }
 }

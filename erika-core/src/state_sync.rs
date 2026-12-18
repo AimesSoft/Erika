@@ -145,6 +145,8 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
         plugins_loading,
         plugins_error,
         plugin_panel,
+        plugin_settings,
+        plugin_settings_saved,
         plugin_info,
         downloader_unlocked,
         downloads_hidden,
@@ -161,6 +163,7 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
         resource_search_sources,
         resource_search,
         peer_asking,
+        lan_peers,
         accent,
         appearance,
         app_icon,
@@ -296,6 +299,13 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
         dirty,
     );
     sync_eq(peer_asking, &src.peer_asking, F::PEER_ASKING, dirty);
+    sync_eq(lan_peers, &src.lan_peers, F::LAN_PEERS, dirty);
+    sync_copy(
+        plugin_settings_saved,
+        src.plugin_settings_saved,
+        F::PLUGIN_SETTINGS_SAVED,
+        dirty,
+    );
     sync_eq(accent, &src.accent, F::ACCENT, dirty);
     sync_eq(appearance, &src.appearance, F::APPEARANCE, dirty);
     sync_eq(app_icon, &src.app_icon, F::APP_ICON, dirty);
@@ -337,6 +347,12 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
     sync_eq(onboarding, &src.onboarding, F::ONBOARDING, dirty);
     sync_vec(plugins, &src.plugins, F::PLUGINS, dirty);
     sync_eq(plugin_panel, &src.plugin_panel, F::PLUGIN_PANEL, dirty);
+    sync_vec(
+        plugin_settings,
+        &src.plugin_settings,
+        F::PLUGIN_SETTINGS,
+        dirty,
+    );
     sync_eq(plugin_info, &src.plugin_info, F::PLUGIN_INFO, dirty);
     sync_vec(link_choices, &src.link_choices, F::LINK_CHOICES, dirty);
     sync_vec(speeds, &src.speeds, F::SPEEDS, dirty);
