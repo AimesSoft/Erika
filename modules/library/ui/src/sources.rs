@@ -20,7 +20,7 @@ pub fn library_sources_page(app: erika::Client, library: library::Client) -> imp
                     } else {
                         library_phone_header(app: app, library: library)
                         Canvas(height: 18)
-                        library_source_list(library: library)
+                        library_source_list(app: app, library: library)
                     }
                     Canvas(height: 48)
                 }
@@ -47,7 +47,7 @@ pub fn library_sources_content(app: erika::Client, library: library::Client) -> 
                         library_folder(library: library)
                     } else {
                         Canvas(height: 12)
-                        library_source_list(library: library)
+                        library_source_list(app: app, library: library)
                     }
                     Canvas(height: 48)
                 }
@@ -75,7 +75,7 @@ pub fn library_hairline() -> impl View {
 /// The sources (`.c-list` of `.c-li`), the videos not recognized, and a
 /// note on how sources add up.
 #[component]
-pub fn library_source_list(library: library::Client) -> impl View {
+pub fn library_source_list(app: erika::Client, library: library::Client) -> impl View {
     ui! {
         Column(gap: 0) {
             if library.has_sources {
@@ -112,7 +112,11 @@ pub fn library_source_list(library: library::Client) -> impl View {
             } else {
                 Column(gap: 4, padding_y: 8) {
                     Text(content: tr! { "zh-Hans" => "还没有来源。", "en" => "No sources yet." }, style: title3)
-                    Text(content: tr! { "zh-Hans" => "通过「挂载」添加本地文件夹、NipaPlay共享媒体或弹弹play共享媒体，视频会汇总到「番剧」里。", "en" => "Mount a local folder, NipaPlay shared media or dandanplay shared media to add its videos to Shows." }, emphasis: secondary, lines: 3)
+                    if app.preferences.library_sources_only {
+                        Text(content: tr! { "zh-Hans" => "通过「挂载」添加本地文件夹、NipaPlay共享媒体或弹弹play共享媒体。", "en" => "Mount a local folder, NipaPlay shared media or dandanplay shared media." }, emphasis: secondary, lines: 3)
+                    } else {
+                        Text(content: tr! { "zh-Hans" => "通过「挂载」添加本地文件夹、NipaPlay共享媒体或弹弹play共享媒体，视频会汇总到「番剧」里。", "en" => "Mount a local folder, NipaPlay shared media or dandanplay shared media to add its videos to Shows." }, emphasis: secondary, lines: 3)
+                    }
                 }
             }
             if library.has_sources {
@@ -130,8 +134,10 @@ pub fn library_source_list(library: library::Client) -> impl View {
                 } else {
                     Text(content: tr! { "zh-Hans" => "都认出来了。", "en" => "Everything is recognized." }, emphasis: secondary)
                 }
-                Canvas(height: 14)
-                Text(content: tr! { "zh-Hans" => "同一个文件在几个来源里都有，只算一份。番剧墙不分来源，要只看某个来源，在「番剧」里筛选。", "en" => "A file in several sources counts once. The wall shows every source; filter it under Shows to see one." }, style: caption, emphasis: secondary, lines: 3)
+                if !app.preferences.library_sources_only {
+                    Canvas(height: 14)
+                    Text(content: tr! { "zh-Hans" => "同一个文件在几个来源里都有，只算一份。番剧墙不分来源，要只看某个来源，在「番剧」里筛选。", "en" => "A file in several sources counts once. The wall shows every source; filter it under Shows to see one." }, style: caption, emphasis: secondary, lines: 3)
+                }
             }
         }
     }

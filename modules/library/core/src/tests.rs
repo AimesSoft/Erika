@@ -602,3 +602,57 @@ fn scan_skips_active_downloads_and_queues_follow_up_rescan_and_retries_pending()
     // Both the newly completed file and the previously `pending` file were queried.
     assert!(metadata.requests.load(std::sync::atomic::Ordering::SeqCst) >= before + 2);
 }
+
+#[test]
+fn sources_only_persists_and_restores_browsed_subpage() {
+    let folder = Folder::new(&["Season 1/ep01.mkv", "root.mkv"]);
+    let (_metadata, mut engine) = engine();
+    engine.db.set_setting(SOURCES_ONLY_SETTING, Some("true"));
+
+    engine
+        .add_folder(MediaSource::file(&folder.0), SourceContent::Anime)
+        .unwrap();
+    engine.wake();
+    let source_id = engine.state.sources[0].id;
+
+    engine.open_source(source_id).unwrap();
+    engine.open_dir("Season 1".into()).unwrap();
+    assert!(engine.state.browsing);
+    assert_eq!(engine.state.folder.title, "Season 1");
+
+    // Reopen engine with the same database: restores the exact subfolder.
+    let mut reopened = LibraryEngine::with_db(engine.db);
+    reopened.visit().unwrap();
+    assert!(reopened.state.browsing);
+    assert_eq!(reopened.state.folder.source, source_id);
+    assert_eq!(reopened.state.folder.title, "Season 1");
+    assert_eq!(reopened.state.folder.files.len(), 1);
+
+    // If the persisted subfolder no longer exists, falls back to the source root.
+    let stale = serde_json::json!({ "source": source_id, "path": ["Deleted"] }).to_string();
+    reopened
+        .db
+        .set_setting(LAST_SOURCE_PATH_SETTING, Some(&stale));
+    let mut fallback = LibraryEngine::with_db(reopened.db);
+    fallback.visit().unwrap();
+    assert!(fallback.state.browsing);
+    assert_eq!(fallback.state.folder.source, source_id);
+    assert_eq!(fallback.state.folder.crumbs.len(), 1);
+
+    // When `library_sources_only` is off, startup does not auto-open the saved folder.
+    fallback.db.set_setting(SOURCES_ONLY_SETTING, Some("false"));
+    let mut normal = LibraryEngine::with_db(fallback.db);
+    normal.visit().unwrap();
+    assert!(!normal.state.browsing);
+
+    // Navigating back to the sources list clears the persisted subpage.
+    normal.db.set_setting(SOURCES_ONLY_SETTING, Some("true"));
+    let mut active = LibraryEngine::with_db(normal.db);
+    active.visit().unwrap();
+    assert!(active.state.browsing);
+    active.close_source().unwrap();
+    assert!(active.db.setting(LAST_SOURCE_PATH_SETTING).is_none());
+    let mut at_root = LibraryEngine::with_db(active.db);
+    at_root.visit().unwrap();
+    assert!(!at_root.state.browsing);
+}

@@ -646,6 +646,7 @@ impl erika::Commands for ErikaEngine {
             "load_danmaku_before_play" => self.state.preferences.load_danmaku_before_play = value,
             "sync_storage" => self.state.preferences.sync_storage = value,
             "merge_seasons" => self.state.preferences.merge_seasons = value,
+            "library_sources_only" => self.state.preferences.library_sources_only = value,
             _ => {
                 return Err(CommandError::new(
                     "unknown_preference",
@@ -660,6 +661,9 @@ impl erika::Commands for ErikaEngine {
             erika_library_protocol::library::calls::history_changed();
             #[cfg(feature = "bern-module-anime")]
             erika_anime_protocol::anime::calls::history_changed();
+        } else if key == "library_sources_only" {
+            #[cfg(feature = "bern-module-library")]
+            erika_library_protocol::library::calls::history_changed();
         }
         self.plugin_event(
             "settingsChanged",

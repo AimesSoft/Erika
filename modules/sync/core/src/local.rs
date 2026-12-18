@@ -119,7 +119,13 @@ pub enum Scope {
 /// Whether an entry means the same on another device.
 pub fn portable(category: &str, key: &str, value: &Value) -> bool {
     match category {
-        SETTINGS => own_setting(key) && !matches!(key, "downloads.places" | "downloads.place"),
+        SETTINGS => {
+            own_setting(key)
+                && !matches!(
+                    key,
+                    "downloads.places" | "downloads.place" | "library.sources.last_path"
+                )
+        }
         SOURCES => value.get("kind").and_then(Value::as_str) != Some("folder"),
         RECENTS => web_address(key) || erika_store::plugin_sources::is_address(key),
         SYNC => false,

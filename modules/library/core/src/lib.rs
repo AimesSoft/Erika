@@ -78,6 +78,8 @@ struct ListingCache {
 }
 
 const LISTING_CACHE_CAPACITY: usize = 2;
+const SOURCES_ONLY_SETTING: &str = "library_sources_only";
+const LAST_SOURCE_PATH_SETTING: &str = "library.sources.last_path";
 
 fn filter_key(filter: &LibraryFilter) -> u8 {
     match filter {
@@ -121,6 +123,8 @@ pub struct LibraryEngine {
     retry_sources: HashSet<i64>,
     /// The folder being browsed: its source and the names leading to it.
     at: Option<(i64, Vec<String>)>,
+    /// Whether a persisted source subpage has already been restored for this session.
+    restored_source_path: bool,
     session: Option<Session>,
     /// Whether the full library wall, sources and file bindings have been loaded.
     full_loaded: bool,
@@ -360,6 +364,7 @@ impl LibraryEngine {
             pending_rescan: HashSet::new(),
             retry_sources: HashSet::new(),
             at: None,
+            restored_source_path: false,
             session: None,
             full_loaded: false,
             initial_scan_started: false,
@@ -408,7 +413,53 @@ impl LibraryEngine {
 
     fn ensure_full_loaded(&mut self) {
         if !self.full_loaded {
+            self.restore_saved_source_path();
             self.load();
+        }
+    }
+
+    fn sources_only(&self) -> bool {
+        self.db
+            .setting(SOURCES_ONLY_SETTING)
+            .is_some_and(|v| v == "true")
+    }
+
+    fn saved_source_path(&self) -> Option<(i64, Vec<String>)> {
+        let raw = self.db.setting(LAST_SOURCE_PATH_SETTING)?;
+        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let source = value.get("source")?.as_i64()?;
+        let path = value
+            .get("path")?
+            .as_array()?
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        Some((source, path))
+    }
+
+    fn save_last_source_path(&self) {
+        match &self.at {
+            Some((source, path)) => {
+                let raw = serde_json::json!({
+                    "source": source,
+                    "path": path,
+                })
+                .to_string();
+                self.db.set_setting(LAST_SOURCE_PATH_SETTING, Some(&raw));
+            }
+            None => {
+                self.db.set_setting(LAST_SOURCE_PATH_SETTING, None);
+            }
+        }
+    }
+
+    fn restore_saved_source_path(&mut self) {
+        if self.restored_source_path || !self.sources_only() {
+            return;
+        }
+        self.restored_source_path = true;
+        if self.at.is_none() {
+            self.at = self.saved_source_path();
         }
     }
 
@@ -535,15 +586,33 @@ impl LibraryEngine {
     }
 
     fn update_folder(&mut self, sources: &[Source], entries: &[Entry]) {
-        if self
-            .at
-            .as_ref()
-            .is_some_and(|(id, _)| !sources.iter().any(|source| source.id == *id))
-        {
+        let mut at_changed = false;
+        if self.at.as_ref().is_some_and(|(id, _)| {
+            !sources
+                .iter()
+                .find(|source| source.id == *id)
+                .is_some_and(|source| network(&source.kind) || root_of(source).is_some())
+        }) {
             self.at = None;
+            at_changed = true;
+        }
+        let mut folder = self.folder(sources, entries);
+        while !folder.missing && folder.empty {
+            let Some((_, path)) = self.at.as_mut() else {
+                break;
+            };
+            if path.is_empty() {
+                break;
+            }
+            path.pop();
+            at_changed = true;
+            folder = self.folder(sources, entries);
+        }
+        if at_changed {
+            self.save_last_source_path();
         }
         self.state.browsing = self.at.is_some();
-        self.state.folder = self.folder(sources, entries);
+        self.state.folder = folder;
     }
 
     /// Moving within a source changes the folder view, not the catalogue.
@@ -1718,6 +1787,7 @@ impl library::Commands for LibraryEngine {
 
     fn history_changed(&mut self) -> Result<(), CommandError> {
         if self.full_loaded {
+            self.restore_saved_source_path();
             self.load();
         } else {
             self.load_recent_only();
@@ -1970,6 +2040,9 @@ impl library::Commands for LibraryEngine {
             self.match_runs.remove(&source);
         }
         self.db.set_setting(&remote::token_setting(source), None);
+        if self.saved_source_path().is_some_and(|(id, _)| id == source) {
+            self.db.set_setting(LAST_SOURCE_PATH_SETTING, None);
+        }
         self.busy.remove(&source);
         self.pending_rescan.remove(&source);
         self.retry_sources.remove(&source);
@@ -1987,6 +2060,7 @@ impl library::Commands for LibraryEngine {
             return Err(unknown_source());
         }
         self.at = Some((source, Vec::new()));
+        self.save_last_source_path();
         self.load_folder(&sources);
         Ok(())
     }
@@ -1995,6 +2069,7 @@ impl library::Commands for LibraryEngine {
         if let Some((_, path)) = self.at.as_mut() {
             path.push(name);
         }
+        self.save_last_source_path();
         self.load_folder(&self.db.sources());
         Ok(())
     }
@@ -2006,6 +2081,7 @@ impl library::Commands for LibraryEngine {
             }
             _ => self.at = None,
         }
+        self.save_last_source_path();
         self.load_folder(&self.db.sources());
         Ok(())
     }
@@ -2014,12 +2090,14 @@ impl library::Commands for LibraryEngine {
         if let Some((_, path)) = self.at.as_mut() {
             path.truncate(depth.max(0) as usize);
         }
+        self.save_last_source_path();
         self.load_folder(&self.db.sources());
         Ok(())
     }
 
     fn close_source(&mut self) -> Result<(), CommandError> {
         self.at = None;
+        self.save_last_source_path();
         self.session = None;
         self.update_folder(&[], &[]);
         self.update_matching();
@@ -2197,6 +2275,7 @@ impl library::Commands for LibraryEngine {
     fn visit(&mut self) -> Result<(), CommandError> {
         let mut loaded_now = false;
         if !self.full_loaded {
+            self.restore_saved_source_path();
             self.load();
             loaded_now = true;
         }

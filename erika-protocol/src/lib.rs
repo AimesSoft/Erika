@@ -381,6 +381,7 @@ pub mod erika {
         pub load_danmaku_before_play: bool,
         pub sync_storage: bool,
         pub merge_seasons: bool,
+        pub library_sources_only: bool,
         pub startup: StartupPage,
         pub playback_end: PlaybackEnd,
         pub language: InterfaceLanguage,
@@ -493,6 +494,8 @@ pub mod erika {
         LoadDanmakuBeforePlay,
         #[label(tr! { "zh-Hans" => "挂载本地弹幕", "en" => "Mount Local Danmaku" })]
         MountDanmaku,
+        #[label(tr! { "zh-Hans" => "仅显示来源并记住位置", "en" => "Show Sources Only and Remember Folder" })]
+        LibrarySourcesOnly,
         #[label(tr! { "zh-Hans" => "同步与存储", "en" => "Sync and Storage" })]
         SyncStorage,
         #[label(tr! { "zh-Hans" => "新番数据源", "en" => "New Shows Source" })]

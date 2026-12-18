@@ -172,6 +172,7 @@ pub fn default_preferences() -> Preferences {
         load_danmaku_before_play: false,
         sync_storage: true,
         merge_seasons: false,
+        library_sources_only: false,
         startup: StartupPage::Home,
         playback_end: PlaybackEnd::Next,
         language: InterfaceLanguage::System,

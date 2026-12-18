@@ -85,13 +85,15 @@ pub fn library_page(
             library_preview(library: library)
         } else {
             Column(gap: 0, padding_y: if window.compact { 0.0 } else { 6.0 }, appear: page_in) {
-                if !window.compact && !(draft.tab == LibraryTab::Sources && (library.matching.open || library.browsing)) {
+                if !window.compact && !((app.preferences.library_sources_only || draft.tab == LibraryTab::Sources) && (library.matching.open || library.browsing)) {
                     Column(gap: 0, padding_x: if window.tv { 56.0 } else if window.medium { 24.0 } else { 32.0 }) {
                         Row(gap: 12, align: center) {
                             Text(content: tr! { "zh-Hans" => "媒体库", "en" => "Library" }, style: large_title)
-                            library_tabs()
+                            if !app.preferences.library_sources_only {
+                                library_tabs()
+                            }
                             Spacer
-                            if draft.tab == LibraryTab::Sources {
+                            if app.preferences.library_sources_only || draft.tab == LibraryTab::Sources {
                                 if !window.tv {
                                     Menu(id: mount, label: tr! { "zh-Hans" => "挂载", "en" => "Mount" }, icon: "plus", shape: capsule, height: 32) {
                                         MenuItem(id: mount_local, label: tr! { "zh-Hans" => "本地文件夹", "en" => "Local folder" }, icon: "folder", pick: draft.folder, files: "folder") => library.add_folder(draft.folder, SourceContent::Anime)
@@ -113,7 +115,7 @@ pub fn library_page(
                     Column(gap: 0) { Spacer }
                     // The page owns one subscription. Neither its width nor the
                     // selected tab is part of the query's identity.
-                    Query(id: catalog, query: library.browse(if library.several_sources { draft.source } else { 0 }, draft.filter, draft.sort), presented: draft.tab == LibraryTab::Shows) |listing| {
+                    Query(id: catalog, query: library.browse(if library.several_sources { draft.source } else { 0 }, draft.filter, draft.sort), presented: !app.preferences.library_sources_only && draft.tab == LibraryTab::Shows) |listing| {
                         QueryStatusHeader {
                             if window.compact {
                                 Column(gap: 0, padding_x: 16) {
@@ -127,7 +129,7 @@ pub fn library_page(
                             library_shows_content(app: app, library: library, listing: listing)
                         }
                     }
-                    if draft.tab == LibraryTab::Sources {
+                    if app.preferences.library_sources_only || draft.tab == LibraryTab::Sources {
                         if window.compact {
                             library_sources_page(app: app, library: library)
                         } else {
@@ -249,7 +251,7 @@ pub fn library_phone_header(
                 Text(content: tr! { "zh-Hans" => "媒体库", "en" => "Library" }, style: large_title)
                 Spacer
                 ControlGroup(label: tr! { "zh-Hans" => "媒体库操作", "en" => "Library actions" }, height: 44) {
-                    if draft.tab == LibraryTab::Sources {
+                    if app.preferences.library_sources_only || draft.tab == LibraryTab::Sources {
                         Menu(id: mount_phone, label: tr! { "zh-Hans" => "挂载", "en" => "Mount" }, icon: "plus", style: icon) {
                             MenuItem(id: mount_local_phone, label: tr! { "zh-Hans" => "本地文件夹", "en" => "Local folder" }, icon: "folder", pick: draft.folder, files: "folder") => library.add_folder(draft.folder, SourceContent::Anime)
                             MenuItem(id: mount_shared_phone, label: tr! { "zh-Hans" => "NipaPlay共享媒体", "en" => "NipaPlay shared media" }, icon: "server.rack") => library.open_shared_mount()
@@ -261,12 +263,14 @@ pub fn library_phone_header(
                     Slot(id: phone_header_settings)
                 }
             }
-            Canvas(height: 2)
-            Row(gap: 10, align: center) {
-                library_tabs()
-                Spacer
-                if draft.tab == LibraryTab::Shows {
-                    library_zoom(app: app)
+            if !app.preferences.library_sources_only {
+                Canvas(height: 2)
+                Row(gap: 10, align: center) {
+                    library_tabs()
+                    Spacer
+                    if draft.tab == LibraryTab::Shows {
+                        library_zoom(app: app)
+                    }
                 }
             }
         }
