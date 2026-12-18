@@ -1621,3 +1621,147 @@ async function pluginRenderDanmaku(input) {
         .unwrap();
     let _ = std::fs::remove_dir_all(&plugin_dir);
 }
+
+#[test]
+fn async_lifecycle_and_non_dialog_results_never_open_empty_modal() {
+    let folder = folder();
+    let plugin_dir = write_erika_plugin(
+        &folder,
+        "src-async-init-silent",
+        json!({
+            "id": "test.async_init_silent",
+            "name": "局域网助手互联",
+            "version": "2.0.0",
+            "category": "tools",
+            "permissions": ["storage"],
+            "main": "main.js",
+        }),
+        r#"
+var pluginUIEntries = [
+  { id: 'raw_json', title: '返回状态JSON' },
+  { id: 'empty_text', title: '返回空文本' },
+  { id: 'async_text', title: '返回异步文本' },
+];
+async function pluginOnInitialize() {
+  storage.set('init_done', 1);
+  return JSON.stringify({ bridge_enabled: true, server_enabled: false });
+}
+async function pluginOnEvent(event) {
+  storage.set('event_done', event.name);
+  return { type: 'text', title: '不应该弹出', content: '事件返回值不应弹窗' };
+}
+async function pluginHandleUIAction(id) {
+  if (id === 'raw_json') {
+    storage.set('raw_done', 1);
+    return JSON.stringify({ bridge_enabled: true });
+  }
+  if (id === 'empty_text') {
+    storage.set('empty_done', 1);
+    return { type: 'text', title: '空弹窗', content: '   ' };
+  }
+  if (id === 'async_text') {
+    return { type: 'text', title: '异步成功', content: '操作已完成' };
+  }
+  return null;
+}
+"#,
+    );
+
+    let mut engine = ErikaEngine::default();
+    engine.plugins_wake();
+    engine
+        .import_plugin_command(MediaSource::file(&plugin_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        row(e, "test.async_init_silent").is_some_and(|p| p.loaded)
+            && e.plugins
+                .saved
+                .storage
+                .get("test.async_init_silent")
+                .and_then(|s| s.get("init_done"))
+                .is_some_and(|v| v == "1")
+    });
+    // Pump a few extra wakes to ensure the resolved async init promise (`__later` tag=0)
+    // has been drained and processed without opening a message modal.
+    for _ in 0..5 {
+        engine.plugins_wake();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !engine.state.plugin_panel.has_message,
+        "async pluginOnInitialize must not open plugin_message modal, got title={:?} msg={:?}",
+        engine.state.plugin_panel.message_title,
+        engine.state.plugin_panel.message
+    );
+
+    // Async pluginOnEvent returning a text-shaped object must also stay silent.
+    engine.plugin_event("play", json!({}));
+    settle(&mut engine, |e| {
+        e.plugins
+            .saved
+            .storage
+            .get("test.async_init_silent")
+            .and_then(|s| s.get("event_done"))
+            .is_some_and(|v| v == "\"play\"")
+    });
+    for _ in 0..5 {
+        engine.plugins_wake();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!engine.state.plugin_panel.has_message);
+
+    // Action returning raw JSON string or empty text content must not open an empty modal.
+    engine
+        .plugin_setting_action_command("test.async_init_silent".into(), "raw_json".into())
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.plugins
+            .saved
+            .storage
+            .get("test.async_init_silent")
+            .and_then(|s| s.get("raw_done"))
+            .is_some_and(|v| v == "1")
+    });
+    for _ in 0..5 {
+        engine.plugins_wake();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!engine.state.plugin_panel.has_message);
+
+    engine
+        .plugin_setting_action_command("test.async_init_silent".into(), "empty_text".into())
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.plugins
+            .saved
+            .storage
+            .get("test.async_init_silent")
+            .and_then(|s| s.get("empty_done"))
+            .is_some_and(|v| v == "1")
+    });
+    for _ in 0..5 {
+        engine.plugins_wake();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!engine.state.plugin_panel.has_message);
+
+    // Async action returning a valid `{ type: 'text', title, content }` must still open the modal.
+    engine
+        .plugin_setting_action_command("test.async_init_silent".into(), "async_text".into())
+        .unwrap();
+    settle(&mut engine, |e| e.state.plugin_panel.has_message);
+    assert_eq!(engine.state.plugin_panel.message_title, "异步成功");
+    assert_eq!(engine.state.plugin_panel.message, "操作已完成");
+    assert!(
+        engine
+            .plugins
+            .later
+            .values()
+            .all(|p| !matches!(p, Purpose::Action(_)))
+    );
+
+    engine
+        .uninstall_plugin_command("test.async_init_silent".into())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}

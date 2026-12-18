@@ -22,8 +22,8 @@ pub enum Purpose {
     Load,
     /// `pluginOnEvent`; its calls are all that counts.
     Event,
-    /// `pluginHandleUIAction` for a settings entry.
-    Action(String),
+    /// `pluginHandleUIAction` for a settings entry, by the engine's tag.
+    Action(u64),
     /// A link to resolve, by the engine's tag.
     Resolve(u64),
     /// The comments of a load, passed along the plugins in turn.
@@ -263,7 +263,7 @@ mod tests {
             None,
             &json!({}),
             7,
-            Purpose::Action("test".into()),
+            Purpose::Action(7),
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut methods = Vec::new();

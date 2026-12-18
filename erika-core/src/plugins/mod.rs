@@ -2022,6 +2022,10 @@ impl ErikaEngine {
             Err(error) => {
                 match purpose {
                     Purpose::Load => self.plugin_failed(id, error),
+                    Purpose::Action(tag) => {
+                        self.plugins.later.remove(&tag);
+                        eprintln!("erika: plugin {id}: {error}");
+                    }
                     Purpose::Resolve(_)
                     | Purpose::Suggest(_)
                     | Purpose::Danmaku(_)
@@ -2084,15 +2088,19 @@ impl ErikaEngine {
                 self.update_plugin_cache(id);
             }
         }
-        if let Purpose::Action(_) = purpose
-            && error.is_none()
+        let pending = reply.get("pending").and_then(Value::as_bool) == Some(true);
+        if let Purpose::Action(tag) = purpose
+            && !pending
         {
-            self.plugin_said(id, reply.get("value"));
-            if self
-                .active_danmaku_engine()
-                .is_some_and(|(plugin_id, _)| plugin_id == id)
-            {
-                self.reapply_active_danmaku_engine();
+            self.plugins.later.remove(&tag);
+            if error.is_none() {
+                self.plugin_said(id, reply.get("value"));
+                if self
+                    .active_danmaku_engine()
+                    .is_some_and(|(plugin_id, _)| plugin_id == id)
+                {
+                    self.reapply_active_danmaku_engine();
+                }
             }
         }
         let calls = reply
@@ -2170,7 +2178,6 @@ impl ErikaEngine {
                 }
             }
         }
-        let pending = reply.get("pending").and_then(Value::as_bool) == Some(true);
         if pending && let Some(runtime) = self.plugins.runtimes.get_mut(id) {
             // Drain any `__later` / follow-up calls queued by resolved microtasks
             // after `__erikaReply` returned synchronously.
@@ -2197,7 +2204,11 @@ impl ErikaEngine {
             Some(value) => value.clone(),
             None => Value::Null,
         };
-        if !value.is_object() {
+        if !value.is_object() || text_of(&value, "type") != "text" {
+            return;
+        }
+        let content = text_of(&value, "content");
+        if content.trim().is_empty() {
             return;
         }
         let name = self
@@ -2206,10 +2217,7 @@ impl ErikaEngine {
             .map(|p| p.pack.name.clone())
             .unwrap_or_default();
         let title = text_of(&value, "title");
-        self.show_plugin_message(
-            if title.is_empty() { name } else { title },
-            text_of(&value, "content"),
-        );
+        self.show_plugin_message(if title.is_empty() { name } else { title }, content);
     }
 
     fn show_plugin_message(&mut self, title: String, message: String) {
@@ -3048,13 +3056,27 @@ impl ErikaEngine {
         if tag == 0 {
             if let Some(error) = error {
                 eprintln!("erika: plugin {id}: {error}");
-            } else {
-                self.plugin_said(id, value.as_ref());
             }
             return;
         }
         if let Some(purpose) = self.plugins.later.get(&tag).cloned() {
-            self.plugin_hook_answered(id, purpose, value, error);
+            match purpose {
+                Purpose::Action(action_tag) => {
+                    self.plugins.later.remove(&action_tag);
+                    if let Some(error) = error {
+                        eprintln!("erika: plugin {id}: {error}");
+                    } else {
+                        self.plugin_said(id, value.as_ref());
+                        if self
+                            .active_danmaku_engine()
+                            .is_some_and(|(plugin_id, _)| plugin_id == id)
+                        {
+                            self.reapply_active_danmaku_engine();
+                        }
+                    }
+                }
+                other => self.plugin_hook_answered(id, other, value, error),
+            }
         }
     }
 
@@ -3512,15 +3534,16 @@ impl ErikaEngine {
             && self.plugins.find(id).is_some_and(|p| p.loaded)
         {
             let snapshot = self.plugin_snapshot(id);
-            if let Some(runtime) = self.plugins.runtimes.get_mut(id) {
-                runtime.invoke(
-                    "handleAction",
-                    Some(&json!(entry)),
-                    &snapshot,
-                    0,
-                    Purpose::Action(entry.to_string()),
-                );
-            }
+            self.plugins.next_tag += 1;
+            let tag = self.plugins.next_tag;
+            self.plugins.invoke(
+                id,
+                "handleAction",
+                Some(&json!(entry)),
+                &snapshot,
+                tag,
+                Purpose::Action(tag),
+            );
             // Polled once now, the evaluation wakes the engine when it finishes;
             // a command alone wakes nothing, and the answer would wait for
             // whatever woke the engine next.
