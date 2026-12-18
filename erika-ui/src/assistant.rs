@@ -1,13 +1,17 @@
 //! Both presentations render the same engine state. Dismissing one only updates the window draft.
 use crate::ErikaDraft;
 use bern::prelude::*;
-use erika_protocol::erika::{self, ChatActivity, ChatHistoryRow, ChatLine, ChatRole, DocBlock, DocKind};
+use erika_protocol::erika::{
+    self, ChatActivity, ChatHistoryRow, ChatLine, ChatProvider, ChatRole, DocBlock, DocKind,
+};
 
 #[bern::session]
 pub struct ChatDraft {
     pub prompt: String,
+    pub provider: ChatProvider,
     pub endpoint: String,
     pub model: String,
+    pub cli_command: String,
     pub key: String,
     pub api_open: bool,
     pub history_open: bool,
@@ -40,17 +44,61 @@ pub fn assistant_popover(app: erika::Client, #[content] context: String, library
 #[component]
 pub fn assistant_settings(app: erika::Client, #[session] draft: ChatDraft) -> impl View {
     ui! {
-        Column(width: 292, gap: 10, align: leading, tint: text.primary) {
-            Text(content: tr! { "zh-Hans" => "API 设置", "en" => "API settings" }, style: headline)
-            TextInput(id: endpoint, label: tr! { "zh-Hans" => "API 地址", "en" => "API URL" }, value: draft.endpoint, prompt: app.chat.endpoint)
-            TextInput(id: model, label: tr! { "zh-Hans" => "模型", "en" => "Model" }, value: draft.model, prompt: app.chat.model)
-            TextInput(id: key, label: tr! { "zh-Hans" => "API 密钥", "en" => "API key" }, value: draft.key, kind: secure, clear_key: app.chat.saved)
-            if app.chat.has_key {
-                Button(id: forget_key, variant: chat_action, label: tr! { "zh-Hans" => "清除已保存的密钥", "en" => "Clear saved key" }, prominence: plain, enabled: !app.chat.busy) => app.chat_clear_key()
+        Column(width: 312, gap: 10, align: leading, tint: text.primary) {
+            Watch(value: app.chat.profile_rev) => draft.provider.set(app.chat.provider)
+            Watch(value: app.chat.profile_rev) => draft.endpoint.set(app.chat.endpoint)
+            Watch(value: app.chat.profile_rev) => draft.model.set(app.chat.model)
+            Watch(value: app.chat.profile_rev) => draft.cli_command.set(app.chat.cli_command)
+            Watch(value: draft.api_open) => draft.provider.set(app.chat.provider)
+            Watch(value: draft.api_open) => draft.endpoint.set(app.chat.endpoint)
+            Watch(value: draft.api_open) => draft.model.set(app.chat.model)
+            Watch(value: draft.api_open) => draft.cli_command.set(app.chat.cli_command)
+            Text(content: tr! { "zh-Hans" => "助手设置", "en" => "Assistant settings" }, style: headline)
+            if app.chat.cli_supported {
+                Picker(id: provider, label: tr! { "zh-Hans" => "方式", "en" => "Backend" }, value: draft.provider, style: menu)
+            }
+            if draft.provider == ChatProvider::Api {
+                TextInput(id: endpoint, label: tr! { "zh-Hans" => "API 地址", "en" => "API URL" }, value: draft.endpoint, prompt: tr! { "zh-Hans" => "https://api.openai.com/v1", "en" => "https://api.openai.com/v1" })
+                TextInput(id: model, label: tr! { "zh-Hans" => "模型", "en" => "Model" }, value: draft.model, prompt: tr! { "zh-Hans" => "gpt-4o-mini", "en" => "gpt-4o-mini" })
+                if app.chat.has_key {
+                    TextInput(id: key_saved, label: tr! { "zh-Hans" => "API 密钥", "en" => "API key" }, value: draft.key, prompt: tr! { "zh-Hans" => "已保存，留空保持不变", "en" => "Saved (leave blank to keep)" }, kind: secure, clear_key: app.chat.saved)
+                    Button(id: forget_key, variant: chat_action, label: tr! { "zh-Hans" => "清除已保存的密钥", "en" => "Clear saved key" }, prominence: plain, enabled: !app.chat.busy) => app.chat_clear_key()
+                } else {
+                    TextInput(id: key, label: tr! { "zh-Hans" => "API 密钥", "en" => "API key" }, value: draft.key, prompt: tr! { "zh-Hans" => "sk-...", "en" => "sk-..." }, kind: secure, clear_key: app.chat.saved)
+                }
+            } else {
+                match draft.provider {
+                    ChatProvider::Agy => {
+                        if app.chat.detected_agy != "" {
+                            TextInput(id: agy_path, label: tr! { "zh-Hans" => "CLI 路径", "en" => "CLI path" }, value: draft.cli_command, prompt: app.chat.detected_agy)
+                        } else {
+                            TextInput(id: agy_path_missing, label: tr! { "zh-Hans" => "CLI 路径", "en" => "CLI path" }, value: draft.cli_command, prompt: tr! { "zh-Hans" => "自动检测（未找到）", "en" => "Auto-detect (not found)" })
+                        }
+                    }
+                    ChatProvider::Claude => {
+                        if app.chat.detected_claude != "" {
+                            TextInput(id: claude_path, label: tr! { "zh-Hans" => "CLI 路径", "en" => "CLI path" }, value: draft.cli_command, prompt: app.chat.detected_claude)
+                        } else {
+                            TextInput(id: claude_path_missing, label: tr! { "zh-Hans" => "CLI 路径", "en" => "CLI path" }, value: draft.cli_command, prompt: tr! { "zh-Hans" => "自动检测（未找到）", "en" => "Auto-detect (not found)" })
+                        }
+                    }
+                    ChatProvider::Codex => {
+                        if app.chat.detected_codex != "" {
+                            TextInput(id: codex_path, label: tr! { "zh-Hans" => "CLI 路径", "en" => "CLI path" }, value: draft.cli_command, prompt: app.chat.detected_codex)
+                        } else {
+                            TextInput(id: codex_path_missing, label: tr! { "zh-Hans" => "CLI 路径", "en" => "CLI path" }, value: draft.cli_command, prompt: tr! { "zh-Hans" => "自动检测（未找到）", "en" => "Auto-detect (not found)" })
+                        }
+                    }
+                    ChatProvider::CustomCli => {
+                        TextInput(id: custom_cli, label: tr! { "zh-Hans" => "CLI 命令", "en" => "CLI command" }, value: draft.cli_command, prompt: tr! { "zh-Hans" => "例如：my-agent --prompt {{prompt}}", "en" => "e.g. my-agent --prompt {{prompt}}" })
+                    }
+                    ChatProvider::Api => {}
+                }
+                TextInput(id: cli_model, label: tr! { "zh-Hans" => "模型", "en" => "Model" }, value: draft.model, prompt: tr! { "zh-Hans" => "默认模型", "en" => "Default model" })
             }
             Row(gap: 8) {
-                Button(id: test, label: tr! { "zh-Hans" => "测试连接", "en" => "Test connection" }, enabled: !app.chat.busy) => app.chat_test(draft.endpoint, draft.model, draft.key)
-                Button(id: save, label: tr! { "zh-Hans" => "保存", "en" => "Save" }, prominence: prominent, enabled: !app.chat.busy) => app.chat_save(draft.endpoint, draft.model, draft.key)
+                Button(id: test, label: tr! { "zh-Hans" => "测试连接", "en" => "Test connection" }, enabled: !app.chat.busy) => app.chat_test(draft.provider, draft.endpoint, draft.model, draft.cli_command, draft.key)
+                Button(id: save, label: tr! { "zh-Hans" => "保存", "en" => "Save" }, prominence: prominent, enabled: !app.chat.busy) => app.chat_save(draft.provider, draft.endpoint, draft.model, draft.cli_command, draft.key)
             }
             if app.chat.notice != "" { Text(content: app.chat.notice, style: caption) }
         }
@@ -252,7 +300,7 @@ pub fn chat_top_bar(mac_bar: bool, #[session] draft: ChatDraft) -> impl View {
     ui! {
         NativeView(id: top_bar, label: tr! { "zh-Hans" => "助手顶栏", "en" => "Assistant header" }, swiftui: "chat_top_bar.swift", web: "chat_top_bar.web.js") {
             NativeValue(name: mac_bar, value: mac_bar)
-            NativeAction(id: toggle_api, label: tr! { "zh-Hans" => "API 设置", "en" => "API settings" }) => draft.api_open.set(!draft.api_open)
+            NativeAction(id: toggle_api, label: tr! { "zh-Hans" => "助手设置", "en" => "Assistant settings" }) => draft.api_open.set(!draft.api_open)
             Fallback {
                 Canvas(height: if mac_bar { 88 } else { 72 }) {
                     Shape(kind: rect, corner: 0, fill: surface.canvas, fade: down, opacity: 0.92)
@@ -285,7 +333,7 @@ pub fn chat_controls(
                     }
                 }
                 Spacer
-                PopoverButton(id: chat_api, icon: "slider.horizontal.3", label: tr! { "zh-Hans" => "API 设置", "en" => "API settings" }, height: 36, font_size: 17, shape: capsule, placement: below, presented: draft.api_open) {
+                PopoverButton(id: chat_api, icon: "slider.horizontal.3", label: tr! { "zh-Hans" => "助手设置", "en" => "Assistant settings" }, height: 36, font_size: 17, shape: capsule, placement: below, presented: draft.api_open) {
                     assistant_settings(app: app)
                 }
             }

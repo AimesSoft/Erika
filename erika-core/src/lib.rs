@@ -369,6 +369,7 @@ impl Default for ErikaEngine {
         #[cfg(feature = "bern-agent")]
         if engine.state.chat.enabled {
             engine.restore_chat_history();
+            engine.refresh_profile();
         }
         engine.show_speeds();
         engine.refresh_enhancements();
@@ -475,19 +476,23 @@ impl ErikaEngine {
 impl erika::Commands for ErikaEngine {
     fn chat_save(
         &mut self,
+        provider: erika::ChatProvider,
         endpoint: String,
         model: String,
+        cli_command: String,
         key: String,
     ) -> Result<(), CommandError> {
-        self.assistant_save(endpoint, model, key)
+        self.assistant_save(provider, endpoint, model, cli_command, key)
     }
     fn chat_test(
         &mut self,
+        provider: erika::ChatProvider,
         endpoint: String,
         model: String,
+        cli_command: String,
         key: String,
     ) -> Result<(), CommandError> {
-        self.assistant_test(endpoint, model, key)
+        self.assistant_test(provider, endpoint, model, cli_command, key)
     }
     fn chat_clear_key(&mut self) -> Result<(), CommandError> {
         self.assistant_clear_key()

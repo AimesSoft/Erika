@@ -1,5 +1,5 @@
 //! The window and sheet observe the same engine-owned conversation.
-use erika_protocol::erika::{ChatHistory, ChatState};
+use erika_protocol::erika::{ChatHistory, ChatProvider, ChatState};
 #[cfg(feature = "bern-agent")]
 mod history;
 #[cfg(feature = "bern-agent")]
@@ -13,8 +13,15 @@ pub(super) fn initial() -> ChatState {
         opened: 0,
         available: cfg!(feature = "bern-agent"),
         enabled: cfg!(feature = "bern-agent"),
+        provider: ChatProvider::Api,
+        cli_supported: false,
         endpoint: String::new(),
         model: String::new(),
+        cli_command: String::new(),
+        detected_agy: String::new(),
+        detected_claude: String::new(),
+        detected_codex: String::new(),
+        profile_rev: 0,
         has_key: false,
         notice: String::new(),
         busy: false,
@@ -59,16 +66,20 @@ mod inactive {
         pub(crate) fn set_assistant_enabled(&mut self, _enabled: bool) {}
         pub(crate) fn assistant_save(
             &mut self,
+            _provider: super::ChatProvider,
             _endpoint: String,
             _model: String,
+            _cli_command: String,
             _key: String,
         ) -> Result<(), CommandError> {
             disabled()
         }
         pub(crate) fn assistant_test(
             &mut self,
+            _provider: super::ChatProvider,
             _endpoint: String,
             _model: String,
+            _cli_command: String,
             _key: String,
         ) -> Result<(), CommandError> {
             disabled()
@@ -581,6 +592,12 @@ mod active {
         fallback: &str,
         sink: impl Fn(Update) + Send + Sync + 'static,
     ) -> Option<agent::RunHandle> {
+        if agent::settings()
+            .load()
+            .is_ok_and(|view| view.provider.is_cli())
+        {
+            return None;
+        }
         let reviewer = agent::current().ok()?.with_permissions(
             agent::CliPolicy::allow_only(std::iter::empty::<&str>()),
             |_: &Action| Decision::Deny,
@@ -632,7 +649,27 @@ mod active {
             _ => {}
         }))
     }
-    use bern::agent::{self, Action, Decision, Draft, Event, KeyChange};
+    use bern::agent::{self, Action, Decision, Draft, Event, KeyChange, Provider};
+
+    fn to_provider(kind: &super::ChatProvider) -> Provider {
+        match kind {
+            super::ChatProvider::Api => Provider::Api,
+            super::ChatProvider::Agy => Provider::Agy,
+            super::ChatProvider::Claude => Provider::Claude,
+            super::ChatProvider::Codex => Provider::Codex,
+            super::ChatProvider::CustomCli => Provider::CustomCli,
+        }
+    }
+
+    fn from_provider(provider: Provider) -> super::ChatProvider {
+        match provider {
+            Provider::Api => super::ChatProvider::Api,
+            Provider::Agy => super::ChatProvider::Agy,
+            Provider::Claude => super::ChatProvider::Claude,
+            Provider::Codex => super::ChatProvider::Codex,
+            Provider::CustomCli => super::ChatProvider::CustomCli,
+        }
+    }
     enum Update {
         Agent(Event),
         Command(String, String),
@@ -775,20 +812,35 @@ mod active {
         CommandError::new(e.code, e.message)
     }
     impl ErikaEngine {
-        pub(super) fn refresh_profile(&mut self) {
+        pub(crate) fn refresh_profile(&mut self) {
             if let Ok(view) = agent::settings().load() {
+                self.state.chat.provider = from_provider(view.provider);
+                self.state.chat.cli_supported = view.cli_supported;
                 self.state.chat.endpoint = view.base_url;
                 self.state.chat.model = view.model;
+                self.state.chat.cli_command = view.cli_command;
                 self.state.chat.has_key = view.has_key;
+                if view.cli_supported {
+                    self.state.chat.detected_agy =
+                        agent::detect_cli(Provider::Agy).unwrap_or_default();
+                    self.state.chat.detected_claude =
+                        agent::detect_cli(Provider::Claude).unwrap_or_default();
+                    self.state.chat.detected_codex =
+                        agent::detect_cli(Provider::Codex).unwrap_or_default();
+                }
+                self.state.chat.profile_rev += 1;
             }
         }
         fn draft(
             &self,
+            provider: super::ChatProvider,
             endpoint: String,
             model: String,
+            cli_command: String,
             key: String,
         ) -> Result<Draft, CommandError> {
             let current = agent::settings().load().map_err(error)?;
+            let provider = to_provider(&provider);
             let endpoint = if endpoint.trim().is_empty() {
                 current.base_url
             } else {
@@ -802,26 +854,39 @@ mod active {
                 KeyChange::Clear
             };
             Ok(Draft {
+                provider,
                 base_url: endpoint,
-                model: if model.trim().is_empty() {
+                model: if !provider.is_cli() && model.trim().is_empty() {
                     current.model
                 } else {
                     model
                 },
+                cli_command,
                 key,
             })
         }
         pub(super) fn save_settings(
             &mut self,
+            provider: super::ChatProvider,
             endpoint: String,
             model: String,
+            cli_command: String,
             key: String,
         ) -> Result<(), CommandError> {
-            let draft = self.draft(endpoint, model, key)?;
-            let previous = self.state.chat.endpoint.clone();
+            let draft = self.draft(provider, endpoint, model, cli_command, key)?;
+            let previous = (
+                self.state.chat.provider.clone(),
+                self.state.chat.endpoint.clone(),
+                self.state.chat.cli_command.clone(),
+            );
             agent::settings().save(&draft).map_err(error)?;
             self.refresh_profile();
-            if self.state.chat.endpoint != previous {
+            if (
+                self.state.chat.provider.clone(),
+                self.state.chat.endpoint.clone(),
+                self.state.chat.cli_command.clone(),
+            ) != previous
+            {
                 self.assistant_new_chat()?;
             }
             self.state.chat.saved += 1;
@@ -830,11 +895,13 @@ mod active {
         }
         pub(super) fn test_settings(
             &mut self,
+            provider: super::ChatProvider,
             endpoint: String,
             model: String,
+            cli_command: String,
             key: String,
         ) -> Result<(), CommandError> {
-            let draft = self.draft(endpoint, model, key)?;
+            let draft = self.draft(provider, endpoint, model, cli_command, key)?;
             let sink = self.sink();
             self.state.chat.busy = true;
             self.state.chat.notice = "正在测试连接…".into();
@@ -852,8 +919,10 @@ mod active {
         pub(super) fn delete_key(&mut self) -> Result<(), CommandError> {
             agent::settings()
                 .save(&Draft {
+                    provider: to_provider(&self.state.chat.provider),
                     base_url: self.state.chat.endpoint.clone(),
                     model: self.state.chat.model.clone(),
+                    cli_command: self.state.chat.cli_command.clone(),
                     key: KeyChange::Clear,
                 })
                 .map_err(error)?;
@@ -1215,7 +1284,7 @@ mod active {
                 self.chat.events.lock().unwrap().clear();
                 return;
             }
-            if self.state.chat.endpoint.is_empty() {
+            if self.state.chat.profile_rev == 0 {
                 self.refresh_profile();
             }
             let events = std::mem::take(&mut *self.chat.events.lock().unwrap());
@@ -1317,12 +1386,14 @@ mod active {
         }
         pub(crate) fn assistant_save(
             &mut self,
+            provider: super::ChatProvider,
             endpoint: String,
             model: String,
+            cli_command: String,
             key: String,
         ) -> Result<(), CommandError> {
             self.available()?;
-            let result = self.save_settings(endpoint, model, key);
+            let result = self.save_settings(provider, endpoint, model, cli_command, key);
             if let Err(e) = &result {
                 self.state.chat.notice = e.message.clone();
             }
@@ -1330,12 +1401,14 @@ mod active {
         }
         pub(crate) fn assistant_test(
             &mut self,
+            provider: super::ChatProvider,
             endpoint: String,
             model: String,
+            cli_command: String,
             key: String,
         ) -> Result<(), CommandError> {
             self.available()?;
-            self.test_settings(endpoint, model, key)
+            self.test_settings(provider, endpoint, model, cli_command, key)
         }
         pub(crate) fn assistant_clear_key(&mut self) -> Result<(), CommandError> {
             self.available()?;

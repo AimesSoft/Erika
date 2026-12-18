@@ -1637,6 +1637,19 @@ pub mod erika {
         pub empty: bool,
     }
     #[value]
+    pub enum ChatProvider {
+        #[label(tr! { "zh-Hans" => "API 接口", "en" => "API" })]
+        Api,
+        #[label(tr! { "zh-Hans" => "Antigravity (agy)", "en" => "Antigravity (agy)" })]
+        Agy,
+        #[label(tr! { "zh-Hans" => "Claude Code", "en" => "Claude Code" })]
+        Claude,
+        #[label(tr! { "zh-Hans" => "Codex CLI", "en" => "Codex CLI" })]
+        Codex,
+        #[label(tr! { "zh-Hans" => "自定义 CLI", "en" => "Custom CLI" })]
+        CustomCli,
+    }
+    #[value]
     pub struct ChatState {
         pub threads: Vec<ChatThread>,
         pub thread_id: String,
@@ -1645,10 +1658,21 @@ pub mod erika {
         /// Whether this build includes the built-in assistant.
         pub available: bool,
         pub enabled: bool,
+        pub provider: ChatProvider,
+        pub cli_supported: bool,
         #[content]
         pub endpoint: String,
         #[content]
         pub model: String,
+        #[content]
+        pub cli_command: String,
+        #[content]
+        pub detected_agy: String,
+        #[content]
+        pub detected_claude: String,
+        #[content]
+        pub detected_codex: String,
+        pub profile_rev: i64,
         pub has_key: bool,
         #[content]
         pub notice: String,
@@ -1846,14 +1870,18 @@ pub mod erika {
     pub trait Commands {
         fn chat_save(
             &mut self,
+            provider: ChatProvider,
             endpoint: String,
             model: String,
+            cli_command: String,
             key: String,
         ) -> Result<(), CommandError>;
         fn chat_test(
             &mut self,
+            provider: ChatProvider,
             endpoint: String,
             model: String,
+            cli_command: String,
             key: String,
         ) -> Result<(), CommandError>;
         fn chat_clear_key(&mut self) -> Result<(), CommandError>;
