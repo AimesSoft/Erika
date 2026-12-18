@@ -112,6 +112,13 @@ pub struct LibraryEngine {
     missing: HashSet<i64>,
     /// Sources whose scan the user started, which say when it is done.
     announce: HashSet<i64>,
+    /// Sources that received another scan request while already scanning or
+    /// matching, so they run one follow-up scan as soon as the current pass ends.
+    pending_rescan: HashSet<i64>,
+    /// Sources whose previously `pending`/`failed` undecided files should be
+    /// re-attempted on the next matching pass (explicit rescan, new download,
+    /// sign-in, or content-type change).
+    retry_sources: HashSet<i64>,
     /// The folder being browsed: its source and the names leading to it.
     at: Option<(i64, Vec<String>)>,
     session: Option<Session>,
@@ -231,6 +238,19 @@ fn no_folder() -> LibraryFolder {
     }
 }
 
+/// Whether a previously saved recognition job ran without a dandanplay
+/// account token, so signing in later should automatically retry it.
+#[cfg(not(target_arch = "wasm32"))]
+fn job_missed_sign_in(payload: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return false;
+    };
+    value
+        .pointer("/result/recognition_error")
+        .and_then(|v| v.as_str())
+        .is_some_and(|msg| msg.contains("登录"))
+}
+
 /// The folder a source is, on this device.
 fn root_of(source: &Source) -> Option<PathBuf> {
     bern::files::file_path(&source.location)
@@ -335,6 +355,8 @@ impl LibraryEngine {
             metadata: erika_catalog::Client::built_in("zh-CN").expect("built-in metadata endpoint"),
             missing: HashSet::new(),
             announce: HashSet::new(),
+            pending_rescan: HashSet::new(),
+            retry_sources: HashSet::new(),
             at: None,
             session: None,
             started: false,
@@ -662,9 +684,10 @@ impl LibraryEngine {
         }
     }
 
-    /// Scan source `id`, unless it is being scanned.
+    /// Scan source `id`, or queue one follow-up scan if it is already busy.
     fn start_scan(&mut self, id: i64) {
         if self.busy.contains_key(&id) {
+            self.pending_rescan.insert(id);
             return;
         }
         if let Some(source) = self
@@ -742,9 +765,10 @@ impl LibraryEngine {
                 )
             })
             .collect();
+        let skip = scan::SkipPaths::parse(self.db.setting("downloads.active_v1").as_deref());
         self.busy.insert(id, Busy::Scanning { done: 0, total: 0 });
         in_background(&self.inbox, move |send| {
-            scan::scan(&root, &known, &|done| {
+            scan::scan(&root, &known, &skip, &|done| {
                 send(Done::Scan(id, ticket.clone(), done))
             })
         });
@@ -802,6 +826,7 @@ impl LibraryEngine {
                     self.busy.remove(&id);
                     if failed {
                         self.missing.insert(id);
+                        self.pending_rescan.remove(&id);
                         if self.announce.remove(&id) {
                             self.notify(LibraryNotice::FolderUnreadable);
                         }
@@ -817,6 +842,7 @@ impl LibraryEngine {
             eprintln!("erika: source scan result rejected: {error}");
             self.scans.remove(&id);
             self.busy.remove(&id);
+            self.pending_rescan.remove(&id);
             self.missing.insert(id);
             if self.announce.remove(&id) {
                 self.notify(LibraryNotice::FolderUnreadable);
@@ -852,6 +878,9 @@ impl LibraryEngine {
             "series" => Some(erika_catalog::Kind::Tv),
             _ => None,
         };
+        let retry_unresolved = self.retry_sources.remove(&id);
+        let signed_in = erika_dandanplay::token().is_some();
+        let source_root = root_of(&source);
         let mut videos = std::collections::VecDeque::new();
         let mut files = HashSet::new();
         for seen in self
@@ -872,15 +901,34 @@ impl LibraryEngine {
             let revision = self.db.catalog_revision(file)?;
             let previous = self.db.catalog_file_job(file, erika_store::now())?;
             if previous.as_ref().is_some_and(|job| {
-                job.input_revision == revision
-                    && (matches!(job.state.as_str(), "running" | "pending" | "failed")
-                        || (job.state == "retry" && job.next_attempt > erika_store::now()))
+                if job.input_revision != revision {
+                    return false;
+                }
+                if job.state == "running" {
+                    return true;
+                }
+                if job.state == "retry" {
+                    return job.next_attempt > erika_store::now();
+                }
+                if matches!(job.state.as_str(), "pending" | "failed") {
+                    if retry_unresolved {
+                        return false;
+                    }
+                    let missed_sign_in = signed_in && job_missed_sign_in(&job.payload);
+                    return !missed_sign_in;
+                }
+                false
             }) {
                 continue;
             }
-            let name = self.name_of(&seen.url, &[]);
-            let directory = bern::files::file_path(&seen.url)
-                .and_then(|p| p.parent().map(|p| p.to_string_lossy().into_owned()))
+            let rel_parts = source_root
+                .as_deref()
+                .and_then(|root| parts(root, &seen.url))
+                .unwrap_or_default();
+            let name = self.name_of(&seen.url, &rel_parts);
+            let directory = rel_parts
+                .get(rel_parts.len().wrapping_sub(2))
+                .cloned()
                 .unwrap_or_default();
             let job = match previous.filter(|j| j.state == "queued" && j.input_revision == revision)
             {
@@ -910,7 +958,7 @@ impl LibraryEngine {
             });
         }
         if videos.is_empty() {
-            self.finish(id);
+            self.complete_or_rescan(id);
             return Ok(());
         }
         self.match_runs.insert(
@@ -956,7 +1004,7 @@ impl LibraryEngine {
         if batch.is_empty() {
             self.match_runs.remove(&id);
             self.busy.remove(&id);
-            self.finish(id);
+            self.complete_or_rescan(id);
             return;
         }
         self.busy.insert(
@@ -972,6 +1020,16 @@ impl LibraryEngine {
                 send(Done::Match(id, generation.clone(), event))
             });
         });
+    }
+
+    /// Start a queued follow-up scan if one arrived while `id` was busy;
+    /// otherwise announce completion when the user asked.
+    fn complete_or_rescan(&mut self, id: i64) {
+        if self.pending_rescan.remove(&id) {
+            self.start_scan(id);
+        } else {
+            self.finish(id);
+        }
     }
 
     /// Source `id` is scanned and matched: say so when the user asked.
@@ -991,17 +1049,20 @@ impl LibraryEngine {
 
     /// Take in what the other threads came back with.
     fn take_done(&mut self) -> bool {
-        let done: Vec<Done> = std::mem::take(
-            &mut *self
-                .inbox
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
-        if done.is_empty() {
-            return false;
-        }
+        let mut any = false;
         let mut changed = false;
-        for done in done {
+        loop {
+            let done: Vec<Done> = std::mem::take(
+                &mut *self
+                    .inbox
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            if done.is_empty() {
+                break;
+            }
+            any = true;
+            for done in done {
             match done {
                 Done::SharedMount(request, name, address, result) => {
                     if request != self.shared_request || !self.state.shared_prompt {
@@ -1038,10 +1099,11 @@ impl LibraryEngine {
                             self.import_shared(id, &videos);
                             self.missing.remove(&id);
                             changed = true;
-                            self.finish(id);
+                            self.complete_or_rescan(id);
                         }
                         Err(_) => {
                             self.missing.insert(id);
+                            self.pending_rescan.remove(&id);
                             self.announce.remove(&id);
                         }
                     }
@@ -1103,6 +1165,7 @@ impl LibraryEngine {
                         }
                         Err(_) => {
                             self.missing.insert(id);
+                            self.pending_rescan.remove(&id);
                             self.announce.remove(&id);
                         }
                     }
@@ -1154,6 +1217,10 @@ impl LibraryEngine {
                     changed |= self.take_api(reply);
                 }
             }
+        }
+        }
+        if !any {
+            return false;
         }
         if changed {
             self.load();
@@ -1601,7 +1668,12 @@ impl library::Commands for LibraryEngine {
     fn account_changed(&mut self, signed_in: bool) -> Result<(), CommandError> {
         if signed_in {
             for source in self.db.sources() {
-                self.start_matching(source.id);
+                self.retry_sources.insert(source.id);
+                if self.busy.contains_key(&source.id) {
+                    self.pending_rescan.insert(source.id);
+                } else {
+                    self.start_matching(source.id);
+                }
             }
         }
         self.load();
@@ -1632,6 +1704,7 @@ impl library::Commands for LibraryEngine {
             .add_source("folder", &name, &location, content_text(&content))
         {
             self.announce.insert(id);
+            self.retry_sources.insert(id);
             self.start_scan(id);
         }
         self.load();
@@ -1791,7 +1864,12 @@ impl library::Commands for LibraryEngine {
             name: known.name,
             content,
         });
-        self.start_matching(source);
+        self.retry_sources.insert(source);
+        if self.busy.contains_key(&source) {
+            self.pending_rescan.insert(source);
+        } else {
+            self.start_matching(source);
+        }
         self.load();
         Ok(())
     }
@@ -1801,6 +1879,7 @@ impl library::Commands for LibraryEngine {
             return Err(unknown_source());
         }
         self.announce.insert(source);
+        self.retry_sources.insert(source);
         self.start_scan(source);
         self.load_status();
         Ok(())
@@ -1821,6 +1900,8 @@ impl library::Commands for LibraryEngine {
         }
         self.db.set_setting(&remote::token_setting(source), None);
         self.busy.remove(&source);
+        self.pending_rescan.remove(&source);
+        self.retry_sources.remove(&source);
         self.missing.remove(&source);
         self.notify(LibraryNotice::Removed { name: known.name });
         self.load();
@@ -2118,7 +2199,9 @@ impl library::Engine for LibraryEngine {
             self.started = true;
             started_now = true;
             for source in self.db.sources() {
-                self.start_scan(source.id);
+                if !self.busy.contains_key(&source.id) {
+                    self.start_scan(source.id);
+                }
             }
             self.take_done();
             self.load();

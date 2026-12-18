@@ -45,9 +45,40 @@ static TAGS: LazyLock<Regex> = LazyLock::new(|| {
 });
 static BRACKETS: LazyLock<Regex> = LazyLock::new(|| re(r"\[([^\]]*)\]|【([^】]*)】"));
 
+/// Strip directory path prefixes (absolute POSIX/Windows paths or backslash
+/// paths) while preserving slashes inside bare titles like `Fate/stay night`
+/// or bilingual titles like `中文名 / Romaji`.
+fn basename(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    let is_windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let looks_like_path = name.starts_with('/')
+        || name.starts_with("./")
+        || name.starts_with("../")
+        || is_windows_drive
+        || name.contains('\\');
+    if !looks_like_path {
+        return name;
+    }
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\\' {
+            start = i + 1;
+        } else if b == b'/' {
+            let spaced = i > 0 && bytes[i - 1] == b' ' && bytes.get(i + 1) == Some(&b' ');
+            if !spaced {
+                start = i + 1;
+            }
+        }
+    }
+    &name[start..]
+}
+
 pub fn parse(name: &str) -> NameHints {
     // Paths are used locally only. Network callers send their basename.
-    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let name = basename(name);
     let stem = name
         .rsplit_once('.')
         .filter(|(_, ext)| {
@@ -142,15 +173,30 @@ pub fn parse(name: &str) -> NameHints {
         }
     }
     let title = &stem[..cut];
-    let mut variants = vec![title.to_string()];
-    if title.starts_with('[') || title.starts_with('【') {
+    let stripped = if title.starts_with('[') || title.starts_with('【') {
         if let Some(first) = BRACKETS.find(title) {
             hints.release_group = Some(first.as_str().trim_matches(['[', ']', '【', '】']).into());
             let rest = title[first.end()..].trim();
-            if !rest.is_empty() {
-                variants.insert(0, rest.into());
+            if !rest.is_empty() { rest } else { title }
+        } else {
+            title
+        }
+    } else {
+        title
+    };
+    // Bilingual fansub filenames often pair Chinese and Romaji/English titles
+    // with ` / ` or `／` (while keeping single titles like `Fate/stay night` intact).
+    let mut variants = Vec::new();
+    for segment in stripped.split('／') {
+        for part in segment.split(" / ") {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                variants.push(trimmed.to_string());
             }
         }
+    }
+    if variants.is_empty() {
+        variants.push(stripped.to_string());
     }
     for variant in variants {
         let clean = TAGS.replace_all(&variant, " ");
@@ -341,5 +387,15 @@ mod tests {
         let h = with_directory("[LoliHouse] Show - 04 [WebRip].mkv", "青之芦苇 第二季");
         assert_eq!(h.season, Some(2));
         assert!(h.titles.iter().any(|t| t == "青之芦苇"));
+    }
+    #[test]
+    fn bilingual_fansub_titles_split_cleanly_without_group_pollution() {
+        let h = parse("[LoliHouse] 葬送的芙莉莲 / Sousou no Frieren - 01 [WebRip 1080p].mkv");
+        assert_eq!(h.release_group.as_deref(), Some("LoliHouse"));
+        assert_eq!(h.episodes, [1]);
+        assert_eq!(h.titles, ["葬送的芙莉莲", "Sousou no Frieren"]);
+
+        let fate = parse("[ANi] Fate/stay night - 01 [1080P].mp4");
+        assert_eq!(fate.titles, ["Fate/stay night"]);
     }
 }

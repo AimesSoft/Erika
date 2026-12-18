@@ -228,9 +228,12 @@ struct Folder(std::path::PathBuf);
 
 impl Folder {
     fn new(files: &[&str]) -> Folder {
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "erika-library-{}-{}",
+            "erika-library-{}-{}-{}",
             std::process::id(),
+            seq,
             files.len()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -545,4 +548,57 @@ fn names_sort_as_people_count() {
     let mut names = vec!["10.mkv", "2.mkv", "1.mkv", "b", "a"];
     names.sort_by(|a, b| natural(a, b));
     assert_eq!(names, ["1.mkv", "2.mkv", "10.mkv", "a", "b"]);
+}
+
+#[test]
+fn scan_skips_active_downloads_and_queues_follow_up_rescan_and_retries_pending() {
+    let folder = Folder::new(&[
+        "InProgress/[LoliHouse] Show - 01.mkv",
+        "Done.mkv",
+    ]);
+    let (metadata, mut engine) = engine();
+    let in_progress_dir = bern::media::MediaSource::file(folder.0.join("InProgress")).url;
+    engine
+        .db
+        .set_setting("downloads.active_v1", Some(&format!("D\t{in_progress_dir}")));
+
+    // Initial scan skips the in-progress download folder and only sees `Done.mkv`.
+    engine
+        .add_folder(MediaSource::file(&folder.0), SourceContent::Anime)
+        .unwrap();
+    engine.wake();
+    let source = engine.state.sources[0].clone();
+    assert_eq!(source.status, SourceStatus::Ready { files: 1 });
+    assert_eq!(source.unmatched, 1);
+
+    // Ensure root-level files do not leak the root folder name into `directory`.
+    let jobs = engine.db.catalog_jobs(Some("pending")).unwrap();
+    assert_eq!(jobs.len(), 1);
+    let payload: serde_json::Value = serde_json::from_str(&jobs[0].payload).unwrap();
+    assert_eq!(payload["input"]["directory"].as_str(), Some(""));
+
+    // While busy scanning/matching, another `add_folder` (e.g. a second download
+    // finishing) must queue a follow-up scan instead of dropping it, and retry
+    // previously `pending` undecided files once the download clears `active_v1`.
+    engine.db.set_setting("downloads.active_v1", None);
+    let before = metadata.requests.load(std::sync::atomic::Ordering::SeqCst);
+    engine
+        .busy
+        .insert(source.id, Busy::Matching { done: 0, total: 1 });
+    engine
+        .add_folder(MediaSource::file(&folder.0), SourceContent::Anime)
+        .unwrap();
+    assert!(engine.pending_rescan.contains(&source.id));
+
+    // Finishing the current pass kicks off the queued follow-up scan.
+    engine.busy.remove(&source.id);
+    engine.complete_or_rescan(source.id);
+    engine.wake();
+    engine.wake();
+    assert_eq!(
+        engine.state.sources[0].status,
+        SourceStatus::Ready { files: 2 }
+    );
+    // Both the newly completed file and the previously `pending` file were queried.
+    assert!(metadata.requests.load(std::sync::atomic::Ordering::SeqCst) >= before + 2);
 }

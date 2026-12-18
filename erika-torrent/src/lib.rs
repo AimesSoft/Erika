@@ -71,6 +71,8 @@ pub struct Task {
     pub progress: u64,
     pub total: u64,
     pub uploaded: u64,
+    /// Bytes fetched from peers during the current session (0 when only verified from disk).
+    pub fetched: u64,
     pub finished: bool,
     /// Speeds in megabytes a second while it runs.
     pub down: f64,

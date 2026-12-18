@@ -27,6 +27,10 @@ const OWN_FOLDER: &str = "downloads.own_folder";
 const TO_LIBRARY: &str = "downloads.to_library";
 const FINISHED: &str = "downloads.finished_v1";
 const COMPLETED_CACHE: &str = "downloads.completed_v1";
+/// Active (unfinished) download file/folder URLs persisted for the library
+/// scanner so half-written `.mkv`/`.mp4` files are not hashed and locked as
+/// unmatched before the torrent completes.
+const ACTIVE_PATHS: &str = "downloads.active_v1";
 /// How many folders the quick choice keeps, and files the sheet lists.
 const MAX_PLACES: usize = 6;
 const PREVIEW_FILES: usize = 30;
@@ -74,6 +78,11 @@ pub struct DownloadsEngine {
     startup_hashes: HashSet<String>,
     /// Last serialized completed snapshot saved to SQLite, to skip redundant writes.
     completed_snapshot: String,
+    /// Last serialized active (unfinished) paths saved to SQLite.
+    active_snapshot: String,
+    /// True when `session.json` could not be read at startup, so we fall back
+    /// to suppressing already-finished tasks seen on the first read.
+    startup_unknown: bool,
     /// Deferred forget/delete operations requested while librqbit was not started yet:
     /// `(info_hash, delete_files)`.
     pending_removals: Vec<(String, bool)>,
@@ -159,6 +168,7 @@ fn deserialize_completed(text: &str) -> (Vec<Task>, HashMap<usize, Vec<TaskFile>
                         progress: total,
                         total,
                         uploaded: 0,
+                        fetched: 0,
                         finished: true,
                         down: 0.0,
                         up: 0.0,
@@ -341,6 +351,7 @@ impl Default for DownloadsEngine {
             })
             .unwrap_or_default();
         let completed_snapshot = db.setting(COMPLETED_CACHE).unwrap_or_default();
+        let active_snapshot = db.setting(ACTIVE_PATHS).unwrap_or_default();
         let (mut cached_tasks, mut cached_files) = deserialize_completed(&completed_snapshot);
         if let Some((session, _)) = Self::session_paths()
             && let Some(persisted) = erika_torrent::persisted_torrents(&session)
@@ -372,6 +383,8 @@ impl Default for DownloadsEngine {
             finished,
             startup_hashes: HashSet::new(),
             completed_snapshot,
+            active_snapshot,
+            startup_unknown: false,
             pending_removals: Vec::new(),
             seen: false,
         };
@@ -436,18 +449,46 @@ impl DownloadsEngine {
         }
     }
 
+    /// Persist file/folder URLs of all unfinished downloads so the library
+    /// scanner skips in-progress files until they finish.
+    fn save_active_paths(&mut self) {
+        let mut lines: Vec<String> = Vec::new();
+        for task in self.tasks.iter().filter(|t| !t.finished) {
+            let root = self.library_folder(task);
+            if task.folder != root && !task.folder.as_os_str().is_empty() {
+                lines.push(format!("D\t{}", MediaSource::file(&task.folder).url));
+            }
+            if let Some(files) = self.files.get(&task.id) {
+                for file in files.iter().filter(|f| f.is_video()) {
+                    let path = task.folder.join(&file.path);
+                    lines.push(format!("F\t{}", MediaSource::file(&path).url));
+                }
+            }
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        let encoded = lines.join("\n");
+        if encoded != self.active_snapshot {
+            self.active_snapshot = encoded;
+            self.db.set_setting(
+                ACTIVE_PATHS,
+                (!self.active_snapshot.is_empty()).then_some(self.active_snapshot.as_str()),
+            );
+        }
+    }
+
     /// The tasks as librqbit has them now; a download finished since the
     /// last look is announced and, if wanted, joins the library.
     fn read_tasks(&mut self) {
         if !self.started {
             return;
         }
-        self.tasks = erika_torrent::tasks();
+        let mut tasks = erika_torrent::tasks();
         if !self.pending_removals.is_empty() {
             let pending = std::mem::take(&mut self.pending_removals);
             let mut mutated = false;
             for (info_hash, delete_files) in pending {
-                if let Some(task) = self.tasks.iter().find(|t| t.info_hash == info_hash) {
+                if let Some(task) = tasks.iter().find(|t| t.info_hash == info_hash) {
                     let result = if delete_files {
                         erika_torrent::delete(task.id)
                     } else {
@@ -460,23 +501,31 @@ impl DownloadsEngine {
                 }
             }
             if mutated {
-                self.tasks = erika_torrent::tasks();
+                tasks = erika_torrent::tasks();
             }
         }
-        for task in &self.tasks {
+        for task in &tasks {
             if task.total > 0 && !self.files.contains_key(&task.id) {
                 let files = erika_torrent::files(task.id);
                 if !files.is_empty() {
                     self.files.insert(task.id, files);
                 }
             }
-            // A restored task that actually enters Live while incomplete is an
-            // active download, so announce it once it finishes.
-            if !task.finished
-                && task.state == TaskState::Live
-                && task.total > 0
-                && task.progress < task.total
-            {
+        }
+        self.apply_tasks(tasks);
+    }
+
+    /// Reconcile a fresh snapshot of tasks, update active-path exclusions first,
+    /// then announce any newly finished tasks to the UI and library.
+    fn apply_tasks(&mut self, tasks: Vec<Task>) {
+        self.tasks = tasks;
+        self.files
+            .retain(|id, _| self.tasks.iter().any(|task| task.id == *id));
+        for task in &self.tasks {
+            // A restored task that enters Live while incomplete or downloads
+            // any bytes in this session is an active download, not a silent
+            // hash-check of an already-completed file.
+            if !task.finished && (task.state == TaskState::Live || task.fetched > 0) {
                 self.startup_hashes.remove(&task.info_hash);
             }
         }
@@ -486,12 +535,17 @@ impl DownloadsEngine {
             .filter(|task| task.finished && !self.finished.contains(&task.info_hash))
             .cloned()
             .collect();
+        // Publish updated active-download exclusions before emitting `finished`,
+        // so the immediate library scan sees the completed files right away.
+        self.save_active_paths();
         let mut finished_changed = false;
+        let first_unknown_read = self.startup_unknown && !self.seen;
         for task in done {
             self.finished.insert(task.info_hash.clone());
             finished_changed = true;
             let was_startup = self.startup_hashes.remove(&task.info_hash);
-            if self.seen && !was_startup {
+            let silent_preexisting = (was_startup || first_unknown_read) && task.fetched == 0;
+            if !silent_preexisting {
                 self.notify(DownloadNotice::Finished {
                     title: task.name.clone(),
                 });
@@ -501,8 +555,6 @@ impl DownloadsEngine {
             }
         }
         self.seen = true;
-        self.files
-            .retain(|id, _| self.tasks.iter().any(|task| task.id == *id));
         if finished_changed {
             self.save_finished();
         }
@@ -972,9 +1024,11 @@ impl downloads::Commands for DownloadsEngine {
         if !self.started {
             self.tasks.retain(|t| t.id != task.id);
             self.files.remove(&task.id);
+            self.startup_hashes.remove(&task.info_hash);
             if self.finished.remove(&task.info_hash) {
                 self.save_finished();
             }
+            self.save_active_paths();
             self.save_completed_cache();
             self.pending_removals.push((task.info_hash, false));
             self.ensure_started();
@@ -987,6 +1041,7 @@ impl downloads::Commands for DownloadsEngine {
                 .map(|()| DownloadNotice::Removed)
                 .unwrap_or_else(|detail| DownloadNotice::Failed { detail }),
         );
+        self.startup_hashes.remove(&task.info_hash);
         if self.finished.remove(&task.info_hash) {
             self.save_finished();
         }
@@ -1012,9 +1067,11 @@ impl downloads::Commands for DownloadsEngine {
             if !self.started {
                 self.tasks.retain(|t| t.id != task.id);
                 self.files.remove(&task.id);
+                self.startup_hashes.remove(&task.info_hash);
                 if self.finished.remove(&task.info_hash) {
                     self.save_finished();
                 }
+                self.save_active_paths();
                 self.save_completed_cache();
                 self.pending_removals.push((task.info_hash, true));
                 self.ensure_started();
@@ -1028,6 +1085,7 @@ impl downloads::Commands for DownloadsEngine {
                     .map(|()| DownloadNotice::Deleted)
                     .unwrap_or_else(|detail| DownloadNotice::Failed { detail }),
             );
+            self.startup_hashes.remove(&task.info_hash);
             if self.finished.remove(&task.info_hash) {
                 self.save_finished();
             }
@@ -1080,11 +1138,21 @@ impl downloads::Engine for DownloadsEngine {
                     Some(torrents) => {
                         self.startup_hashes =
                             torrents.iter().map(|(hash, _)| hash.clone()).collect();
+                        let has_unfinished = torrents
+                            .iter()
+                            .any(|(hash, _)| !self.finished.contains(hash));
+                        if !has_unfinished && !self.active_snapshot.is_empty() {
+                            self.active_snapshot.clear();
+                            self.db.set_setting(ACTIVE_PATHS, None);
+                        }
                         torrents
                             .iter()
                             .any(|(hash, paused)| !paused && !self.finished.contains(hash))
                     }
-                    None => true,
+                    None => {
+                        self.startup_unknown = true;
+                        true
+                    }
                 };
                 if needs_active_session {
                     started_now = self.ensure_started();
@@ -1172,6 +1240,110 @@ mod tests {
         assert_eq!(
             engine.take_dirty_fields(),
             Some(vec![field_index::TO_LIBRARY])
+        );
+    }
+
+    fn sample_task(id: usize, hash: &str, folder: &Path, finished: bool, fetched: u64) -> Task {
+        Task {
+            id,
+            info_hash: hash.to_string(),
+            name: format!("Show {id}"),
+            folder: folder.to_path_buf(),
+            state: if finished {
+                TaskState::Paused
+            } else {
+                TaskState::Live
+            },
+            progress: if finished { 100 } else { 50 },
+            total: 100,
+            uploaded: 0,
+            fetched,
+            finished,
+            down: 0.0,
+            up: 0.0,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn newly_added_and_resumed_fetched_tasks_announce_and_maintain_active_paths() {
+        let mut engine = DownloadsEngine::default();
+        engine.place = PathBuf::from("/downloads/Erika");
+        let task_dir = engine.place.join("Frieren");
+        let hash_new = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hash_resumed = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hash_old = "cccccccccccccccccccccccccccccccccccccccc";
+        engine.startup_hashes.insert(hash_resumed.into());
+        engine.startup_hashes.insert(hash_old.into());
+        engine.files.insert(
+            0,
+            vec![TaskFile {
+                index: 0,
+                path: "ep01.mkv".into(),
+                length: 100,
+            }],
+        );
+
+        // 1) Active unfinished download writes its folder & video file into `downloads.active_v1`.
+        engine.apply_tasks(vec![sample_task(0, hash_new, &task_dir, false, 10)]);
+        let active = engine.db.setting(ACTIVE_PATHS).unwrap_or_default();
+        assert!(active.contains("D\tfile:///downloads/Erika/Frieren"));
+        assert!(active.contains("F\tfile:///downloads/Erika/Frieren/ep01.mkv"));
+        assert!(engine.state.notice.is_none());
+
+        // 2) Pre-existing completed task verified from disk (`fetched == 0`) stays silent.
+        engine.apply_tasks(vec![
+            sample_task(0, hash_new, &task_dir, false, 20),
+            sample_task(2, hash_old, &engine.place.join("Old"), true, 0),
+        ]);
+        assert!(engine.finished.contains(hash_old));
+        assert!(engine.state.notice.is_none());
+
+        // 3) Resumed startup task that fetched bytes (`fetched > 0`) announces even if
+        //    it finished before a tick saw it incomplete.
+        engine.apply_tasks(vec![
+            sample_task(0, hash_new, &task_dir, false, 30),
+            sample_task(1, hash_resumed, &engine.place.join("Resumed"), true, 42),
+            sample_task(2, hash_old, &engine.place.join("Old"), true, 0),
+        ]);
+        assert_eq!(
+            engine.state.notice,
+            Some(DownloadNotice::Finished {
+                title: "Show 1".into()
+            })
+        );
+
+        // 4) Active task completes: `downloads.active_v1` clears and Finished notice fires.
+        engine.apply_tasks(vec![
+            sample_task(0, hash_new, &task_dir, true, 100),
+            sample_task(1, hash_resumed, &engine.place.join("Resumed"), true, 42),
+            sample_task(2, hash_old, &engine.place.join("Old"), true, 0),
+        ]);
+        assert!(engine.db.setting(ACTIVE_PATHS).is_none());
+        assert_eq!(
+            engine.state.notice,
+            Some(DownloadNotice::Finished {
+                title: "Show 0".into()
+            })
+        );
+
+        // 5) Cold-boot first read (`seen == false`) with a freshly added task that
+        //    finishes immediately must still announce (not swallowed by `seen`).
+        let mut cold = DownloadsEngine::default();
+        cold.place = PathBuf::from("/downloads/Erika");
+        assert!(!cold.seen);
+        cold.apply_tasks(vec![sample_task(
+            0,
+            "dddddddddddddddddddddddddddddddddddddddd",
+            &cold.place.join("Instant"),
+            true,
+            0,
+        )]);
+        assert_eq!(
+            cold.state.notice,
+            Some(DownloadNotice::Finished {
+                title: "Show 0".into()
+            })
         );
     }
 }

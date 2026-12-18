@@ -103,6 +103,13 @@ impl Client {
             language: language.into(),
         })
     }
+    /// Whether this client targets a local loopback test/mock endpoint.
+    pub fn is_loopback(&self) -> bool {
+        matches!(
+            self.base.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+    }
     pub async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
         if path.starts_with('/')
             || path.contains("..")

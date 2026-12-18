@@ -309,13 +309,36 @@ pub async fn resolve(
     let mut hints = hints;
     let mut kind = kind;
     if let Some(recognition) = &recognition {
-        for title in &recognition.titles {
-            if !hints.titles.contains(title) {
-                hints.titles.push(title.clone());
-            }
-        }
         hints.year = hints.year.or(recognition.year);
         kind = kind.or(recognition.kind);
+        // Try authoritative provider titles first so noisy filename/folder
+        // variants cannot crowd them out of `.take(4)` or break pagination
+        // completeness on an otherwise unambiguous match.
+        if !recognition.titles.is_empty() {
+            let provider_hints = NameHints {
+                titles: recognition.titles.clone(),
+                ..hints.clone()
+            };
+            let provider_search = search_work(client, &provider_hints, kind).await?;
+            if let Some(reference) = provider_search.accepted {
+                let work = client.work(&reference).await?;
+                return locate(
+                    client,
+                    work,
+                    &hints,
+                    Some(recognition.clone()),
+                    "识别标题、年份及唯一TMDB候选一致",
+                )
+                .await;
+            }
+            let mut merged_titles = recognition.titles.clone();
+            for title in &hints.titles {
+                if !merged_titles.contains(title) {
+                    merged_titles.push(title.clone());
+                }
+            }
+            hints.titles = merged_titles;
+        }
     }
     let search = search_work(client, &hints, kind).await?;
     if let Some(reference) = search.accepted {

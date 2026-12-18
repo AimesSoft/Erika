@@ -317,21 +317,26 @@ pub fn tasks() -> Vec<Task> {
                 _ if error.is_some() => TaskState::Error,
                 _ => TaskState::Initializing,
             };
-            let (progress, total, uploaded, finished, down, up) = match stats {
+            let (progress, total, uploaded, fetched, finished, down, up) = match stats {
                 Some(stats) => {
-                    let (down, up) = stats.live.map_or((0.0, 0.0), |live| {
-                        (live.download_speed.mbps, live.upload_speed.mbps)
+                    let (fetched, down, up) = stats.live.map_or((0, 0.0, 0.0), |live| {
+                        (
+                            live.snapshot.fetched_bytes,
+                            live.download_speed.mbps,
+                            live.upload_speed.mbps,
+                        )
                     });
                     (
                         stats.progress_bytes,
                         stats.total_bytes,
                         stats.uploaded_bytes,
+                        fetched,
                         stats.finished,
                         down,
                         up,
                     )
                 }
-                None => (0, 0, 0, false, 0.0, 0.0),
+                None => (0, 0, 0, 0, false, 0.0, 0.0),
             };
             Task {
                 id: torrent.id.unwrap_or(0),
@@ -342,6 +347,7 @@ pub fn tasks() -> Vec<Task> {
                 progress,
                 total,
                 uploaded,
+                fetched,
                 finished,
                 down,
                 up,

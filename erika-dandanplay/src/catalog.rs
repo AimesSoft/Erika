@@ -425,7 +425,7 @@ pub async fn resolve_file(
 ) -> FileResolution {
     let hints = erika_catalog::names::with_directory(filename, directory);
     let mut recognition_error = None;
-    let recognition = if known.is_none() {
+    let mut recognition = if known.is_none() {
         if let Some((hash, size)) = fingerprint {
             match recognize(filename, hash, size).await {
                 Ok(value) => value,
@@ -440,6 +440,20 @@ pub async fn resolve_file(
     } else {
         None
     };
+    // When dandanplay is signed out or has not indexed a newly released fansub
+    // hash yet, anime filenames rarely carry a 4-digit year. Query public
+    // Bangumi anime entries for an exact, unique title match to supply
+    // authoritative multilingual titles and premiere date while keeping TMDB
+    // strict year + uniqueness verification intact.
+    if known.is_none()
+        && recognition.is_none()
+        && hints.year.is_none()
+        && kind.is_none()
+        && !client.is_loopback()
+        && !hints.titles.is_empty()
+    {
+        recognition = recognize_from_public_bangumi(&hints).await;
+    }
     // Keep the independently obtained danmaku evidence even if TMDB is down.
     let resolution =
         erika_catalog::resolve::resolve(client, hints, kind, recognition.clone(), known).await;
@@ -448,6 +462,156 @@ pub async fn resolve_file(
         recognition_error,
         resolution,
     }
+}
+
+fn norm_title(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn subject_exact_matches(subject: &super::bangumi::Subject, targets: &[String]) -> bool {
+    subject
+        .titles
+        .iter()
+        .chain(subject.aliases.iter())
+        .any(|candidate| {
+            let candidate = norm_title(candidate);
+            !candidate.is_empty() && targets.iter().any(|target| target == &candidate)
+        })
+}
+
+pub(crate) fn recognition_from_bangumi_subjects(
+    hints: &erika_catalog::names::NameHints,
+    subjects: &[super::bangumi::Subject],
+) -> Option<Recognition> {
+    let base_targets: Vec<String> = hints
+        .titles
+        .iter()
+        .map(|t| norm_title(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if base_targets.is_empty() {
+        return None;
+    }
+    let season_targets: Vec<String> = if let Some(season) = hints.season.filter(|&s| s > 1) {
+        let cn = match season {
+            2 => Some("二"),
+            3 => Some("三"),
+            4 => Some("四"),
+            5 => Some("五"),
+            6 => Some("六"),
+            7 => Some("七"),
+            8 => Some("八"),
+            9 => Some("九"),
+            10 => Some("十"),
+            _ => None,
+        };
+        hints
+            .titles
+            .iter()
+            .flat_map(|t| {
+                let mut forms = vec![
+                    norm_title(&format!("{t} 第{season}季")),
+                    norm_title(&format!("{t} 第{season}期")),
+                    norm_title(&format!("{t} {season}期")),
+                    norm_title(&format!("{t} Season {season}")),
+                ];
+                if let Some(cn) = cn {
+                    forms.push(norm_title(&format!("{t} 第{cn}季")));
+                    forms.push(norm_title(&format!("{t} 第{cn}期")));
+                }
+                forms
+            })
+            .filter(|t| !t.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let pick_unique = |targets: &[String]| -> Option<&super::bangumi::Subject> {
+        if targets.is_empty() {
+            return None;
+        }
+        let mut matched: Vec<&super::bangumi::Subject> = Vec::new();
+        for subject in subjects {
+            if subject_exact_matches(subject, targets)
+                && !matched.iter().any(|existing| existing.id == subject.id)
+            {
+                matched.push(subject);
+            }
+        }
+        (matched.len() == 1).then(|| matched[0])
+    };
+
+    let (subject, season_specific) = if let Some(s) = pick_unique(&season_targets) {
+        (s, true)
+    } else if let Some(s) = pick_unique(&base_targets) {
+        (s, false)
+    } else {
+        return None;
+    };
+
+    let (year, date) = erika_catalog::resolve::earliest_premiere([subject.date.as_str()])?;
+    if subject.titles.is_empty() {
+        return None;
+    }
+    let episodic = !hints.episodes.is_empty() || hints.season.is_some();
+    Some(Recognition {
+        titles: subject.titles.clone(),
+        bangumi_subject: Some(ProviderRef {
+            provider: Provider::Bangumi,
+            scope: String::new(),
+            kind: Kind::Subject,
+            id: subject.id.to_string(),
+        }),
+        year: Some(year),
+        // When the filename already pins a later season (`S02E01`) and we
+        // matched the Season 1 Bangumi entry for the show's first-air year,
+        // avoid passing Season 1's premiere date as if it belonged to Season 2.
+        premiere_date: if hints.season.is_some_and(|s| s > 1) && !season_specific {
+            None
+        } else {
+            Some(date)
+        },
+        kind: episodic.then_some(Kind::Tv),
+        ..Default::default()
+    })
+}
+
+async fn recognize_from_public_bangumi(
+    hints: &erika_catalog::names::NameHints,
+) -> Option<Recognition> {
+    let mut queries = Vec::new();
+    if let Some(season) = hints.season.filter(|&s| s > 1)
+        && let Some(first) = hints.titles.first()
+        && erika_catalog::names::sequel_base(first).is_none()
+    {
+        queries.push(format!("{first} 第{season}季"));
+    }
+    for title in hints.titles.iter().take(2) {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() && !queries.iter().any(|q| q == trimmed) {
+            queries.push(trimmed.to_string());
+        }
+    }
+    queries.truncate(2);
+    let mut subjects = Vec::new();
+    for query in queries {
+        if let Ok(found) = super::bangumi::search_subjects(&query).await {
+            for subject in found {
+                if !subjects
+                    .iter()
+                    .any(|existing: &super::bangumi::Subject| existing.id == subject.id)
+                {
+                    subjects.push(subject);
+                }
+            }
+        }
+    }
+    recognition_from_bangumi_subjects(hints, &subjects)
 }
 
 pub async fn recognize(file_name: &str, md5: &str, size: u64) -> Result<Option<Recognition>> {
@@ -1297,6 +1461,60 @@ mod tests {
                 &conflicting_tmdb
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn bangumi_public_recognition_supplies_year_and_titles_only_on_unique_exact_match() {
+        let frieren = super::super::bangumi::Subject {
+            id: 400602,
+            name: "葬送のフリーレン".into(),
+            name_cn: "葬送的芙莉莲".into(),
+            titles: vec!["葬送的芙莉莲".into(), "葬送のフリーレン".into()],
+            aliases: vec!["Sousou no Frieren".into()],
+            date: "2023-09-29".into(),
+            ..Default::default()
+        };
+        let frieren_s2 = super::super::bangumi::Subject {
+            id: 515759,
+            name: "葬送のフリーレン 第2期".into(),
+            name_cn: "葬送的芙莉莲 第二季".into(),
+            titles: vec!["葬送的芙莉莲 第二季".into(), "葬送のフリーレン 第2期".into()],
+            aliases: vec!["Sousou no Frieren Season 2".into()],
+            date: "2026-01-16".into(),
+            ..Default::default()
+        };
+
+        // Romaji fansub filename matches via exact Bangumi alias.
+        let hints = erika_catalog::names::parse(
+            "[LoliHouse] Sousou no Frieren - 01 [WebRip 1080p HEVC-10bit AAC].mkv",
+        );
+        let rec = recognition_from_bangumi_subjects(&hints, &[frieren.clone(), frieren_s2.clone()])
+            .unwrap();
+        assert_eq!(rec.year, Some(2023));
+        assert_eq!(rec.premiere_date.as_deref(), Some("2023-09-29"));
+        assert_eq!(rec.kind, Some(Kind::Tv));
+        assert_eq!(rec.titles, ["葬送的芙莉莲", "葬送のフリーレン"]);
+        assert!(rec.episode.is_none());
+
+        // Season 2 filename matches Season 2 entry and carries Season 2 premiere date.
+        let hints_s2 = erika_catalog::names::parse("[ANi] 葬送的芙莉莲 第二季 - 01 [1080P].mp4");
+        let rec_s2 =
+            recognition_from_bangumi_subjects(&hints_s2, &[frieren.clone(), frieren_s2.clone()])
+                .unwrap();
+        assert_eq!(rec_s2.year, Some(2026));
+        assert_eq!(rec_s2.premiere_date.as_deref(), Some("2026-01-16"));
+
+        // Ambiguous duplicate exact matches must be rejected.
+        let duplicate = super::super::bangumi::Subject {
+            id: 999999,
+            titles: vec!["葬送的芙莉莲".into()],
+            aliases: vec!["Sousou no Frieren".into()],
+            date: "2020-01-01".into(),
+            ..Default::default()
+        };
+        assert!(
+            recognition_from_bangumi_subjects(&hints, &[frieren, duplicate]).is_none()
         );
     }
 }

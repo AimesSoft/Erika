@@ -247,6 +247,7 @@ pub struct Subject {
     pub name_cn: String,
     pub image_url: String,
     pub titles: Vec<String>,
+    pub aliases: Vec<String>,
     pub date: String,
     pub rating: f64,
     pub summary: String,
@@ -675,12 +676,35 @@ fn parse_subject(subject: i64, body: &Value) -> Result<Subject> {
             titles.push(name.to_owned());
         }
     }
+    let mut aliases = Vec::new();
+    if let Some(entries) = body["infobox"].as_array() {
+        for entry in entries {
+            if entry["key"].as_str().map(str::trim) != Some("别名") {
+                continue;
+            }
+            if let Some(single) = entry["value"].as_str().map(str::trim) {
+                if !single.is_empty() && !aliases.iter().any(|value| value == single) {
+                    aliases.push(single.to_owned());
+                }
+            } else if let Some(items) = entry["value"].as_array() {
+                for item in items {
+                    if let Some(v) = item["v"].as_str().map(str::trim)
+                        && !v.is_empty()
+                        && !aliases.iter().any(|value| value == v)
+                    {
+                        aliases.push(v.to_owned());
+                    }
+                }
+            }
+        }
+    }
     Ok(Subject {
         id: subject,
         name: text(body, "name").into(),
         name_cn: text(body, "name_cn").into(),
         image_url: image(body),
         titles,
+        aliases,
         date: text(body, "date").into(),
         rating: body["rating"]["score"]
             .as_f64()

@@ -6,7 +6,7 @@
 //! it finds to the engine, which alone writes the database.
 
 use erika_store::Fingerprint;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -70,14 +70,60 @@ fn is_video(path: &Path) -> bool {
         .is_some_and(|extension| VIDEO.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
+/// In-progress download files and dedicated task folders to skip during
+/// directory walking so incomplete downloads are never fingerprinted or locked
+/// as unmatched.
+#[derive(Clone, Debug, Default)]
+pub struct SkipPaths {
+    pub files: HashSet<String>,
+    pub dirs: HashSet<String>,
+}
+
+impl SkipPaths {
+    pub fn parse(setting: Option<&str>) -> Self {
+        let mut out = Self::default();
+        let Some(text) = setting else {
+            return out;
+        };
+        for line in text.lines() {
+            if let Some(url) = line.strip_prefix("F\t")
+                && !url.is_empty()
+            {
+                out.files.insert(url.to_string());
+            } else if let Some(url) = line.strip_prefix("D\t")
+                && !url.is_empty()
+            {
+                out.dirs.insert(url.trim_end_matches('/').to_string());
+            }
+        }
+        out
+    }
+
+    fn skips_dir(&self, path: &Path) -> bool {
+        if self.dirs.is_empty() {
+            return false;
+        }
+        let url = bern::media::MediaSource::file(path).url;
+        self.dirs.contains(url.trim_end_matches('/'))
+    }
+
+    fn skips_file(&self, url: &str) -> bool {
+        !self.files.is_empty() && self.files.contains(url)
+    }
+}
+
 /// The videos under `root`, by path. Links are not followed; hidden
 /// folders and files (macOS's `._` copies among them) are skipped.
 #[cfg(test)]
 pub fn walk(root: &Path) -> std::io::Result<Vec<Found>> {
-    walk_with_heartbeat(root, &|| {})
+    walk_with_heartbeat(root, &SkipPaths::default(), &|| {})
 }
 
-fn walk_with_heartbeat(root: &Path, heartbeat: &dyn Fn()) -> std::io::Result<Vec<Found>> {
+fn walk_with_heartbeat(
+    root: &Path,
+    skip: &SkipPaths,
+    heartbeat: &dyn Fn(),
+) -> std::io::Result<Vec<Found>> {
     let mut found = Vec::new();
     let mut folders = vec![root.to_path_buf()];
     let mut last_heartbeat = std::time::Instant::now();
@@ -96,15 +142,20 @@ fn walk_with_heartbeat(root: &Path, heartbeat: &dyn Fn()) -> std::io::Result<Vec
             }
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                folders.push(path);
+                if !skip.skips_dir(&path) {
+                    folders.push(path);
+                }
             } else if kind.is_file() && is_video(&path) {
+                let url = bern::media::MediaSource::file(&path).url;
+                if skip.skips_file(&url) {
+                    continue;
+                }
                 let metadata = entry.metadata()?;
                 let modified = metadata
                     .modified()
                     .ok()
                     .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |since| since.as_millis() as i64);
-                let url = bern::media::MediaSource::file(&path).url;
                 found.push(Found {
                     url,
                     path,
@@ -148,8 +199,13 @@ pub struct Known {
 }
 
 /// Scan the folder at `root`, which held `known` at the last scan.
-pub fn scan(root: &Path, known: &HashMap<String, Known>, send: &(dyn Fn(Scanned) + Sync)) {
-    let found = match walk_with_heartbeat(root, &|| send(Scanned::Heartbeat)) {
+pub fn scan(
+    root: &Path,
+    known: &HashMap<String, Known>,
+    skip: &SkipPaths,
+    send: &(dyn Fn(Scanned) + Sync),
+) {
+    let found = match walk_with_heartbeat(root, skip, &|| send(Scanned::Heartbeat)) {
         Ok(found) => found,
         Err(error) => {
             eprintln!("erika: scan {}: {error}", root.display());
@@ -253,7 +309,9 @@ mod tests {
             },
         )]);
         let sent = Mutex::new(Vec::new());
-        scan(&root, &known, &|done| sent.lock().unwrap().push(done));
+        scan(&root, &known, &SkipPaths::default(), &|done| {
+            sent.lock().unwrap().push(done)
+        });
         let sent = sent.into_inner().unwrap();
         let read: Vec<&Found> = sent
             .iter()
@@ -273,9 +331,12 @@ mod tests {
         ));
 
         let gone = Mutex::new(Vec::new());
-        scan(&root.join("missing"), &HashMap::new(), &|done| {
-            gone.lock().unwrap().push(done)
-        });
+        scan(
+            &root.join("missing"),
+            &HashMap::new(),
+            &SkipPaths::default(),
+            &|done| gone.lock().unwrap().push(done),
+        );
         assert!(matches!(
             gone.into_inner().unwrap().as_slice(),
             [Scanned::Finished { failed: true }]
