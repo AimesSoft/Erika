@@ -1138,6 +1138,9 @@ impl AnimeEngine {
         );
     }
     pub(crate) fn sync_stored_marks(&mut self, only: Option<&MediaId>) {
+        if !self.accounts.signed_in() {
+            return;
+        }
         let marks = match self.db.catalog_local_marks() {
             Ok(marks) => marks,
             Err(error) => {
@@ -1383,6 +1386,9 @@ impl AnimeEngine {
         self.state.review_text.clear();
         self.syncs.watch_attempted.clear();
         self.syncs.subject_attempted.clear();
+        if !self.accounts.signed_in() {
+            return;
+        }
         self.sync_opened();
         self.sync_stored_marks(None);
         self.sync_played();

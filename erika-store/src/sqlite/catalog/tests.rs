@@ -113,12 +113,12 @@ fn unreadable_shelf_is_not_an_empty_library_and_other_sources_remain_readable() 
     let (bad, bad_id) = store_movie(2, "b");
     let broken = &bad_id.0;
     let original: String = db
-        .conn
+        .conn()
         .query_row("SELECT data FROM media_node WHERE id=?1", [broken], |r| {
             r.get(0)
         })
         .unwrap();
-    db.conn
+    db.conn()
         .execute("UPDATE media_node SET data='{}' WHERE id=?1", [broken])
         .unwrap();
     for merged in [false, true] {
@@ -136,7 +136,7 @@ fn unreadable_shelf_is_not_an_empty_library_and_other_sources_remain_readable() 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].node.id, good_id);
     }
-    db.conn
+    db.conn()
         .execute(
             "UPDATE media_node SET data=?1 WHERE id=?2",
             [&original, broken],
@@ -744,7 +744,7 @@ fn a_stale_scan_cannot_recreate_addresses_in_a_replaced_source() {
     let owner = MediaId::new().0;
     let generation = db.catalog_scan_begin(source, &owner, 100).unwrap();
     db.remove_source(source);
-    db.conn.execute("INSERT INTO source(id,kind,name,location,content,added_at) VALUES(?1,'folder','new','file:///new','anime',0)", [source]).unwrap();
+    db.conn().execute("INSERT INTO source(id,kind,name,location,content,added_at) VALUES(?1,'folder','new','file:///new','anime',0)", [source]).unwrap();
     assert!(
         db.catalog_scan_read(
             source,
@@ -765,24 +765,24 @@ fn a_stale_scan_cannot_recreate_addresses_in_a_replaced_source() {
 fn an_empty_database_gets_the_complete_schema_once() {
     let db = Db::ready(Connection::open_in_memory().unwrap()).unwrap();
     assert_eq!(
-        db.conn
+        db.conn()
             .query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         super::super::APPLICATION_ID
     );
     assert_eq!(
-        db.conn
+        db.conn()
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         super::super::SCHEMA_VERSION
     );
     db.set_setting("kept", Some("value"));
     db.catalog_save_nodes(&tv()).unwrap();
-    let reopened = Db::ready(db.conn).unwrap();
+    let reopened = Db::ready(db.into_conn()).unwrap();
     assert_eq!(reopened.setting("kept").as_deref(), Some("value"));
     assert_eq!(reopened.catalog_export().unwrap().nodes.len(), 6);
     let tables: i64 = reopened
-        .conn
+        .conn()
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE name IN ('media_alias','legacy_identity')",
             [],

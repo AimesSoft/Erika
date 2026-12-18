@@ -34,7 +34,7 @@ fn fixture(names: &[&str]) -> LibraryEngine {
 }
 fn add_videos(e: &mut LibraryEngine, names: &[&str]) {
     // These are database fixtures, not paths for the startup scanner to open.
-    e.started = true;
+    e.initial_scan_started = true;
     let source =
         e.db.add_source("folder", "fixture", "file:///matching-fixture", "anime")
             .unwrap();

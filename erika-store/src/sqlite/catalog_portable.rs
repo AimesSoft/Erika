@@ -74,7 +74,8 @@ pub(super) fn file(conn: &Connection, key: &FileKey) -> Result<i64> {
 impl Db {
     pub fn catalog_export(&self) -> Result<CatalogSnapshot> {
         // A read transaction gives one snapshot across the different tables.
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         let snapshot = self.export_catalog_in(&tx)?;
         tx.commit()?;
         Ok(snapshot)
@@ -133,7 +134,8 @@ impl Db {
         snapshot: &CatalogSnapshot,
         replace_conflicts: bool,
     ) -> Result<()> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         self.import_catalog_in(&tx, snapshot, replace_conflicts)?;
         tx.commit()?;
         Ok(())
@@ -148,7 +150,8 @@ impl Db {
         removed_bindings: &[FileKey],
         removed_danmaku: &[FileKey],
     ) -> Result<()> {
-        let tx = super::portable::write::Write::begin(&self.conn)?;
+        let conn = self.conn();
+        let tx = super::portable::write::Write::begin(&conn)?;
         if &self.export_catalog_in(&tx)? != expected {
             return Err(Error::conflict("媒体库在同步期间已改变，请重新同步"));
         }

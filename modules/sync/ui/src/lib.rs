@@ -37,6 +37,7 @@ pub fn sync_clock(sync: sync::Client) -> impl View {
 pub fn account_sync_status(sync: sync::Client) -> impl View {
     ui! {
         Section(title: tr! { "zh-Hans" => "状态", "en" => "Status" }) {
+            Watch(value: sync.webdav_available) => sync.refresh_parts()
             Row(gap: 12, align: center) {
                 Column(gap: 1) {
                     if sync.busy {
@@ -175,6 +176,7 @@ pub fn account_sync_backup(sync: sync::Client, #[session] draft: SyncDraft) -> i
 pub fn account_sync_contents(sync: sync::Client) -> impl View {
     ui! {
         Form(title: tr! { "zh-Hans" => "同步的内容", "en" => "What Is Synced" }, variant: settings_form, appear: settings_page_in) {
+            Watch(value: sync.webdav_available) => sync.refresh_parts()
             Section {
                 ForEach(items: sync.parts, key: id) |part| {
                     Row(gap: 12, align: center) {

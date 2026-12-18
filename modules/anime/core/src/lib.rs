@@ -39,8 +39,10 @@ const WATCHING: usize = 5;
 const WATCH_HISTORY_LIMIT: usize = 200;
 /// Bounded LRU cache of recently opened detail snapshots for instant reopen.
 const DETAIL_CACHE_CAPACITY: usize = 2;
-/// Delay before cold-start remote season/metadata refresh when SQLite cache is present.
+/// Delay before cold-start remote season/metadata refresh when SQLite cache is stale.
 const COLD_START_REFRESH_DELAY: std::time::Duration = std::time::Duration::from_millis(1800);
+/// How old the cached season list gets before cold start schedules a background refresh on Home.
+const SEASON_STALE_AFTER: i64 = 6 * 3600;
 /// Episodes appended per 16 ms frame beat while hydrating show details so
 /// WinUI3 `LazyRowPanel` never synchronously builds up to 16 episode cards in one frame.
 const EPISODE_CHUNK_SIZE: usize = 3;
@@ -97,6 +99,13 @@ fn season_cache(source: &SeasonSource) -> &'static str {
     match source {
         SeasonSource::Dandanplay => "anime.calendar.dandanplay.v1",
         SeasonSource::Bangumi => "anime.calendar.bangumi.v1",
+    }
+}
+
+fn season_fetched_key(source: &SeasonSource) -> &'static str {
+    match source {
+        SeasonSource::Dandanplay => "anime.calendar.dandanplay.v1.fetched_at",
+        SeasonSource::Bangumi => "anime.calendar.bangumi.v1.fetched_at",
     }
 }
 
@@ -354,7 +363,8 @@ impl AnimeEngine {
         };
         engine.show_season();
         engine.show_watching();
-        engine.refresh_watch_history();
+        // Watch history is loaded lazily when the watch history sheet opens
+        // (`show_watch_history(true)` or `history_changed()`).
         engine.dirty = dirty::DirtyTracker::new(&engine.state);
         engine
     }
@@ -369,6 +379,10 @@ fn cached_season(db: &erika_store::Db, source: &SeasonSource) -> Vec<Intro> {
 fn keep_season(db: &erika_store::Db, source: &SeasonSource, season: &[Intro]) {
     if let Ok(text) = serde_json::to_string(season) {
         db.set_setting(season_cache(source), Some(&text));
+        db.set_setting(
+            season_fetched_key(source),
+            Some(&erika_store::now().to_string()),
+        );
     }
 }
 
@@ -712,6 +726,26 @@ impl AnimeEngine {
             .map(|entry| content::watch_history_item(entry, &clock))
             .collect();
         self.watch_history = entries;
+    }
+
+    fn season_cache_fresh(&self) -> bool {
+        if self.season.is_empty() {
+            return false;
+        }
+        let now = erika_store::now();
+        let schedule_fresh = self.schedule.fetched > 0
+            && now.saturating_sub(self.schedule.fetched) <= schedule::STALE_AFTER;
+        if !schedule_fresh {
+            return false;
+        }
+        match self
+            .db
+            .setting(season_fetched_key(&self.state.season_source))
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            Some(fetched) => now.saturating_sub(fetched) <= SEASON_STALE_AFTER,
+            None => true,
+        }
     }
 
     /// Ask the available catalogue for the season's list, and bangumi-data for the
@@ -2457,6 +2491,14 @@ impl anime::Commands for AnimeEngine {
         Ok(())
     }
 
+    fn visit_calendar(&mut self) -> Result<(), CommandError> {
+        if self.startup_refresh_pending {
+            self.startup_refresh_pending = false;
+            self.refresh();
+        }
+        Ok(())
+    }
+
     fn history_changed(&mut self) -> Result<(), CommandError> {
         self.invalidate_detail_cache();
         self.watching = self
@@ -2513,7 +2555,8 @@ impl anime::Engine for AnimeEngine {
     }
 
     /// Requests come back; as the app starts, show cached season immediately
-    /// and defer remote refresh briefly when local SQLite cache is already warm.
+    /// and avoid spinning up remote HTTP/TLS workers on Home while the local
+    /// season and broadcast-schedule caches are still fresh.
     fn wake(&mut self) {
         let had_done = self.take_done();
         let mut started_now = false;
@@ -2522,14 +2565,18 @@ impl anime::Engine for AnimeEngine {
             started_now = true;
             if !self.season.is_empty() && self.metadata.network_enabled() && !cfg!(test) {
                 self.startup_refresh_pending = true;
-                let deliver = receiver(&self.inbox);
-                erika_catalog::client::spawn_after(COLD_START_REFRESH_DELAY, async move {
-                    deliver(Done::StartupRefresh);
-                });
+                if !self.season_cache_fresh() {
+                    let deliver = receiver(&self.inbox);
+                    erika_catalog::client::spawn_after(COLD_START_REFRESH_DELAY, async move {
+                        deliver(Done::StartupRefresh);
+                    });
+                }
             } else {
                 self.refresh();
             }
-            self.sync_all_again();
+            if self.accounts.signed_in() {
+                self.sync_all_again();
+            }
         }
         self.quiet = !had_done && !started_now;
         if !self.quiet {

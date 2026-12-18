@@ -127,6 +127,9 @@ impl AnimeEngine {
         subject(&self.db, &owner, task.target.provider)
     }
     pub(crate) fn sync_played(&mut self) {
+        if !self.accounts.signed_in() {
+            return;
+        }
         match self.enqueue_watches() {
             Ok(()) => self.queue_watches(),
             Err(error) => self.state.sync_note = error,

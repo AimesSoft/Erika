@@ -122,8 +122,10 @@ pub struct LibraryEngine {
     /// The folder being browsed: its source and the names leading to it.
     at: Option<(i64, Vec<String>)>,
     session: Option<Session>,
-    /// Whether the first wake, as the app starts, has come.
-    started: bool,
+    /// Whether the full library wall, sources and file bindings have been loaded.
+    full_loaded: bool,
+    /// Whether the initial scan across sources has been kicked off (on first Library visit).
+    initial_scan_started: bool,
     shared_request: u64,
     remote_request: u64,
     /// The file names of the videos shared devices serve, by address: their
@@ -359,7 +361,8 @@ impl LibraryEngine {
             retry_sources: HashSet::new(),
             at: None,
             session: None,
-            started: false,
+            full_loaded: false,
+            initial_scan_started: false,
             shared_request: 0,
             remote_request: 0,
             contents: HashMap::new(),
@@ -369,9 +372,44 @@ impl LibraryEngine {
             listing_cache: Mutex::new(ListingCache::default()),
             notice_at: None,
         };
-        engine.load();
+        engine.load_recent_only();
         engine.dirty = dirty::DirtyTracker::new(&engine.state);
         engine
+    }
+
+    /// Lightweight cold-start projection: populates only the home page's
+    /// 「最近添加」 strip (up to `RECENT` items) without loading all entries,
+    /// full poster walls, per-file bindings or unmatched lists into memory.
+    fn load_recent_only(&mut self) {
+        let shelves = if catalog_view::merge_seasons(&self.db) {
+            self.db.catalog_shelf(None)
+        } else {
+            self.db.catalog_season_shelf(None)
+        };
+        let mut whole = match shelves {
+            Ok(whole) => whole,
+            Err(error) => {
+                self.notify(LibraryNotice::Failed {
+                    reason: error.message,
+                });
+                return;
+            }
+        };
+        whole.sort_by_key(|s| std::cmp::Reverse(s.added));
+        whole.truncate(RECENT);
+        let images = self.db.catalog_images();
+        let mut memo = PosterMemo::default();
+        self.state.recent = whole
+            .iter()
+            .map(|s| memo.poster(&self.db, s, &images))
+            .collect();
+        self.state.has_recent = !self.state.recent.is_empty();
+    }
+
+    fn ensure_full_loaded(&mut self) {
+        if !self.full_loaded {
+            self.load();
+        }
     }
 
     fn clear_listing_cache(&self) {
@@ -445,6 +483,7 @@ impl LibraryEngine {
 
     /// Reconcile a possible catalog write with the current wall projections.
     fn load(&mut self) {
+        self.full_loaded = true;
         let sources = self.load_sources();
         let shelves = self
             .db
@@ -1483,6 +1522,16 @@ impl LibraryEngine {
                 .iter()
                 .find(|row| row.id == source)
                 .map(|row| row.name.clone())
+                .or_else(|| {
+                    (source != 0 && !self.full_loaded).then(|| {
+                        self.db
+                            .sources()
+                            .into_iter()
+                            .find(|row| row.id == source)
+                            .map(|row| row.name)
+                            .unwrap_or_default()
+                    })
+                })
                 .unwrap_or_default(),
         };
         if self.browse_sources.is_some()
@@ -1523,6 +1572,7 @@ impl LibraryEngine {
         self.state
             .posters
             .iter()
+            .chain(self.state.recent.iter())
             .find(|p| p.id == id)
             .cloned()
             .or_else(|| {
@@ -1531,15 +1581,22 @@ impl LibraryEngine {
                 self.state
                     .posters
                     .iter()
+                    .chain(self.state.recent.iter())
                     .find_map(|p| children.iter().any(|c| c.id.0 == p.id).then(|| p.clone()))
             })
     }
 
     /// Open poster `id`, from the home page when `home`.
     fn open_poster(&mut self, id: String, home: bool) -> Result<(), CommandError> {
-        let show = self
-            .resolve_poster(&id)
-            .ok_or_else(|| CommandError::new("unknown_show", "unknown library show"))?;
+        let show = match self.resolve_poster(&id) {
+            Some(show) => show,
+            None if !self.full_loaded => {
+                self.load();
+                self.resolve_poster(&id)
+                    .ok_or_else(|| CommandError::new("unknown_show", "unknown library show"))?
+            }
+            None => return Err(CommandError::new("unknown_show", "unknown library show")),
+        };
         let target = show.id.clone();
         self.state.show = show;
         self.state.opened = target.clone();
@@ -1660,23 +1717,36 @@ impl library::Commands for LibraryEngine {
     }
 
     fn history_changed(&mut self) -> Result<(), CommandError> {
-        self.load();
+        if self.full_loaded {
+            self.load();
+        } else {
+            self.load_recent_only();
+        }
         self.dirty.sync(&self.state);
         Ok(())
     }
 
     fn account_changed(&mut self, signed_in: bool) -> Result<(), CommandError> {
-        if signed_in {
-            for source in self.db.sources() {
-                self.retry_sources.insert(source.id);
-                if self.busy.contains_key(&source.id) {
-                    self.pending_rescan.insert(source.id);
-                } else {
-                    self.start_matching(source.id);
+        if self.full_loaded {
+            if signed_in {
+                for source in self.db.sources() {
+                    self.retry_sources.insert(source.id);
+                    if self.busy.contains_key(&source.id) {
+                        self.pending_rescan.insert(source.id);
+                    } else {
+                        self.start_matching(source.id);
+                    }
                 }
             }
+            self.load();
+        } else {
+            if signed_in {
+                for source in self.db.sources() {
+                    self.retry_sources.insert(source.id);
+                }
+            }
+            self.load_recent_only();
         }
-        self.load();
         self.dirty.sync(&self.state);
         Ok(())
     }
@@ -1875,6 +1945,7 @@ impl library::Commands for LibraryEngine {
     }
 
     fn rescan(&mut self, source: i64) -> Result<(), CommandError> {
+        self.ensure_full_loaded();
         if !self.db.sources().iter().any(|known| known.id == source) {
             return Err(unknown_source());
         }
@@ -1910,6 +1981,7 @@ impl library::Commands for LibraryEngine {
     }
 
     fn open_source(&mut self, source: i64) -> Result<(), CommandError> {
+        self.ensure_full_loaded();
         let sources = self.db.sources();
         if !sources.iter().any(|known| known.id == source) {
             return Err(unknown_source());
@@ -1978,6 +2050,7 @@ impl library::Commands for LibraryEngine {
     }
 
     fn assign(&mut self, key: i64) -> Result<(), CommandError> {
+        self.ensure_full_loaded();
         let (video, place) = self.video_of(key).ok_or_else(unknown_file)?;
         let words = names::search_words(&video.name);
         let session = Session::one(video, place);
@@ -1987,6 +2060,7 @@ impl library::Commands for LibraryEngine {
     }
 
     fn unlink(&mut self, key: i64) -> Result<(), CommandError> {
+        self.ensure_full_loaded();
         let (video, _) = self.video_of(key).ok_or_else(unknown_file)?;
         self.block_content(&video)?;
         self.notify(LibraryNotice::Unlinked);
@@ -2119,6 +2193,28 @@ impl library::Commands for LibraryEngine {
         let _ = self.clear_expired_notice();
         Ok(())
     }
+
+    fn visit(&mut self) -> Result<(), CommandError> {
+        let mut loaded_now = false;
+        if !self.full_loaded {
+            self.load();
+            loaded_now = true;
+        }
+        if !self.initial_scan_started {
+            self.initial_scan_started = true;
+            for source in self.db.sources() {
+                if !self.busy.contains_key(&source.id) {
+                    self.start_scan(source.id);
+                }
+            }
+            self.take_done();
+            if !loaded_now {
+                self.load_status();
+            }
+        }
+        self.dirty.sync(&self.state);
+        Ok(())
+    }
 }
 
 impl library::Queries for LibraryEngine {
@@ -2129,6 +2225,54 @@ impl library::Queries for LibraryEngine {
                 "Expected a non-negative offset",
             ));
         };
+        if !self.state.browsing && !self.full_loaded {
+            let sources = self.db.sources();
+            let entries = self.db.entries(None);
+            let mut unmatched: Vec<LibraryFile> = Vec::new();
+            for source in &sources {
+                let root = root_of(source);
+                for entry in entries.iter().filter(|entry| entry.source == source.id) {
+                    let has_binding = entry.file.is_some_and(|file| {
+                        self.db
+                            .catalog_binding(file)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|binding| !binding.items.is_empty())
+                    });
+                    if has_binding {
+                        continue;
+                    }
+                    let parts = root
+                        .as_deref()
+                        .and_then(|root| parts(root, &entry.url))
+                        .unwrap_or_default();
+                    let name = self.name_of(&entry.url, &parts);
+                    let place = std::iter::once(source.name.as_str())
+                        .chain(
+                            parts
+                                .iter()
+                                .take(parts.len().saturating_sub(1))
+                                .map(String::as_str),
+                        )
+                        .collect::<Vec<_>>()
+                        .join(" › ");
+                    unmatched.push(LibraryFile {
+                        key: entry.key,
+                        show: String::new(),
+                        name,
+                        note: if entry.file.is_some() {
+                            FileNote::Unmatched
+                        } else {
+                            FileNote::Unreadable
+                        },
+                        matched: false,
+                        readable: entry.file.is_some(),
+                        place,
+                    });
+                }
+            }
+            return answer.ok(unmatched.into_iter().skip(offset).take(24).collect());
+        }
         let files = if self.state.browsing {
             &self.state.folder.files
         } else {
@@ -2189,24 +2333,12 @@ impl library::Engine for LibraryEngine {
         self.quiet
     }
 
-    /// Scans and requests come back; as the app starts, every folder is
-    /// scanned for what changed while it was closed.
+    /// Scans and requests come back; initial full load and source scans are
+    /// deferred until the user visits the Library page (`visit`).
     fn wake(&mut self) {
         let notice_cleared = self.clear_expired_notice();
         let had_done = self.take_done();
-        let mut started_now = false;
-        if !self.started {
-            self.started = true;
-            started_now = true;
-            for source in self.db.sources() {
-                if !self.busy.contains_key(&source.id) {
-                    self.start_scan(source.id);
-                }
-            }
-            self.take_done();
-            self.load();
-        }
-        self.quiet = !notice_cleared && !had_done && !started_now;
+        self.quiet = !notice_cleared && !had_done;
         if !self.quiet {
             self.dirty.sync(&self.state);
         }

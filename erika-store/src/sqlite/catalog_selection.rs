@@ -12,7 +12,8 @@ impl Db {
     /// Prefer a library source (which supplies content hints), then recent sightings.
     /// A known file may have no current address; an unknown file is an error.
     pub fn catalog_addresses(&self, file: i64) -> Result<Vec<AddressCheck>> {
-        let exists: bool = self.conn.query_row(
+        let conn = self.conn();
+        let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM file WHERE id=?1)",
             [file],
             |r| r.get(0),
@@ -20,7 +21,7 @@ impl Db {
         if !exists {
             return Err(Error::invalid("文件不存在"));
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = conn.prepare(
             "SELECT rowid,source_id,path FROM address WHERE file_id=?1
              ORDER BY source_id=?2,seen_at DESC,rowid DESC",
         )?;
@@ -43,7 +44,8 @@ impl Db {
         bindings: &[FileBinding],
     ) -> Result<BindingChange> {
         AddressCheck::validate_batch(addresses, bindings)?;
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         for expected in addresses {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM address WHERE rowid=?1 AND source_id=?2 AND path=?3 AND file_id=?4)",

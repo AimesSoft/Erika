@@ -348,7 +348,8 @@ impl Default for ErikaEngine {
         };
         engine.restore_welcome_preferences();
         engine.restore_playback_preferences();
-        engine.refresh_gpu_adapters();
+        // Defer GPU adapter enumeration (DXGI / UMD load on Windows) until
+        // the user opens Settings › Playback (`visit_settings_page`).
         engine.restore_shortcuts();
         engine.state.app_icon = match engine.db.setting("appearance.icon").as_deref() {
             Some("Skin") => AppIcon::Skin,

@@ -1055,6 +1055,7 @@ pub fn new_page(app: erika::Client, anime: anime::Client) -> impl View {
 pub fn calendar_page(app: erika::Client, anime: anime::Client) -> impl View {
     ui! {
         Column(gap: 0) {
+            Watch(value: app.features.anime) => anime.visit_calendar()
             if window.compact {
                 Slot(id: page_header)
             }

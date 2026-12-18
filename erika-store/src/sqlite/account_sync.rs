@@ -27,7 +27,8 @@ impl View for ReadView<'_> {
             .collect())
     }
     fn mark(&self, id: &MediaId) -> Result<Option<MediaMark>> {
-        super::catalog::mark(&self.0.conn, id, &None)
+        let conn = self.0.conn();
+        super::catalog::mark(&conn, id, &None)
     }
     fn watched(&self, id: &MediaId) -> Result<Option<erika_catalog::Watched>> {
         self.0.catalog_watched(id)
@@ -64,7 +65,8 @@ impl View for ReadView<'_> {
         {
             return Err(Error::conflict("此远端目标尚有未确认的写入"));
         }
-        self.0.conn.execute(
+        let conn = self.0.conn();
+        conn.execute(
             "UPDATE account_watch_sync SET state=?2,data=?3 WHERE operation=?1",
             params![value.operation, value.state, json(&value)?],
         )?;
@@ -77,7 +79,8 @@ impl Db {
         account: &str,
         edit: impl FnOnce(&mut Queue, &mut dyn View) -> Result<T>,
     ) -> Result<T> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let data: Option<String> = tx
             .query_row(
                 "SELECT data FROM account_sync WHERE account=?1",

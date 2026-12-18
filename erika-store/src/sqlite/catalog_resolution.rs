@@ -9,8 +9,8 @@ use rusqlite::{OptionalExtension, params};
 
 impl Db {
     pub fn catalog_job(&self, id: &str) -> Result<Option<CatalogJob>> {
-        self.conn
-            .query_row("SELECT data FROM catalog_job WHERE id=?1", [id], |r| {
+        let conn = self.conn();
+        conn.query_row("SELECT data FROM catalog_job WHERE id=?1", [id], |r| {
                 r.get::<_, String>(0)
             })
             .optional()?
@@ -25,7 +25,8 @@ impl Db {
         input_danmaku_revision: u64,
         report: &FileResolution,
     ) -> Result<CatalogJob> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let mut job = self
             .catalog_job(job_id)?
             .filter(|j| j.state == "running")

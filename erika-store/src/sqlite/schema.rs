@@ -91,8 +91,8 @@ mod tests {
     fn data_changes_and_sqlite_statistics_do_not_change_the_format() {
         let db = Db::in_memory();
         db.set_setting("test", Some("kept"));
-        db.conn.execute_batch("ANALYZE").unwrap();
-        assert!(Db::check_schema(&db.conn).unwrap());
+        db.conn().execute_batch("ANALYZE").unwrap();
+        assert!(Db::check_schema(&db.conn()).unwrap());
         assert_eq!(db.setting("test").as_deref(), Some("kept"));
     }
 

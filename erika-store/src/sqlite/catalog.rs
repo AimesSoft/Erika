@@ -478,7 +478,8 @@ pub(super) fn apply(
 impl Db {
     /// Related identities and revision clocks must come from the same snapshot.
     pub fn catalog_context(&self, file: i64) -> Result<crate::catalog_context::MediaContext> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let conn = self.conn();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Deferred)?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM file WHERE id=?1)",
             [file],
@@ -500,7 +501,8 @@ impl Db {
     }
 
     pub fn catalog_node(&self, id: &MediaId) -> Result<Option<MediaNode>> {
-        node(&self.conn, id)
+        let conn = self.conn();
+        node(&conn, id)
     }
     /// Compare only revisions; metadata caches need not deserialize every node
     /// on each tick. A missing row invalidates the captured cache too.
@@ -508,33 +510,39 @@ impl Db {
         if expected.len() > 10000 {
             return Err(Error::invalid("媒体记录过多"));
         }
-        Ok(self.conn.query_row(
+        let conn = self.conn();
+        Ok(conn.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM json_each(?1) e LEFT JOIN media_node n ON n.id=json_extract(e.value,'$[0]') WHERE n.revision IS NULL OR n.revision!=json_extract(e.value,'$[1]'))",
             [json(&expected)?], |r| r.get(0),
         )?)
     }
     pub fn catalog_revision(&self, file: i64) -> Result<u64> {
-        revision(&self.conn, file)
+        let conn = self.conn();
+        revision(&conn, file)
     }
     pub fn catalog_binding(&self, file: i64) -> Result<Option<FileBinding>> {
-        binding(&self.conn, file)
+        let conn = self.conn();
+        binding(&conn, file)
     }
     /// Return the actual local identities and revisions, in input order.
     pub fn catalog_save_nodes(&self, nodes: &[MediaNode]) -> Result<Vec<MediaNode>> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let stored = save_nodes(&tx, nodes)?;
         tx.commit()?;
         Ok(stored)
     }
     pub fn catalog_link(&self, link: &ProviderLink) -> Result<ProviderLink> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let result = put_link(&tx, link)?;
         tx.commit()?;
         Ok(result)
     }
     pub fn catalog_drop_auto_link(&self, media: &MediaId, reference: &ProviderRef) -> Result<()> {
         reference.validate()?;
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let previous: Option<ProviderLink> = tx
             .query_row(
                 "SELECT data FROM provider_link WHERE media_id=?1 AND provider=?2 AND scope=?3 AND kind=?4 AND external_id=?5",
@@ -554,18 +562,19 @@ impl Db {
         Ok(())
     }
     pub fn catalog_links(&self, id: &MediaId) -> Result<Vec<ProviderLink>> {
-        let id = canonical(&self.conn, id)?;
-        let mut stmt = self.conn.prepare("SELECT data FROM provider_link WHERE media_id=?1 ORDER BY provider,scope,kind,external_id")?;
+        let conn = self.conn();
+        let id = canonical(&conn, id)?;
+        let mut stmt = conn.prepare("SELECT data FROM provider_link WHERE media_id=?1 ORDER BY provider,scope,kind,external_id")?;
         stmt.query_map([&id.0], |r| r.get::<_, String>(0))?
             .map(|r| decode(r?))
             .collect()
     }
     pub fn catalog_by_ref(&self, reference: &ProviderRef) -> Result<Vec<MediaNode>> {
         reference.validate()?;
+        let conn = self.conn();
         let mut ids: Vec<MediaId> = Vec::new();
         if reference.provider == Provider::Tmdb {
-            if let Some(id) = self
-                .conn
+            if let Some(id) = conn
                 .query_row(
                     "SELECT id FROM media_node WHERE tmdb_kind=?1 AND tmdb_id=?2",
                     params![reference.kind.as_str(), reference.id],
@@ -576,7 +585,7 @@ impl Db {
                 ids.push(MediaId(id));
             }
         }
-        let mut stmt = self.conn.prepare("SELECT media_id FROM provider_link WHERE provider=?1 AND scope=?2 AND kind=?3 AND external_id=?4 AND confirmed=1 AND relation='exact'")?;
+        let mut stmt = conn.prepare("SELECT media_id FROM provider_link WHERE provider=?1 AND scope=?2 AND kind=?3 AND external_id=?4 AND confirmed=1 AND relation='exact'")?;
         for id in stmt.query_map(
             params![
                 word(&reference.provider)?,
@@ -586,16 +595,17 @@ impl Db {
             ],
             |r| r.get::<_, String>(0),
         )? {
-            let id = canonical(&self.conn, &MediaId(id?))?;
+            let id = canonical(&conn, &MediaId(id?))?;
             if !ids.contains(&id) {
                 ids.push(id);
             }
         }
-        ids.iter().map(|id| require_node(&self.conn, id)).collect()
+        ids.iter().map(|id| require_node(&conn, id)).collect()
     }
     pub fn catalog_children(&self, id: &MediaId) -> Result<Vec<MediaNode>> {
-        let id = canonical(&self.conn, id)?;
-        let mut stmt = self.conn.prepare("SELECT data FROM media_node WHERE parent_id=?1 ORDER BY season_number,episode_number,id")?;
+        let conn = self.conn();
+        let id = canonical(&conn, id)?;
+        let mut stmt = conn.prepare("SELECT data FROM media_node WHERE parent_id=?1 ORDER BY season_number,episode_number,id")?;
         stmt.query_map([&id.0], |r| r.get::<_, String>(0))?
             .map(|r| decode(r?))
             .collect()
@@ -622,7 +632,8 @@ impl Db {
         if bindings.len() > 10000 || danmaku.len() > 10000 {
             return Err(Error::invalid("批量修改过大"));
         }
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let job: Option<crate::catalog::CatalogJob> = job
             .map(|id| -> Result<_> {
                 let job: crate::catalog::CatalogJob = tx
@@ -658,7 +669,8 @@ impl Db {
         Ok(change)
     }
     pub fn catalog_undo(&self, change_id: &str) -> Result<()> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let change: BindingChange = tx
             .query_row(
                 "SELECT data FROM catalog_change WHERE id=?1 AND undone=0",
@@ -719,27 +731,30 @@ impl Db {
         Ok(())
     }
     pub fn catalog_danmaku_revision(&self, file: i64) -> Result<u64> {
-        danmaku_revision(&self.conn, file)
+        let conn = self.conn();
+        danmaku_revision(&conn, file)
     }
     pub fn catalog_danmaku(&self, file: i64) -> Result<Option<DanmakuBinding>> {
-        self.conn
-            .query_row(
-                "SELECT data FROM danmaku_binding WHERE file_id=?1",
-                [file],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .map(decode)
-            .transpose()
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT data FROM danmaku_binding WHERE file_id=?1",
+            [file],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(decode)
+        .transpose()
     }
     pub fn catalog_set_danmaku(&self, value: &DanmakuBinding) -> Result<DanmakuBinding> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let result = put_danmaku(&tx, value)?;
         tx.commit()?;
         Ok(result)
     }
     pub fn catalog_set_watched(&self, value: &Watched) -> Result<Watched> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let result = put_watched(&tx, value)?;
         tx.commit()?;
         Ok(result)
@@ -751,7 +766,8 @@ impl Db {
         value: &Watched,
         links: &[ProviderLink],
     ) -> Result<Watched> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         crate::catalog::check_watched_links(value, links, |link| {
             Ok((
                 self.catalog_links(&link.media)?,
@@ -766,9 +782,9 @@ impl Db {
         Ok(result)
     }
     pub fn catalog_watched(&self, id: &MediaId) -> Result<Option<Watched>> {
-        let id = canonical(&self.conn, id)?;
-        Ok(self
-            .conn
+        let conn = self.conn();
+        let id = canonical(&conn, id)?;
+        Ok(conn
             .query_row(
                 "SELECT watched,manual,updated_at,revision FROM media_watched WHERE media_id=?1",
                 [&id.0],
@@ -785,7 +801,8 @@ impl Db {
             .optional()?)
     }
     pub fn catalog_set_mark(&self, value: &MediaMark) -> Result<MediaMark> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let stored = put_mark(&tx, value)?;
         tx.commit()?;
         Ok(stored)
@@ -795,7 +812,8 @@ impl Db {
         media: &MediaId,
         edit: &crate::catalog::MarkEdit,
     ) -> Result<MediaMark> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let mut value = mark(&tx, media, &None)?.unwrap_or_else(|| MediaMark::local(media.clone()));
         value.edit(edit, crate::now());
         let stored = put_mark(&tx, &value)?;
@@ -803,18 +821,19 @@ impl Db {
         Ok(stored)
     }
     pub fn catalog_marks(&self, id: &MediaId) -> Result<Vec<MediaMark>> {
-        let id = canonical(&self.conn, id)?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT data FROM media_mark WHERE media_id=?1 ORDER BY reference")?;
+        let conn = self.conn();
+        let id = canonical(&conn, id)?;
+        let mut stmt =
+            conn.prepare("SELECT data FROM media_mark WHERE media_id=?1 ORDER BY reference")?;
         stmt.query_map([&id.0], |r| r.get::<_, String>(0))?
             .map(|r| decode(r?))
             .collect()
     }
     /// One address per file, not one file per episode: alternate encodes stay.
     pub fn catalog_files(&self, id: &MediaId) -> Result<Vec<MediaFile>> {
-        let id = canonical(&self.conn, id)?;
-        let mut stmt = self.conn.prepare("SELECT bi.file_id,bi.media_id,ad.path,coalesce(p.position,0),coalesce(p.duration,0) FROM file_binding_item bi JOIN media_node n ON n.id=bi.media_id JOIN address ad ON ad.file_id=bi.file_id LEFT JOIN progress p ON p.file_id=bi.file_id WHERE n.id=?1 OR n.root_id=?1 OR n.parent_id=?1 ORDER BY n.season_number,n.episode_number,bi.file_id,ad.seen_at DESC,ad.path")?;
+        let conn = self.conn();
+        let id = canonical(&conn, id)?;
+        let mut stmt = conn.prepare("SELECT bi.file_id,bi.media_id,ad.path,coalesce(p.position,0),coalesce(p.duration,0) FROM file_binding_item bi JOIN media_node n ON n.id=bi.media_id JOIN address ad ON ad.file_id=bi.file_id LEFT JOIN progress p ON p.file_id=bi.file_id WHERE n.id=?1 OR n.root_id=?1 OR n.parent_id=?1 ORDER BY n.season_number,n.episode_number,bi.file_id,ad.seen_at DESC,ad.path")?;
         let rows = stmt
             .query_map([&id.0], |r| {
                 Ok(MediaFile {
@@ -840,9 +859,10 @@ impl Db {
     }
 
     fn root_shelves(&self, source: Option<i64>, by_source: bool) -> Result<MediaShelves> {
+        let conn = self.conn();
         // Count DISTINCT items within each scope, not the sum of source counts:
         // a file can live in two sources. Only fan out when all scopes are wanted.
-        let mut stmt = self.conn.prepare(
+        let mut stmt = conn.prepare(
             "SELECT CASE WHEN scopes.scoped THEN ad.source_id ELSE 0 END AS scope,
                     root.data, count(DISTINCT n.id),
                     count(DISTINCT CASE WHEN w.watched=1 THEN n.id END),
@@ -880,7 +900,8 @@ impl Db {
     }
 
     fn season_shelves(&self, source: Option<i64>, by_source: bool) -> Result<MediaShelves> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
             "SELECT ad.source_id, root.data, parent.data, n.id, coalesce(w.watched,0), ad.seen_at
              FROM media_node n JOIN media_node root ON root.id=n.root_id
              LEFT JOIN media_node parent ON parent.id=n.parent_id
@@ -911,7 +932,8 @@ impl Db {
         }
     }
     pub fn catalog_watching(&self, limit: usize) -> Result<Vec<MediaWatching>> {
-        let mut stmt = self.conn.prepare("SELECT ad.file_id,r.path,r.still,coalesce(p.position,r.position),coalesce(p.duration,r.duration) FROM recent r JOIN address ad ON ad.source_id=r.source_id AND ad.path=r.path JOIN file_binding b ON b.file_id=ad.file_id LEFT JOIN progress p ON p.file_id=ad.file_id ORDER BY r.played_at DESC,r.path")?;
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT ad.file_id,r.path,r.still,coalesce(p.position,r.position),coalesce(p.duration,r.duration) FROM recent r JOIN address ad ON ad.source_id=r.source_id AND ad.path=r.path JOIN file_binding b ON b.file_id=ad.file_id LEFT JOIN progress p ON p.file_id=ad.file_id ORDER BY r.played_at DESC,r.path")?;
         let mut seen = HashSet::new();
         let mut result = Vec::new();
         for row in stmt.query_map([], |r| {
@@ -968,10 +990,11 @@ impl Db {
         if limit == 0 {
             return Vec::new();
         }
+        let conn = self.conn();
         let images = self.catalog_images();
         super::logged(
             (|| -> rusqlite::Result<Vec<crate::WatchHistoryEntry>> {
-                let mut stmt = self.conn.prepare(
+                let mut stmt = conn.prepare(
                     "SELECT r.path, r.title, r.still,
                             coalesce(p.position, r.position),
                             coalesce(p.duration, r.duration),
@@ -1054,8 +1077,9 @@ impl Db {
         let Ok(work_id) = MediaId::parse(&work_id.0) else {
             return 0;
         };
+        let conn = self.conn();
         super::logged(
-            self.conn.execute(
+            conn.execute(
                 "DELETE FROM recent
                  WHERE source_id = ?1
                    AND path IN (

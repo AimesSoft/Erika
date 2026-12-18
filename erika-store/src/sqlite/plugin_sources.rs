@@ -67,8 +67,8 @@ pub(super) fn register(
 }
 impl Db {
     pub fn plugin_source_ids(&self, owner: &str) -> Result<Vec<i64>> {
-        self.conn
-            .prepare("SELECT source_id FROM plugin_source WHERE owner=?1 ORDER BY source_id")?
+        let conn = self.conn();
+        conn.prepare("SELECT source_id FROM plugin_source WHERE owner=?1 ORDER BY source_id")?
             .query_map([owner], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()
             .map_err(Into::into)
@@ -78,7 +78,8 @@ impl Db {
             .map(|(id, _)| id)
     }
     pub fn plugin_begin_scan(&self, owner: &str, source: i64) -> Result<Scan> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         owned(&tx, owner, source)?;
         tx.execute(
             "DELETE FROM plugin_source_scan WHERE source_id=?1",
@@ -99,7 +100,8 @@ impl Db {
         page: u32,
         items: &[Item],
     ) -> Result<Scan> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let (mut scan, server) = scan(&tx, owner, id)?;
         scan.active()?;
         let data = model::validate_page(owner, &server, items)?;
@@ -173,7 +175,8 @@ impl Db {
         pages: u32,
         complete: bool,
     ) -> Result<Scan> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let (mut scan, _) = scan(&tx, owner, id)?;
         if !scan.finish(pages, complete)? {
             tx.commit()?;
@@ -220,7 +223,8 @@ impl Db {
         Ok(scan)
     }
     pub fn plugin_source_item(&self, url: &str) -> Result<Option<StoredItem>> {
-        let row:Option<(i64,String,String,i64,String)>=self.conn.query_row("SELECT i.source_id,s.owner,i.generation,i.file_id,i.data FROM plugin_source_item i JOIN plugin_source s ON s.source_id=i.source_id WHERE i.url=?1",[url],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+        let conn = self.conn();
+        let row:Option<(i64,String,String,i64,String)>=conn.query_row("SELECT i.source_id,s.owner,i.generation,i.file_id,i.data FROM plugin_source_item i JOIN plugin_source s ON s.source_id=i.source_id WHERE i.url=?1",[url],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
         row.map(|(source, owner, generation, file, data)| {
             Ok(StoredItem {
                 source,
@@ -238,7 +242,8 @@ impl Db {
         owner: &str,
         request: &model::page::ListRequest,
     ) -> Result<model::page::Page> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         owned(&tx, owner, request.source)?;
         let generation: String = tx.query_row(
             "SELECT generation FROM plugin_source WHERE source_id=?1",
@@ -285,7 +290,8 @@ impl Db {
         request: &model::page::ItemRequest,
     ) -> Result<Option<StoredItem>> {
         let slot = request.slot()?;
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         owned(&tx, owner, request.source)?;
         let row: Option<(String,i64,String,String)> = tx.query_row(
             "SELECT url,file_id,generation,data FROM plugin_source_item WHERE source_id=?1 AND slot=?2",
@@ -312,7 +318,8 @@ impl Db {
         request: &model::page::ItemRequest,
     ) -> Result<Option<model::status::Status>> {
         let slot = request.slot()?;
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         let server = owned(&tx, owner, request.source)?;
         let external: String = tx.query_row(
             "SELECT external_id FROM plugin_source WHERE source_id=?1",
@@ -342,7 +349,8 @@ impl Db {
     }
     /// For host-side callers needing a full snapshot, use one query, not one query per item.
     pub fn plugin_source_items(&self, owner: &str, source: i64) -> Result<Vec<StoredItem>> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
         owned(&tx, owner, source)?;
         let result = {
             let mut stmt = tx.prepare("SELECT url,file_id,generation,data FROM plugin_source_item WHERE source_id=?1 ORDER BY slot")?;
@@ -379,7 +387,8 @@ impl Db {
         revision: u64,
         resolved: &erika_catalog::resolve::Resolved,
     ) -> Result<()> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         if self.plugin_source_item(&expected.url)?.as_ref() != Some(expected) {
             return Err(Error::conflict("来源条目在读取资料期间已改变"));
         }

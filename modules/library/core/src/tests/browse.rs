@@ -68,6 +68,7 @@ fn bind(db: &Db, file: i64, node: &MediaNode) {
 fn swapping_two_sources_files_changes_browse_but_not_the_global_wall_or_source_counts() {
     for merged in ["false", "true"] {
         let mut engine = LibraryEngine::with_db(Db::in_memory());
+        engine.visit().unwrap();
         let (a, b) = (source(&engine.db, "a"), source(&engine.db, "b"));
         engine.db.set_setting("merge_seasons", Some(merged));
         let left = "file:///a/video.mkv";
@@ -124,6 +125,7 @@ fn swapping_two_sources_files_changes_browse_but_not_the_global_wall_or_source_c
 #[test]
 fn changing_sources_invalidates_browse_but_folder_navigation_and_noop_loads_do_not() {
     let mut engine = LibraryEngine::with_db(Db::in_memory());
+    engine.visit().unwrap();
     let empty = engine.state.browse_revision;
     let a = source(&engine.db, "a");
     add_file(&engine.db, a, "file:///a/season/a.mkv", "a");
@@ -156,6 +158,7 @@ fn changing_sources_invalidates_browse_but_folder_navigation_and_noop_loads_do_n
 #[test]
 fn repeated_batch_errors_recheck_live_scopes_but_leave_source_navigation_available() {
     let mut engine = LibraryEngine::with_db(Db::in_memory());
+    engine.visit().unwrap();
     let a = source(&engine.db, "a");
     let b = source(&engine.db, "b");
     let file = add_file(&engine.db, a, "file:///a/movie.mkv", "a");
@@ -221,6 +224,7 @@ fn repeated_batch_errors_recheck_live_scopes_but_leave_source_navigation_availab
 #[test]
 fn a_specials_only_sources_root_artwork_can_change_with_no_change_to_global_posters() {
     let mut engine = LibraryEngine::with_db(Db::in_memory());
+    engine.visit().unwrap();
     let regular = source(&engine.db, "series");
     let specials = source(&engine.db, "specials");
     let mut work = tmdb::parse_work(
@@ -285,4 +289,38 @@ fn dirty_tracker_reports_only_mutated_library_fields() {
         Some(vec![field_index::SHARED_PROMPT])
     );
     assert_eq!(engine.take_dirty_fields(), Some(Vec::new()));
+}
+
+#[test]
+fn cold_start_loads_only_recent_until_library_is_visited() {
+    let db = Db::in_memory();
+    let src = source(&db, "a");
+    let matched = add_file(&db, src, "file:///a/movie.mkv", "a");
+    let _unmatched = add_file(&db, src, "file:///a/other.mkv", "b");
+    let film = tmdb::parse_work(Kind::Movie, 9, &json!({"id": 9, "title": "影片"}))
+        .unwrap()
+        .node;
+    db.catalog_save_nodes(std::slice::from_ref(&film)).unwrap();
+    bind(&db, matched, &film);
+
+    let mut engine = LibraryEngine::with_db(db);
+    // Home 「最近添加」 is ready immediately without loading full posters/sources/unmatched.
+    assert!(engine.state.has_recent);
+    assert_eq!(engine.state.recent.len(), 1);
+    assert_eq!(engine.state.recent[0].id, film.id.0);
+    assert!(engine.state.posters.is_empty());
+    assert!(engine.state.sources.is_empty());
+    assert!(engine.state.unmatched.is_empty());
+    assert!(engine.contents.is_empty());
+    // Home recent card opens cleanly before Library page is visited.
+    engine.open_recent(film.id.0.clone()).unwrap();
+    assert_eq!(engine.state.opened, film.id.0);
+    engine.close().unwrap();
+
+    // Visiting Library hydrates posters, sources, unmatched and file bindings.
+    engine.visit().unwrap();
+    assert_eq!(engine.state.posters.len(), 1);
+    assert_eq!(engine.state.sources.len(), 1);
+    assert_eq!(engine.state.unmatched_count, 1);
+    assert!(!engine.contents.is_empty());
 }

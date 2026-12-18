@@ -79,6 +79,8 @@ pub fn library_page(
     #[session] draft: LibraryDraft,
 ) -> impl View {
     ui! {
+        Stack {
+        Watch(value: app.features.library) => library.visit()
         if (!build.modules.anime || !app.modules.anime) && library.opened != "" {
             library_preview(library: library)
         } else {
@@ -134,6 +136,7 @@ pub fn library_page(
                     }
                 }
             }
+        }
         }
     }
 }

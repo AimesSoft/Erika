@@ -1419,3 +1419,52 @@ fn detail_cache_is_bounded_to_two_and_close_arms_idle_cleanup_without_pending_re
     engine.close().unwrap();
     assert!(engine.background_refresh_armed);
 }
+
+#[test]
+fn cold_start_defers_watch_history_and_tracks_season_cache_freshness() {
+    let db = erika_store::Db::in_memory();
+    db.remember("file:///v/clip.mkv", "测试片段", None, 30.0, 120.0);
+    let sample_season: Vec<Intro> = vec![
+        serde_json::from_value(serde_json::json!({
+            "animeId": 42,
+            "animeTitle": "缓存新番",
+            "airDay": 1
+        }))
+        .unwrap(),
+    ];
+    keep_season(&db, &SeasonSource::Dandanplay, &sample_season);
+    let fresh_schedule = Schedule::new(erika_store::now(), Vec::new());
+
+    let mut engine = AnimeEngine::new(
+        db,
+        catalog::Accounts {
+            dandanplay: false,
+            bangumi: false,
+        },
+        SeasonSource::Dandanplay,
+        sample_season,
+        fresh_schedule,
+        catalog::Links::default(),
+    );
+    // Watch history is not loaded during cold start until the modal opens.
+    assert!(engine.state.watch_history.is_empty());
+    assert_eq!(engine.state.watch_history_count, 0);
+    assert!(engine.season_cache_fresh());
+
+    engine.show_watch_history(true).unwrap();
+    assert_eq!(engine.state.watch_history_count, 1);
+    assert_eq!(engine.state.watch_history.len(), 1);
+
+    // Expiring the season cache timestamp makes `season_cache_fresh()` false.
+    let stale_at = erika_store::now() - SEASON_STALE_AFTER - 60;
+    engine.db.set_setting(
+        season_fetched_key(&SeasonSource::Dandanplay),
+        Some(&stale_at.to_string()),
+    );
+    assert!(!engine.season_cache_fresh());
+
+    // Entering the calendar flushes any pending startup refresh.
+    engine.startup_refresh_pending = true;
+    engine.visit_calendar().unwrap();
+    assert!(!engine.startup_refresh_pending);
+}

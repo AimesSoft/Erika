@@ -802,6 +802,10 @@ pub mod anime {
         /// Silently pre-fetch show details into the local store before opening.
         fn prefetch(&mut self, id: String) -> Result<(), CommandError>;
 
+        /// Called when the user opens the New Shows calendar; flushes any
+        /// deferred cold-start season/metadata refresh.
+        fn visit_calendar(&mut self) -> Result<(), CommandError>;
+
         /// The shell played or matched a video, or the account sync wrote
         /// marks: what is being watched, and what is kept of the shows, may
         /// have changed.

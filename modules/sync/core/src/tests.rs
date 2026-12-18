@@ -840,3 +840,13 @@ fn the_webdav_form_keeps_what_is_left_empty() {
     assert!(!engine.state().configured);
     assert_eq!(engine.state().path, DEFAULT_PATH);
 }
+
+#[test]
+fn wake_does_not_eagerly_scan_parts_on_cold_start() {
+    use sync::Engine;
+    let mut engine = SyncEngine::default();
+    engine.wake();
+    assert!(!engine.parts_loading);
+    assert!(!engine.parts_loaded);
+    assert!(engine.state().parts.is_empty());
+}

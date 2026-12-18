@@ -12,7 +12,8 @@ impl Db {
     ) -> Result<CatalogReceipt> {
         let request = MediaId::parse(request)?.0;
         input.validate()?;
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let previous: Option<(String, String)> = tx
             .query_row(
                 "SELECT input,receipt FROM catalog_request WHERE id=?1",
@@ -70,7 +71,8 @@ impl Db {
         if payload.len() > 4 * 1024 * 1024 {
             return Err(Error::invalid("任务结果过大"));
         }
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let mut job = self
             .catalog_job(id)?
             .filter(|j| j.state == "running")
@@ -96,8 +98,8 @@ impl Db {
     }
     pub fn catalog_receipt(&self, request: &str) -> Result<Option<CatalogReceipt>> {
         let request = MediaId::parse(request)?.0;
-        self.conn
-            .query_row(
+        let conn = self.conn();
+        conn.query_row(
                 "SELECT receipt FROM catalog_request WHERE id=?1",
                 [request],
                 |r| r.get::<_, String>(0),
@@ -108,7 +110,8 @@ impl Db {
     }
     /// Explicitly allow recognition again. The independent danmaku stays intact.
     pub fn catalog_allow_auto(&self, file: i64, expected: u64) -> Result<u64> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         if revision(&tx, file)? != expected {
             return Err(Error::conflict("文件绑定已改变"));
         }

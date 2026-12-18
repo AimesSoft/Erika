@@ -32,7 +32,8 @@ impl Db {
         {
             return Err(Error::invalid("识别任务格式不正确"));
         }
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         if let Some(file) = job.file {
             if revision(&tx, file)? != job.input_revision {
                 return Err(Error::conflict("任务所用文件版本已改变"));
@@ -72,7 +73,8 @@ impl Db {
     /// Recover abandoned read-only work without reusing its operation id. A
     /// late response for the expired run can never apply to the replacement.
     pub fn catalog_file_job(&self, file: i64, at: i64) -> Result<Option<CatalogJob>> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let current: Option<(String, i64)> = tx.query_row(
             "SELECT data,lease_until FROM catalog_job WHERE file_id=?1 ORDER BY rowid DESC LIMIT 1",
             [file], |r| Ok((r.get(0)?, r.get(1)?)),
@@ -99,7 +101,8 @@ impl Db {
         if state.is_some_and(|s| !job_state(s)) {
             return Err(Error::invalid("未知任务状态"));
         }
-        let mut stmt=self.conn.prepare("SELECT data FROM catalog_job WHERE ?1 IS NULL OR state=?1 ORDER BY next_attempt,id LIMIT 1000")?;
+        let conn = self.conn();
+        let mut stmt=conn.prepare("SELECT data FROM catalog_job WHERE ?1 IS NULL OR state=?1 ORDER BY next_attempt,id LIMIT 1000")?;
         stmt.query_map([state], |r| r.get::<_, String>(0))?
             .map(|r| decode(r?))
             .collect()
@@ -127,7 +130,8 @@ impl Db {
         if !allowed || phase.len() > 128 || error.len() > 8192 || next_attempt < 0 {
             return Err(Error::invalid("识别任务状态转换不正确"));
         }
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let mut value: CatalogJob = tx
             .query_row(
                 "SELECT data FROM catalog_job WHERE id=?1 AND state=?2",
@@ -175,7 +179,8 @@ impl Db {
     }
     /// Canonical watch records, including explicit unwatch marks with no local file.
     pub fn catalog_watched_all(&self) -> Result<Vec<erika_catalog::Watched>> {
-        let mut stmt = self.conn.prepare("SELECT media_id,watched,manual,updated_at,revision FROM media_watched ORDER BY media_id")?;
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT media_id,watched,manual,updated_at,revision FROM media_watched ORDER BY media_id")?;
         Ok(stmt
             .query_map([], |r| {
                 Ok(erika_catalog::Watched {
@@ -193,15 +198,16 @@ impl Db {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
     pub fn catalog_local_marks(&self) -> Result<Vec<crate::catalog::MediaMark>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT data FROM media_mark WHERE reference='null' ORDER BY media_id")?;
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT data FROM media_mark WHERE reference='null' ORDER BY media_id")?;
         stmt.query_map([], |r| r.get::<_, String>(0))?
             .map(|r| decode(r?))
             .collect()
     }
     pub fn catalog_watch_enqueue(&self, input: &WatchSync) -> Result<WatchSync> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let media = self
             .catalog_node(&input.media)?
             .ok_or_else(|| Error::invalid("媒体不存在"))?;
@@ -229,9 +235,9 @@ impl Db {
         Ok(value)
     }
     pub fn catalog_watch_queue(&self, account: &str) -> Result<Vec<WatchSync>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT data FROM account_watch_sync WHERE account=?1 ORDER BY operation")?;
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT data FROM account_watch_sync WHERE account=?1 ORDER BY operation")?;
         stmt.query_map([account], |r| r.get::<_, String>(0))?
             .map(|r| decode(r?))
             .collect()
@@ -241,7 +247,8 @@ impl Db {
         if at < 0 {
             return Err(Error::invalid("恢复时间不正确"));
         }
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let mut count = 0;
         for task in self.catalog_watch_queue(account)? {
             if let Some(value) = crate::catalog_watch::recover(&task, at)? {
@@ -264,7 +271,8 @@ impl Db {
         error: &str,
         observed: Option<bool>,
     ) -> Result<WatchSync> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let current: WatchSync = tx
             .query_row(
                 "SELECT data FROM account_watch_sync WHERE operation=?1",
@@ -308,7 +316,8 @@ impl Db {
         if source <= super::OPENED || at < 0 || at > i64::MAX - 120 {
             return Err(Error::invalid("扫描参数不正确"));
         }
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let changed=tx.execute("INSERT INTO source_scan(source_id,owner,generation,lease_until,active) VALUES(?1,?2,1,?3,1) ON CONFLICT(source_id) DO UPDATE SET owner=excluded.owner,generation=source_scan.generation+1,lease_until=excluded.lease_until,active=1 WHERE source_scan.active=0 OR source_scan.lease_until<?4",params![source,owner,at+120,at])?;
         if changed == 0 {
             return Err(Error::conflict("此来源已有扫描正在进行"));
@@ -333,7 +342,8 @@ impl Db {
         if paths.len() > 100000 || at < 0 || at > i64::MAX - 120 {
             return Err(Error::invalid("扫描批次不正确"));
         }
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let changed=tx.execute("UPDATE source_scan SET lease_until=?4 WHERE source_id=?1 AND owner=?2 AND generation=?3 AND active=1 AND lease_until>=?5",params![source,owner,generation,at+120,at])?;
         if changed == 0 {
             return Err(Error::conflict("扫描世代或持有者已改变"));
@@ -363,7 +373,8 @@ impl Db {
         if url.len() > 32768 || size < 0 || at < 0 || at > i64::MAX - 120 {
             return Err(Error::invalid("扫描文件格式不正确"));
         }
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let changed = tx.execute(
             "UPDATE source_scan SET lease_until=?4 WHERE source_id=?1 AND owner=?2 AND generation=?3 AND active=1 AND lease_until>=?5",
             params![source, owner, generation, at + 120, at],
@@ -391,7 +402,8 @@ impl Db {
         complete: bool,
         at: i64,
     ) -> Result<usize> {
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         let changed=tx.execute("UPDATE source_scan SET active=0 WHERE source_id=?1 AND owner=?2 AND generation=?3 AND active=1 AND lease_until>=?4",params![source,owner,generation,at])?;
         if changed == 0 {
             return Err(Error::conflict("扫描已失效，未删除任何地址"));

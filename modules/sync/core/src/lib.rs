@@ -388,7 +388,10 @@ pub struct SyncEngine {
     /// The sync running was started by the clock: it speaks only of
     /// failures.
     quiet: bool,
-    started: bool,
+    /// True while a background count of synced categories is running.
+    parts_loading: bool,
+    /// True once `parts` has been requested (sync settings page visited).
+    parts_loaded: bool,
 }
 
 impl Default for SyncEngine {
@@ -418,7 +421,8 @@ impl Default for SyncEngine {
             keys: Arc::default(),
             next_auto: 0,
             quiet: false,
-            started: false,
+            parts_loading: false,
+            parts_loaded: false,
         };
         engine.load_settings();
         engine
@@ -491,6 +495,10 @@ impl SyncEngine {
     }
 
     fn start_parts(&mut self) {
+        if self.parts_loading {
+            return;
+        }
+        self.parts_loading = true;
         in_background(&self.inbox, || {
             let db = Db::open();
             let state =
@@ -535,7 +543,9 @@ impl SyncEngine {
         if applied.settings {
             warnings.push(SyncWarning::Restart);
         }
-        self.start_parts();
+        if self.parts_loaded || !self.state.parts.is_empty() {
+            self.start_parts();
+        }
         warnings
     }
 
@@ -614,8 +624,13 @@ impl SyncEngine {
                 Done::Imported(Err(detail)) => {
                     self.finish(SyncResult::Failed { detail }, Vec::new())
                 }
-                Done::Parts(Ok(parts)) => self.state.parts = parts,
+                Done::Parts(Ok(parts)) => {
+                    self.parts_loading = false;
+                    self.parts_loaded = true;
+                    self.state.parts = parts;
+                }
                 Done::Parts(Err(detail)) => {
+                    self.parts_loading = false;
                     self.state.result = SyncResult::Failed { detail };
                 }
                 Done::Passphrase(result) => {
@@ -826,13 +841,9 @@ impl sync::Engine for SyncEngine {
         &self.state
     }
 
-    /// Work done on other threads comes back; once as the app starts, what
-    /// an export would hold is counted.
+    /// Work done on other threads comes back; category counts are computed
+    /// lazily when the user enters Settings › Account Sync.
     fn wake(&mut self) {
-        if !self.started {
-            self.started = true;
-            self.start_parts();
-        }
         self.take_done();
     }
 }

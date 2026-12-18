@@ -96,12 +96,22 @@ fn a_database_file_is_initialized_once_and_shared_by_connections() {
     let _ = std::fs::remove_file(&path);
     let first = Db::at(&path).unwrap();
     let second = Db::at(&path).unwrap();
+    assert!(first.shares_connection_with(&second));
     first.remember("file:///v.mkv", "v", None, 1.0, 2.0);
     assert_eq!(second.recents(3).len(), 1);
+    // Reentrant transaction on the shared connection must not deadlock.
+    first
+        .transaction(|db| {
+            db.set_setting("reentrant.test", Some("ok"));
+            assert_eq!(second.setting("reentrant.test").as_deref(), Some("ok"));
+            Ok(())
+        })
+        .unwrap();
     drop((first, second));
-    // Reopening runs no step twice.
+    // Reopening runs no step twice and reopens cleanly after last handle drops.
     let again = Db::at(&path).unwrap();
     assert_eq!(again.recents(3)[0].title, "v");
+    assert_eq!(again.setting("reentrant.test").as_deref(), Some("ok"));
     drop(again);
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -24,9 +24,10 @@ fn key_of(row: &Row, at: usize) -> Result<Option<FileKey>> {
 
 impl Db {
     fn rows<T>(&self, sql: &str, what: &str, map: impl FnMut(&Row) -> Result<T>) -> Vec<T> {
+        let conn = self.conn();
         logged(
             (|| {
-                let mut statement = self.conn.prepare(sql)?;
+                let mut statement = conn.prepare(sql)?;
                 let rows = statement.query_map([], map)?;
                 rows.collect::<Result<Vec<T>>>()
             })(),
@@ -41,7 +42,8 @@ impl Db {
         &self,
         work: impl FnOnce(&Self) -> crate::catalog::Result<T>,
     ) -> crate::catalog::Result<T> {
-        let tx = write::Write::begin(&self.conn)?;
+        let conn = self.conn();
+        let tx = write::Write::begin(&conn)?;
         let result = work(self)?;
         tx.commit()?;
         Ok(result)
@@ -58,17 +60,18 @@ impl Db {
 
     /// The file `key` names, added when new.
     fn file_of(&self, key: &FileKey) -> Result<i64> {
+        let conn = self.conn();
         match key {
             FileKey::Hash { md5, size } => self.file(&crate::Fingerprint {
                 md5: md5.clone(),
                 size: *size,
             }),
             FileKey::Item(item) => {
-                self.conn.execute(
+                conn.execute(
                     "INSERT INTO file (server_item) VALUES (?1) ON CONFLICT (server_item) DO NOTHING",
                     [item],
                 )?;
-                self.conn.query_row(
+                conn.query_row(
                     "SELECT id FROM file WHERE server_item = ?1",
                     [item],
                     |row| row.get(0),
@@ -98,7 +101,8 @@ impl Db {
     /// id, and whether it is new.
     pub fn put_source(&self, source: &Source) -> crate::catalog::Result<(i64, bool)> {
         let descriptor = crate::plugin_sources::Descriptor::from_source(source)?;
-        let tx = write::Write::begin(&self.conn)?;
+        let conn = self.conn();
+        let tx = write::Write::begin(&conn)?;
         let result = if let Some((owner, descriptor)) = descriptor {
             super::plugin_sources::register(&tx, &owner, &descriptor, source.added)?
         } else {
@@ -129,8 +133,9 @@ impl Db {
 
     /// Forget the source of `kind` at `location`.
     pub fn remove_source_at(&self, kind: &str, location: &str) {
+        let conn = self.conn();
         logged(
-            self.conn.execute(
+            conn.execute(
                 "DELETE FROM source WHERE kind = ?1 AND location = ?2 AND id != ?3",
                 params![kind, location, OPENED],
             ),
@@ -154,9 +159,10 @@ impl Db {
     }
 
     pub fn put_anime(&self, anime: &Anime) {
+        let conn = self.conn();
         logged(
             (|| {
-                self.conn.execute(
+                conn.execute(
                     "INSERT INTO anime (dandanplay_id, title, image, updated_at) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT (dandanplay_id) DO UPDATE SET
                          title = excluded.title,
@@ -164,7 +170,7 @@ impl Db {
                     params![anime.dandanplay_id, anime.title, anime.image, now()],
                 )?;
                 // Another anime may hold the Bangumi id; it keeps it.
-                self.conn.execute(
+                conn.execute(
                     "UPDATE anime SET bangumi_id = ?2 WHERE dandanplay_id = ?1 AND ?2 IS NOT NULL
                      AND NOT EXISTS (SELECT 1 FROM anime WHERE bangumi_id = ?2 AND dandanplay_id != ?1)",
                     params![anime.dandanplay_id, anime.bangumi_id],
@@ -194,9 +200,10 @@ impl Db {
 
     /// Add `episode` under its anime, which must be known.
     pub fn put_episode(&self, episode: &Episode) {
+        let conn = self.conn();
         logged(
             (|| {
-                self.conn.execute(
+                conn.execute(
                     "INSERT INTO episode (anime_id, number, dandanplay_id, title)
                      SELECT id, ?2, ?3, ?4 FROM anime WHERE dandanplay_id = ?1
                      ON CONFLICT (dandanplay_id) DO UPDATE SET
@@ -210,7 +217,7 @@ impl Db {
                         episode.title
                     ],
                 )?;
-                self.conn.execute(
+                conn.execute(
                     "UPDATE episode SET bangumi_id = ?2 WHERE dandanplay_id = ?1 AND ?2 IS NOT NULL
                      AND NOT EXISTS (SELECT 1 FROM episode WHERE bangumi_id = ?2 AND dandanplay_id != ?1)",
                     params![episode.dandanplay_id, episode.bangumi_id],
@@ -244,10 +251,11 @@ impl Db {
     }
 
     pub fn put_link(&self, link: &Link) {
+        let conn = self.conn();
         logged(
             (|| {
                 let file = self.file_of(&link.file)?;
-                self.conn.execute(
+                conn.execute(
                 "UPDATE file SET episode_id=(SELECT id FROM episode WHERE dandanplay_id=?2), matched_by=?3
                  WHERE id=?1 AND (matched_by IS NULL OR matched_by='auto')
                  AND NOT EXISTS (SELECT 1 FROM file_binding WHERE file_id=?1)
@@ -260,10 +268,11 @@ impl Db {
     }
 
     pub fn remove_link(&self, key: &FileKey) {
+        let conn = self.conn();
         logged(
             (|| {
                 let file = self.file_of(key)?;
-                self.conn.execute(
+                conn.execute(
                     "UPDATE file SET episode_id=NULL, matched_by=NULL WHERE id=?1
                  AND (matched_by IS NULL OR matched_by='auto')
                  AND NOT EXISTS (SELECT 1 FROM file_binding WHERE file_id=?1)",
@@ -295,10 +304,11 @@ impl Db {
     }
 
     pub fn put_progress(&self, progress: &Progress) {
+        let conn = self.conn();
         logged(
             (|| {
                 let file = self.file_of(&progress.file)?;
-                self.conn.execute(
+                conn.execute(
                     "INSERT INTO progress (file_id, position, duration, danmaku_offset, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT (file_id) DO UPDATE SET
@@ -320,11 +330,11 @@ impl Db {
     }
 
     pub fn remove_progress(&self, key: &FileKey) {
+        let conn = self.conn();
         logged(
             (|| {
                 let file = self.file_of(key)?;
-                self.conn
-                    .execute("DELETE FROM progress WHERE file_id = ?1", [file])
+                conn.execute("DELETE FROM progress WHERE file_id = ?1", [file])
             })(),
             "forget synced progress",
         );
@@ -351,8 +361,8 @@ impl Db {
     /// The episode `watched` names, made by its number when it has no id
     /// here yet; its anime must be known.
     fn episode_of(&self, watched: &Watched) -> Result<Option<i64>> {
-        let found = self
-            .conn
+        let conn = self.conn();
+        let found = conn
             .query_row(
                 "SELECT e.id FROM episode e JOIN anime a ON a.id = e.anime_id
                  WHERE (?1 IS NOT NULL AND e.dandanplay_id = ?1)
@@ -365,21 +375,22 @@ impl Db {
         if found.is_some() {
             return Ok(found);
         }
-        let added = self.conn.execute(
+        let added = conn.execute(
             "INSERT INTO episode (anime_id, number, dandanplay_id, title)
              SELECT id, ?2, ?3, '' FROM anime WHERE dandanplay_id = ?1",
             params![watched.anime, watched.number, watched.episode],
         )?;
-        Ok((added > 0).then(|| self.conn.last_insert_rowid()))
+        Ok((added > 0).then(|| conn.last_insert_rowid()))
     }
 
     pub fn put_watched(&self, watched: &Watched) {
+        let conn = self.conn();
         logged(
             (|| {
                 let Some(episode) = self.episode_of(watched)? else {
                     return Ok(0);
                 };
-                self.conn.execute(
+                conn.execute(
                     "INSERT INTO watched (episode_id, at, manual) VALUES (?1, ?2, ?3)
                      ON CONFLICT (episode_id) DO UPDATE SET at = excluded.at, manual = excluded.manual",
                     params![episode, watched.at, i64::from(watched.manual)],
@@ -390,8 +401,9 @@ impl Db {
     }
 
     pub fn remove_watched(&self, watched: &Watched) {
+        let conn = self.conn();
         logged(
-            self.conn.execute(
+            conn.execute(
                 "DELETE FROM watched WHERE episode_id IN (
                      SELECT e.id FROM episode e JOIN anime a ON a.id = e.anime_id
                      WHERE (?1 IS NOT NULL AND e.dandanplay_id = ?1)
@@ -426,6 +438,7 @@ impl Db {
     }
 
     pub fn put_recent(&self, recent: &Recent) {
+        let conn = self.conn();
         logged(
             (|| {
                 let file = recent
@@ -433,12 +446,12 @@ impl Db {
                     .as_ref()
                     .map(|key| self.file_of(key))
                     .transpose()?;
-                self.conn.execute(
+                conn.execute(
                     "INSERT INTO address (source_id, path, file_id, seen_at) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT (source_id, path) DO UPDATE SET file_id = coalesce(excluded.file_id, file_id)",
                     params![OPENED, recent.url, file, recent.at],
                 )?;
-                self.conn.execute(
+                conn.execute(
                     "INSERT INTO recent (source_id, path, title, position, duration, played_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT (source_id, path) DO UPDATE SET
@@ -461,8 +474,9 @@ impl Db {
     }
 
     pub fn remove_recent(&self, url: &str) {
+        let conn = self.conn();
         logged(
-            self.conn.execute(
+            conn.execute(
                 "DELETE FROM recent WHERE source_id = ?1 AND path = ?2",
                 params![OPENED, url],
             ),
@@ -490,8 +504,9 @@ impl Db {
 
     /// Keep `mark` for its anime, which must be known.
     pub fn set_anime_mark(&self, mark: &Mark) {
+        let conn = self.conn();
         logged(
-            self.conn.execute(
+            conn.execute(
                 "INSERT INTO anime_mark (anime_id, status, rating, updated_at)
                  SELECT id, ?2, ?3, ?4 FROM anime WHERE dandanplay_id = ?1
                  ON CONFLICT (anime_id) DO UPDATE SET
@@ -505,8 +520,9 @@ impl Db {
     }
 
     pub fn remove_anime_mark(&self, anime: i64) {
+        let conn = self.conn();
         logged(
-            self.conn.execute(
+            conn.execute(
                 "DELETE FROM anime_mark WHERE anime_id = (SELECT id FROM anime WHERE dandanplay_id = ?1)",
                 [anime],
             ),
@@ -525,12 +541,12 @@ impl Db {
 
     /// Extension `id`'s data, JSON text.
     pub fn extension(&self, id: &str) -> Option<String> {
+        let conn = self.conn();
         logged(
-            self.conn
-                .query_row("SELECT value FROM extension WHERE id = ?1", [id], |row| {
-                    row.get(0)
-                })
-                .optional(),
+            conn.query_row("SELECT value FROM extension WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional(),
             "read an extension's data",
         )
         .flatten()
@@ -539,13 +555,14 @@ impl Db {
     /// Keep `json` as extension `id`'s data, or forget it with `None`. The
     /// account sync carries it to the user's other devices.
     pub fn set_extension(&self, id: &str, json: Option<&str>) {
+        let conn = self.conn();
         let result = match json {
-            Some(json) => self.conn.execute(
+            Some(json) => conn.execute(
                 "INSERT INTO extension (id, value, updated_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT (id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 params![id, json, now()],
             ),
-            None => self.conn.execute("DELETE FROM extension WHERE id = ?1", [id]),
+            None => conn.execute("DELETE FROM extension WHERE id = ?1", [id]),
         };
         logged(result, "save an extension's data");
     }

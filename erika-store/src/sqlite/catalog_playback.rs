@@ -20,7 +20,8 @@ impl Db {
         if !duration.is_finite() || duration < 0. {
             return Err(Error::invalid("播放时长不正确"));
         }
-        let tx = transaction(&self.conn)?;
+        let conn = self.conn();
+        let tx = transaction(&conn)?;
         if revision(&tx, file)? != expected {
             return Err(Error::conflict("播放时的文件绑定已改变"));
         }

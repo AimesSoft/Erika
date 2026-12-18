@@ -670,6 +670,9 @@ pub mod library {
         /// Clear `notice` once its display duration has elapsed so remounting
         /// overlays or views does not replay stale notices.
         fn expire_notice(&mut self) -> Result<(), CommandError>;
+        /// Called when the user opens the Library page; lazily loads the full
+        /// library wall/sources/unmatched files and triggers the initial scan.
+        fn visit(&mut self) -> Result<(), CommandError>;
     }
 
     #[queries]
