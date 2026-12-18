@@ -22,7 +22,7 @@ ureq = { version = "3", features = ["win-system-proxy"] }
 aimes-plugin-mirror-client = { git = "https://github.com/AimesSoft/plugin-mirror.git", rev = "cf426735c8641c9a2baa5f5e07642fe189754782", features = ["ureq"] }
 # Bern, at the same immutable revision as the build tool
 # (docs/dependencies.md).
-bern = { git = "https://github.com/AimesSoft/Bern", rev = "fee656688c2a136b186b8a868e38e45cf41c3aa8" }
+bern = { git = "https://github.com/AimesSoft/Bern", rev = "46bd0d70c1fc9ddd0b9756249135be345a900184" }
 erika-protocol = { path = "erika-protocol", default-features = false }
 erika-store = { path = "erika-store" }
 erika-catalog = { path = "erika-catalog" }

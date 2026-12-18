@@ -608,9 +608,9 @@ impl AnimeEngine {
             let seconds = after.unwrap_or(30).clamp(10, 300);
             let inbox = std::sync::Arc::downgrade(&self.inbox);
             let wake = bern::wake::waker();
-            erika_catalog::client::spawn_after(
+            erika_catalog::client::after(
                 std::time::Duration::from_secs(seconds),
-                async move {
+                move || {
                     if let Some(inbox) = inbox.upgrade() {
                         inbox
                             .lock()

@@ -383,11 +383,7 @@ impl AnimeEngine {
         {
             let inbox = std::sync::Arc::downgrade(&self.inbox);
             let wake = bern::wake::waker();
-            erika_catalog::client::spawn(async move {
-                #[cfg(not(target_arch = "wasm32"))]
-                std::thread::sleep(std::time::Duration::from_secs(60));
-                #[cfg(target_arch = "wasm32")]
-                gloo_timers::future::TimeoutFuture::new(60_000).await;
+            erika_catalog::client::after(std::time::Duration::from_secs(60), move || {
                 if let Some(inbox) = inbox.upgrade() {
                     inbox
                         .lock()

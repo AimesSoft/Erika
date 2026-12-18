@@ -1095,7 +1095,7 @@ impl AnimeEngine {
                 self.pending_episodes = VecDeque::from(episodes);
                 let open_gen = self.open_generation;
                 let deliver = receiver(&self.inbox);
-                erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                     deliver(Done::DetailBodyReady(open_gen));
                 });
             } else if !self.state.detail_actions_ready {
@@ -1103,7 +1103,7 @@ impl AnimeEngine {
                 self.pending_episodes = VecDeque::from(episodes);
                 let open_gen = self.open_generation;
                 let deliver = receiver(&self.inbox);
-                erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                     deliver(Done::DetailActionsReady(open_gen));
                 });
             } else if !self.state.detail_film_ready {
@@ -1111,7 +1111,7 @@ impl AnimeEngine {
                 self.pending_episodes = VecDeque::from(episodes);
                 let open_gen = self.open_generation;
                 let deliver = receiver(&self.inbox);
-                erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                     deliver(Done::DetailFilmReady(open_gen));
                 });
             } else if !episodes.is_empty() {
@@ -1119,7 +1119,7 @@ impl AnimeEngine {
                 self.pending_episodes = VecDeque::from(episodes);
                 let generation = self.episode_chunk_gen;
                 let deliver = receiver(&self.inbox);
-                erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                     deliver(Done::EpisodeChunk(generation));
                 });
             } else {
@@ -1149,19 +1149,19 @@ impl AnimeEngine {
         if !self.state.detail_actions_ready {
             let open_gen = self.open_generation;
             let deliver = receiver(&self.inbox);
-            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+            erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                 deliver(Done::DetailActionsReady(open_gen));
             });
         } else if !self.state.detail_film_ready {
             let open_gen = self.open_generation;
             let deliver = receiver(&self.inbox);
-            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+            erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                 deliver(Done::DetailFilmReady(open_gen));
             });
         } else if !self.pending_episodes.is_empty() {
             let chunk_gen = self.episode_chunk_gen;
             let deliver = receiver(&self.inbox);
-            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+            erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                 deliver(Done::EpisodeChunk(chunk_gen));
             });
         }
@@ -1175,13 +1175,13 @@ impl AnimeEngine {
         if !self.state.detail_film_ready {
             let open_gen = self.open_generation;
             let deliver = receiver(&self.inbox);
-            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+            erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                 deliver(Done::DetailFilmReady(open_gen));
             });
         } else if !self.pending_episodes.is_empty() {
             let chunk_gen = self.episode_chunk_gen;
             let deliver = receiver(&self.inbox);
-            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+            erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                 deliver(Done::EpisodeChunk(chunk_gen));
             });
         }
@@ -1195,7 +1195,7 @@ impl AnimeEngine {
         if !self.pending_episodes.is_empty() {
             let chunk_gen = self.episode_chunk_gen;
             let deliver = receiver(&self.inbox);
-            erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+            erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                 deliver(Done::EpisodeChunk(chunk_gen));
             });
         }
@@ -1221,7 +1221,7 @@ impl AnimeEngine {
             if !self.pending_episodes.is_empty() {
                 let next_gen = self.episode_chunk_gen;
                 let deliver = receiver(&self.inbox);
-                erika_catalog::client::spawn_after(EPISODE_CHUNK_INTERVAL, async move {
+                erika_catalog::client::after(EPISODE_CHUNK_INTERVAL, move || {
                     deliver(Done::EpisodeChunk(next_gen));
                 });
             } else {
@@ -1742,7 +1742,7 @@ impl anime::Commands for AnimeEngine {
                 self.state.details_error.clear();
                 self.rebuild_listed_episodes();
                 let deliver = receiver(&self.inbox);
-                erika_catalog::client::spawn_after(DETAIL_WASH_DELAY, async move {
+                erika_catalog::client::after(DETAIL_WASH_DELAY, move || {
                     deliver(Done::SourcePreviewReady { generation });
                 });
                 return Ok(());
@@ -1768,7 +1768,7 @@ impl anime::Commands for AnimeEngine {
                 self.state.details_error.clear();
                 self.rebuild_listed_episodes();
                 let deliver = receiver(&self.inbox);
-                erika_catalog::client::spawn_after(DETAIL_WASH_DELAY, async move {
+                erika_catalog::client::after(DETAIL_WASH_DELAY, move || {
                     deliver(Done::DetailReady {
                         generation,
                         cached: Box::new(cached),
@@ -1880,7 +1880,7 @@ impl anime::Commands for AnimeEngine {
             let generation = self.calendar_day_gen;
             self.state.calendar_rows_ready = false;
             let deliver = receiver(&self.inbox);
-            erika_catalog::client::spawn_after(CALENDAR_ROWS_DELAY, async move {
+            erika_catalog::client::after(CALENDAR_ROWS_DELAY, move || {
                 deliver(Done::CalendarRowsReady(generation));
             });
         } else {
@@ -1943,7 +1943,7 @@ impl anime::Commands for AnimeEngine {
             if !self.background_refresh_armed {
                 self.background_refresh_armed = true;
                 let deliver = receiver(&self.inbox);
-                erika_catalog::client::spawn_after(BACKGROUND_REFRESH_DELAY, async move {
+                erika_catalog::client::after(BACKGROUND_REFRESH_DELAY, move || {
                     deliver(Done::FlushBackgroundRefresh);
                 });
             }
@@ -2567,7 +2567,7 @@ impl anime::Engine for AnimeEngine {
                 self.startup_refresh_pending = true;
                 if !self.season_cache_fresh() {
                     let deliver = receiver(&self.inbox);
-                    erika_catalog::client::spawn_after(COLD_START_REFRESH_DELAY, async move {
+                    erika_catalog::client::after(COLD_START_REFRESH_DELAY, move || {
                         deliver(Done::StartupRefresh);
                     });
                 }

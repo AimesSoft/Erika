@@ -514,13 +514,15 @@ mod pool {
         }
     }
 
+    type DelayedCallback = Box<dyn FnOnce() + Send + 'static>;
+
     struct Delayed {
         state: Mutex<DelayedState>,
         wake: Condvar,
     }
 
     struct DelayedState {
-        pending: Vec<(Instant, Task)>,
+        pending: Vec<(Instant, DelayedCallback)>,
         running: bool,
     }
 
@@ -536,17 +538,16 @@ mod pool {
         })
     }
 
-    pub fn spawn_after(delay: Duration, work: impl Future<Output = ()> + Send + 'static) {
-        if delay.is_zero() {
-            spawn(work);
-            return;
-        }
+    /// Run a lightweight non-blocking callback on the dedicated timer thread
+    /// once `delay` elapses, without queueing behind the bounded HTTP worker
+    /// pool.
+    pub fn after(delay: Duration, work: impl FnOnce() + Send + 'static) {
         let d = delayed();
         let mut state = d
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.pending.push((Instant::now() + delay, Box::pin(work)));
+        state.pending.push((Instant::now() + delay, Box::new(work)));
         if state.running {
             d.wake.notify_one();
             return;
@@ -564,6 +565,14 @@ mod pool {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.running = false;
         }
+    }
+
+    pub fn spawn_after(delay: Duration, work: impl Future<Output = ()> + Send + 'static) {
+        if delay.is_zero() {
+            spawn(work);
+            return;
+        }
+        after(delay, move || spawn(work));
     }
 
     fn delay_loop() {
@@ -607,7 +616,7 @@ mod pool {
                 return;
             };
             for task in tasks {
-                spawn(task);
+                task();
             }
         }
     }
@@ -618,12 +627,26 @@ pub fn spawn(work: impl std::future::Future<Output = ()> + Send + 'static) {
     pool::spawn(work);
 }
 #[cfg(not(target_arch = "wasm32"))]
+pub fn after(delay: Duration, work: impl FnOnce() + Send + 'static) {
+    pool::after(delay, work);
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_after(delay: Duration, work: impl std::future::Future<Output = ()> + Send + 'static) {
     pool::spawn_after(delay, work);
 }
 #[cfg(target_arch = "wasm32")]
 pub fn spawn(work: impl std::future::Future<Output = ()> + 'static) {
     wasm_bindgen_futures::spawn_local(work);
+}
+#[cfg(target_arch = "wasm32")]
+pub fn after(delay: Duration, work: impl FnOnce() + 'static) {
+    wasm_bindgen_futures::spawn_local(async move {
+        if !delay.is_zero() {
+            gloo_timers::future::TimeoutFuture::new(delay.as_millis().min(u32::MAX as u128) as u32)
+                .await;
+        }
+        work();
+    });
 }
 #[cfg(target_arch = "wasm32")]
 pub fn spawn_after(delay: Duration, work: impl std::future::Future<Output = ()> + 'static) {
@@ -798,5 +821,41 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::RateLimited);
         assert_eq!(err.retry_after, Some(30));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn after_runs_without_waiting_on_saturated_http_pool() {
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new(Barrier::new(5));
+        for _ in 0..4 {
+            let release = Arc::clone(&release);
+            let entered = Arc::clone(&entered);
+            spawn(async move {
+                entered.wait();
+                let (lock, cv) = &*release;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+            });
+        }
+        entered.wait();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        after(Duration::from_millis(10), move || {
+            let _ = tx.send(());
+        });
+        let fired = rx.recv_timeout(Duration::from_secs(1)).is_ok();
+
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+        assert!(
+            fired,
+            "lightweight timer callback must not stall behind saturated HTTP workers"
+        );
     }
 }
