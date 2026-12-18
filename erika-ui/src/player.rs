@@ -1751,15 +1751,11 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
 #[component]
 pub fn player_episodes(app: erika::Client) -> impl View {
     ui! {
-        Column(gap: 12, padding: 12, width: 276) {
+        Column(gap: 8, padding_x: 4, padding_y: 8) {
             Text(content: tr! { "zh-Hans" => "选集", "en" => "Episodes" }, style: headline)
-            Stack(height: 280) {
-                ScrollView {
-                    Column(gap: 4) {
-                        ForEach(items: app.player.episode_list, key: id) |episode| {
-                            Switch(id: episode, label: episode.name, checked: app.player.queue_index == episode.id, style: button) => app.select_episode(episode.id)
-                        }
-                    }
+            Column(gap: 4) {
+                ForEach(items: app.player.episode_list, key: id) |episode| {
+                    Switch(id: episode, label: episode.name, checked: app.player.queue_index == episode.id, style: button) => app.select_episode(episode.id)
                 }
             }
         }
