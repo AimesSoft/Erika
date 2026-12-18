@@ -792,7 +792,7 @@ pub fn player_duration_text(app: erika::Client) -> impl View {
     }
 }
 
-/// Leaf chapter tick marks rendered on a `Rail` over the seek track so
+/// Leaf chapter dot markers rendered on a `Rail` over the seek track so
 /// 250 ms progress ticks do not re-evaluate `ForEach(chapters)`.
 #[component]
 pub fn player_chapter_ticks(app: erika::Client) -> impl View {
@@ -800,7 +800,9 @@ pub fn player_chapter_ticks(app: erika::Client) -> impl View {
         if app.player.has_chapters && app.duration > 0.0 {
             Rail {
                 ForEach(items: app.player.chapters, key: id) |chapter| {
-                    Canvas(at: chapter.at, width: 2, height: 4) { Shape(kind: rect, fill: text.primary) }
+                    if chapter.at > 0.0 {
+                        Canvas(at: chapter.at, width: 6, height: 6) { Shape(kind: ellipse, fill: status.error) }
+                    }
                 }
             }
         }
@@ -812,39 +814,16 @@ pub fn player_desktop_timeline(app: erika::Client) -> impl View {
     ui! {
         Stack(variant: player_ambient) {
             Stack(variant: player_overlay) {
-                Column(gap: 2) {
-                    Row(gap: 10, align: center) {
-                        Stack(variant: player_text, width: 44, align: trailing) {
-                            player_elapsed_text(app: app)
-                        }
-                        Stack(align: center) {
-                            Slider(id: position, appearance: dark, tint: text.primary, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }, label_hidden: true, current: app.progress, min: 0, max: 1) => app.seek(app.progress)
-                            player_chapter_ticks(app: app)
-                        }
-                        Stack(variant: player_secondary, width: 44, align: leading) {
-                            player_duration_text(app: app)
-                        }
+                Row(gap: 10, align: center) {
+                    Stack(variant: player_text, width: 44, align: trailing) {
+                        player_elapsed_text(app: app)
                     }
-                    if app.player.has_chapters && app.duration > 0.0 {
-                        Row(gap: 10, align: center) {
-                            Canvas(width: 44, height: 1)
-                            Stack(height: 20) {
-                                Rail(anchor: start) {
-                                    ForEach(items: app.player.chapters, key: id) |chapter| {
-                                        if chapter.end_at > chapter.at {
-                                            Stack(from: chapter.at, to: chapter.end_at, height: 20, align: leading) {
-                                                Row(gap: 0, padding_x: 3, align: center) {
-                                                    Button(id: chapter, label: chapter.title, variant: player_picture) {
-                                                        Stack(variant: player_text) { Text(content: chapter.title, style: caption, lines: 1) }
-                                                    } => app.seek_chapter(chapter.id)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Canvas(width: 44, height: 1)
-                        }
+                    Stack(align: center) {
+                        Slider(id: position, appearance: dark, tint: text.primary, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }, label_hidden: true, current: app.progress, min: 0, max: 1) => app.seek(app.progress)
+                        player_chapter_ticks(app: app)
+                    }
+                    Stack(variant: player_secondary, width: 44, align: leading) {
+                        player_duration_text(app: app)
                     }
                 }
             }
@@ -861,21 +840,8 @@ pub fn player_timeline(app: erika::Client, width: f64, end: f64) -> impl View {
                     Slider(id: position, appearance: dark, tint: text.primary, label: tr! { "zh-Hans" => "播放进度", "en" => "Playback position" }, label_hidden: true, current: app.progress, min: 0, max: 1) => app.seek(app.progress)
                 }
                 if app.player.has_chapters && app.duration > 0.0 {
-                    Positioned(x: 0, y: 20, width: width, height: 4) {
+                    Positioned(x: 0, y: 19, width: width, height: 6) {
                         player_chapter_ticks(app: app)
-                    }
-                    Positioned(x: 0, y: 40, width: width, height: 24) {
-                        Rail(anchor: start) {
-                            ForEach(items: app.player.chapters, key: id) |chapter| {
-                                if chapter.label_width >= 24.0 {
-                                    Stack(at: chapter.at, width: chapter.label_width, height: 24, align: leading) {
-                                        Button(id: chapter, label: chapter.title, variant: player_picture) {
-                                            Stack(variant: player_text) { Text(content: chapter.title, style: caption, lines: 1) }
-                                        } => app.seek_chapter(chapter.id)
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
                 Positioned(x: -68, y: 14, width: 54, height: 16) { Row { Spacer Stack(variant: player_text) { player_elapsed_text(app: app) } } }
