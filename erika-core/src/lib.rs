@@ -989,9 +989,16 @@ impl erika::Commands for ErikaEngine {
     }
 
     fn open_folder(&mut self, source: MediaSource) -> Result<(), CommandError> {
-        let path = bern::files::file_path(&source.url)
-            .ok_or_else(|| CommandError::new("invalid_folder", "请选择本地文件夹"))?;
-        let entries = queue::folder(&path)?;
+        let entries = if let Some(path) = bern::files::file_path(&source.url) {
+            queue::folder(&path)?
+        } else {
+            queue::folder_url(&source.url).map_err(|e| match e.code.as_str() {
+                "invalid_url" | "not_a_folder" | "unreadable_source" => {
+                    CommandError::new("invalid_folder", "请选择本地文件夹")
+                }
+                _ => e,
+            })?
+        };
         if entries.is_empty() {
             return Err(CommandError::new(
                 "empty_folder",

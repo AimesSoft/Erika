@@ -4001,15 +4001,20 @@ impl ErikaEngine {
         &mut self,
         source: MediaSource,
     ) -> Result<(), CommandError> {
-        let path = bern::files::file_path(&source.url).ok_or_else(|| {
-            CommandError::new(
-                "invalid_plugin",
-                "请选择本地的 Erika 插件包（.epk）或插件文件夹",
-            )
-        })?;
+        let (path, cleanup_dir, display_name) = match bern::files::file_path(&source.url) {
+            Some(path) => (path, None, None),
+            None => {
+                let (staged, temp_dir) = stage_plugin_source(&source.url)?;
+                let name = bern::files::name(&source.url).filter(|n| !n.is_empty());
+                (staged, Some(temp_dir), name)
+            }
+        };
         if let Ok(pack) = store::inspect_local_pack(&path) {
             let missing = self.plugins.missing_installed_depends(&pack.plugin_depends);
             if !missing.is_empty() {
+                if let Some(dir) = cleanup_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
                 let reason = format!(
                     "需要先安装前置插件 {}",
                     self.plugins.format_depend_labels(&missing)
@@ -4020,9 +4025,11 @@ impl ErikaEngine {
                 return Err(CommandError::new("missing_plugin_depends", reason));
             }
         }
-        let id = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+        let id = display_name
+            .or_else(|| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
             .unwrap_or_default();
         let installed_ids = self.plugins.installed_id_set();
         let known_names = self.plugins.known_plugin_names();
@@ -4039,6 +4046,9 @@ impl ErikaEngine {
             } else {
                 Err("请选择本地的 Erika 插件包（.epk）或插件文件夹".into())
             };
+            if let Some(dir) = cleanup_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
             vec![Done::Installed(id, result)]
         });
         Ok(())
@@ -4285,6 +4295,108 @@ impl ErikaEngine {
     }
 }
 
+fn make_plugin_stage_dir() -> Result<PathBuf, CommandError> {
+    static NEXT_STAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_STAGE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "erika-plugin-import-{}-{millis}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| CommandError::new("invalid_plugin", format!("无法创建临时目录：{e}")))?;
+    Ok(dir)
+}
+
+fn safe_relative_path(raw: &str) -> Option<PathBuf> {
+    let path = std::path::Path::new(raw);
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => clean.push(part),
+            _ => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+fn stage_plugin_source(url: &str) -> Result<(PathBuf, PathBuf), CommandError> {
+    let invalid = || {
+        CommandError::new(
+            "invalid_plugin",
+            "请选择本地的 Erika 插件包（.epk）或插件文件夹",
+        )
+    };
+    match bern::files::list(url) {
+        Ok(top) => {
+            if !top.iter().any(|entry| !entry.folder && entry.name == "pack.json") {
+                return Err(CommandError::new(
+                    "invalid_plugin",
+                    "文件夹里没有 pack.json",
+                ));
+            }
+            let entries = bern::files::walk(url, |entry| !entry.name.starts_with('.'))
+                .map_err(|e| CommandError::new("invalid_plugin", e.message))?;
+            let stage_dir = make_plugin_stage_dir()?;
+            for entry in entries {
+                let Some(rel) = safe_relative_path(&entry.path) else {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(invalid());
+                };
+                let target = stage_dir.join(rel);
+                if entry.folder {
+                    if let Err(e) = std::fs::create_dir_all(&target) {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        return Err(CommandError::new("invalid_plugin", e.to_string()));
+                    }
+                    continue;
+                }
+                if let Some(parent) = target.parent()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(CommandError::new("invalid_plugin", e.to_string()));
+                }
+                let bytes = match bern::files::read(&entry.url) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        return Err(CommandError::new("invalid_plugin", e.message));
+                    }
+                };
+                if let Err(e) = std::fs::write(&target, bytes) {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return Err(CommandError::new("invalid_plugin", e.to_string()));
+                }
+            }
+            Ok((stage_dir.clone(), stage_dir))
+        }
+        Err(err) if err.code == "not_a_folder" => {
+            let name = bern::files::name(url).ok_or_else(invalid)?;
+            let is_epk = std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(store::PACKAGE_EXTENSION));
+            if !is_epk {
+                return Err(invalid());
+            }
+            let file_name = std::path::Path::new(&name).file_name().ok_or_else(invalid)?;
+            let bytes = bern::files::read(url)
+                .map_err(|e| CommandError::new("invalid_plugin", e.message))?;
+            let stage_dir = make_plugin_stage_dir()?;
+            let target = stage_dir.join(file_name);
+            if let Err(e) = std::fs::write(&target, bytes) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(CommandError::new("invalid_plugin", e.to_string()));
+            }
+            Ok((target, stage_dir))
+        }
+        Err(_) => Err(invalid()),
+    }
+}
+
 fn parse_danmaku_engine_entry(spec: &Value, default_name: &str) -> Option<DanmakuEngineEntry> {
     let obj = spec.as_object()?;
     let raw_id = obj
@@ -4360,5 +4472,92 @@ mod tests {
         saved.downloader = true;
         assert_eq!(Saved::from_value(&saved.to_value()), saved);
         assert_eq!(Saved::from_value(&Value::Null), Saved::default());
+    }
+
+    #[test]
+    fn stage_plugin_source_handles_epk_and_folder_urls() {
+        struct MockPluginOpener;
+        impl bern::files::Opener for MockPluginOpener {
+            fn name(&self, url: &str) -> Option<String> {
+                url.rsplit('/').next().map(str::to_string)
+            }
+            fn open(&self, url: &str) -> Result<bern::files::SourceFile, CommandError> {
+                let bytes = match url {
+                    "mock-content-plugin://doc/sample.epk" => b"PK-stub".to_vec(),
+                    "mock-content-plugin://doc/notes.txt" => b"not-a-pack".to_vec(),
+                    "mock-content-plugin://doc/pack.json" => br#"{"id":"demo"}"#.to_vec(),
+                    "mock-content-plugin://doc/main.js" => b"export default {}".to_vec(),
+                    _ => {
+                        return Err(CommandError::new("source_unavailable", url.to_string()));
+                    }
+                };
+                let len = bytes.len() as u64;
+                Ok(bern::files::SourceFile::new(std::io::Cursor::new(bytes), len))
+            }
+            fn list(&self, url: &str) -> Result<Vec<bern::files::Entry>, CommandError> {
+                match url {
+                    "mock-content-plugin://tree/demo" => Ok(vec![
+                        bern::files::Entry {
+                            url: "mock-content-plugin://doc/pack.json".into(),
+                            name: "pack.json".into(),
+                            path: "pack.json".into(),
+                            folder: false,
+                            size: 13,
+                            modified: None,
+                        },
+                        bern::files::Entry {
+                            url: "mock-content-plugin://doc/sub".into(),
+                            name: "sub".into(),
+                            path: "sub".into(),
+                            folder: true,
+                            size: 0,
+                            modified: None,
+                        },
+                    ]),
+                    "mock-content-plugin://doc/sub" => Ok(vec![bern::files::Entry {
+                        url: "mock-content-plugin://doc/main.js".into(),
+                        name: "main.js".into(),
+                        path: "main.js".into(),
+                        folder: false,
+                        size: 17,
+                        modified: None,
+                    }]),
+                    "mock-content-plugin://tree/empty" => Ok(Vec::new()),
+                    _ => Err(CommandError::new("not_a_folder", url.to_string())),
+                }
+            }
+        }
+
+        bern::files::install("mock-content-plugin", MockPluginOpener);
+
+        // .epk file URI
+        let (epk_path, epk_dir) =
+            stage_plugin_source("mock-content-plugin://doc/sample.epk").expect("stage epk");
+        assert_eq!(epk_path.file_name().and_then(|n| n.to_str()), Some("sample.epk"));
+        assert_eq!(std::fs::read(&epk_path).unwrap(), b"PK-stub");
+        let _ = std::fs::remove_dir_all(epk_dir);
+
+        // non-.epk file URI is rejected
+        assert_eq!(
+            stage_plugin_source("mock-content-plugin://doc/notes.txt")
+                .unwrap_err()
+                .code,
+            "invalid_plugin"
+        );
+
+        // plugin folder URI with pack.json + subfolder
+        let (dir_path, dir_cleanup) =
+            stage_plugin_source("mock-content-plugin://tree/demo").expect("stage folder");
+        assert_eq!(std::fs::read(dir_path.join("pack.json")).unwrap(), br#"{"id":"demo"}"#);
+        assert_eq!(std::fs::read(dir_path.join("sub/main.js")).unwrap(), b"export default {}");
+        let _ = std::fs::remove_dir_all(dir_cleanup);
+
+        // folder without pack.json is rejected
+        assert_eq!(
+            stage_plugin_source("mock-content-plugin://tree/empty")
+                .unwrap_err()
+                .code,
+            "invalid_plugin"
+        );
     }
 }

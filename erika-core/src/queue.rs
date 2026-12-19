@@ -54,24 +54,27 @@ fn natural(a: &str, b: &str) -> Ordering {
 }
 
 pub(super) fn folder(path: &Path) -> Result<Vec<Entry>, CommandError> {
-    let entries = std::fs::read_dir(path)
-        .map_err(|e| CommandError::new("folder_unreadable", e.to_string()))?;
-    let mut paths = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && video(p))
-        .collect::<Vec<_>>();
-    paths
-        .sort_by(|a, b| natural(&a.to_string_lossy(), &b.to_string_lossy()).then_with(|| a.cmp(b)));
-    Ok(paths
+    folder_url(&MediaSource::file(path).url)
+}
+
+pub(super) fn folder_url(url: &str) -> Result<Vec<Entry>, CommandError> {
+    let entries = bern::files::list(url).map_err(|e| match e.code.as_str() {
+        "invalid_url" | "not_a_folder" | "unreadable_source" => e,
+        _ => CommandError::new("folder_unreadable", e.message),
+    })?;
+    let mut videos = entries
         .into_iter()
-        .map(|p| Entry {
-            title: p
+        .filter(|e| !e.folder && video(Path::new(&e.name)))
+        .collect::<Vec<_>>();
+    videos.sort_by(|a, b| natural(&a.name, &b.name).then_with(|| a.url.cmp(&b.url)));
+    Ok(videos
+        .into_iter()
+        .map(|entry| Entry {
+            title: Path::new(&entry.name)
                 .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            source: MediaSource::file(p),
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.name.clone()),
+            source: MediaSource::new(entry.url),
             note: PlayingNote::LocalFile,
             label: String::new(),
             media: None,
@@ -333,5 +336,59 @@ mod tests {
         assert_eq!(files, ["EP01.mkv", "EP2.mkv", "EP10.mkv", "SP1.mkv"]);
         assert!(video(Path::new("show.MKV")));
         assert!(!video(Path::new("show.xml")));
+    }
+
+    #[test]
+    fn folder_url_lists_and_sorts_non_file_scheme_entries() {
+        struct MockOpener;
+        impl bern::files::Opener for MockOpener {
+            fn name(&self, url: &str) -> Option<String> {
+                url.rsplit('/').next().map(str::to_string)
+            }
+            fn open(&self, url: &str) -> Result<bern::files::SourceFile, CommandError> {
+                Err(CommandError::new("source_unavailable", url.to_string()))
+            }
+            fn list(&self, url: &str) -> Result<Vec<bern::files::Entry>, CommandError> {
+                if url != "mock-content-queue://tree/anime" {
+                    return Err(CommandError::new("not_a_folder", url.to_string()));
+                }
+                let entry = |name: &str, folder: bool| bern::files::Entry {
+                    url: format!("mock-content-queue://doc/{name}"),
+                    name: name.to_string(),
+                    path: name.to_string(),
+                    folder,
+                    size: if folder { 0 } else { 100 },
+                    modified: None,
+                };
+                Ok(vec![
+                    entry("EP10.mkv", false),
+                    entry("notes.txt", false),
+                    entry("Season 2", true),
+                    entry("EP2.MP4", false),
+                    entry("EP01.mkv", false),
+                ])
+            }
+        }
+
+        bern::files::install("mock-content-queue", MockOpener);
+        let entries = folder_url("mock-content-queue://tree/anime").expect("list mock folder");
+        let titles: Vec<_> = entries.iter().map(|e| e.title.as_str()).collect();
+        let urls: Vec<_> = entries.iter().map(|e| e.source.url.as_str()).collect();
+        assert_eq!(titles, vec!["EP01", "EP2", "EP10"]);
+        assert_eq!(
+            urls,
+            vec![
+                "mock-content-queue://doc/EP01.mkv",
+                "mock-content-queue://doc/EP2.MP4",
+                "mock-content-queue://doc/EP10.mkv",
+            ]
+        );
+        assert_eq!(
+            folder_url("mock-content-queue://doc/EP01.mkv")
+                .err()
+                .expect("expected error")
+                .code,
+            "not_a_folder"
+        );
     }
 }

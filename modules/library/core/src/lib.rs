@@ -136,6 +136,9 @@ pub struct LibraryEngine {
     /// addresses name no file.
     contents: HashMap<i64, catalog_view::Content>,
     names: HashMap<String, String>,
+    /// Relative paths inside host-backed folder sources (such as Android SAF
+    /// `content:` trees) captured during scanning, keyed by entry URL.
+    rel_paths: HashMap<String, String>,
     browse_sources: Option<catalog_view::SourceWalls>,
     poster_index: HashMap<String, usize>,
     listing_cache: Mutex<ListingCache>,
@@ -257,9 +260,172 @@ fn job_missed_sign_in(payload: &str) -> bool {
         .is_some_and(|msg| msg.contains("登录"))
 }
 
+/// A local folder source on this device: either a filesystem path backed by a
+/// `file:` URL or a host-backed folder URL (such as an Android SAF `content:`
+/// tree URI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LocalRoot {
+    Path(PathBuf),
+    Url(String),
+}
+
+impl LocalRoot {
+    fn url(&self) -> String {
+        match self {
+            Self::Path(path) => MediaSource::file(path).url,
+            Self::Url(url) => url.clone(),
+        }
+    }
+
+    fn display(&self) -> String {
+        match self {
+            Self::Path(path) => path.display().to_string(),
+            Self::Url(url) => url.clone(),
+        }
+    }
+
+    fn display_sub(&self, path: &[String]) -> String {
+        match self {
+            Self::Path(root) => path
+                .iter()
+                .fold(root.clone(), |at, name| at.join(name))
+                .display()
+                .to_string(),
+            Self::Url(url) => {
+                if path.is_empty() {
+                    url.clone()
+                } else {
+                    format!("{}/{}", url.trim_end_matches('/'), path.join("/"))
+                }
+            }
+        }
+    }
+}
+
+/// Whether `url` is a folder source that can be listed/walked through
+/// `bern::files` (desktop `file:` URLs and host-backed folder URLs such as
+/// Android SAF `content:` tree URIs).
+fn is_local_folder_url(url: &str) -> bool {
+    if bern::files::file_path(url).is_some() {
+        return true;
+    }
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    !scheme.is_empty() && !matches!(scheme.as_str(), "http" | "https")
+}
+
+fn decode_percent(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|slice| std::str::from_utf8(slice).ok())
+            .and_then(|slice| u8::from_str_radix(slice, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Extracts a readable folder name from a host-backed folder URL when
+/// `bern::files::name` returns `None`.
+fn content_folder_name(url: &str) -> Option<String> {
+    let base = url.split(['?', '#']).next().unwrap_or(url);
+    if let Some((tree, _)) = tree_document_id(base) {
+        let tail = tree.rsplit(['/', ':']).next().unwrap_or(&tree);
+        if !tail.is_empty() {
+            return Some(tail.to_string());
+        }
+    }
+    let last = base.trim_end_matches('/').rsplit('/').next()?;
+    let decoded = decode_percent(last)?;
+    let tail = decoded.rsplit(['/', ':']).next().unwrap_or(&decoded);
+    (!tail.is_empty()).then(|| tail.to_string())
+}
+
+/// Extracts `(tree_id, optional_document_id)` from an Android SAF URI.
+fn tree_document_id(url: &str) -> Option<(String, Option<String>)> {
+    let base = url.split(['?', '#']).next().unwrap_or(url);
+    let (_, after_tree) = base.split_once("/tree/")?;
+    if let Some((tree_id, doc_id)) = after_tree.split_once("/document/") {
+        let tree = decode_percent(tree_id)?;
+        let doc = decode_percent(doc_id.split('/').next().unwrap_or(doc_id))?;
+        Some((tree, Some(doc)))
+    } else {
+        let tree = decode_percent(after_tree.trim_end_matches('/'))?;
+        Some((tree, None))
+    }
+}
+
+/// Extracts relative path segments from `root_url` to `url` for non-`file:`
+/// folder sources (Android SAF tree/document URIs and hierarchical URLs).
+fn url_parts(root_url: &str, url: &str) -> Option<Vec<String>> {
+    if let (Some((root_tree, _)), Some((entry_tree, Some(entry_doc)))) =
+        (tree_document_id(root_url), tree_document_id(url))
+        && root_tree == entry_tree
+    {
+        let root_prefix = root_tree.trim_end_matches('/');
+        let relative = entry_doc.strip_prefix(root_prefix).and_then(|rest| {
+            rest.strip_prefix('/')
+                .or_else(|| root_prefix.ends_with(':').then_some(rest))
+        });
+        if let Some(rel) = relative {
+            let segments: Vec<String> = rel
+                .split('/')
+                .filter(|seg| !seg.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if !segments.is_empty() {
+                return Some(segments);
+            }
+        }
+    }
+    let root_base = root_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(root_url)
+        .trim_end_matches('/');
+    let entry_base = url.split(['?', '#']).next().unwrap_or(url);
+    if let Some(rest) = entry_base
+        .strip_prefix(root_base)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        let segments: Vec<String> = rest
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .filter_map(decode_percent)
+            .collect();
+        if !segments.is_empty() {
+            return Some(segments);
+        }
+    }
+    None
+}
+
 /// The folder a source is, on this device.
-fn root_of(source: &Source) -> Option<PathBuf> {
-    bern::files::file_path(&source.location)
+fn root_of(source: &Source) -> Option<LocalRoot> {
+    if network(&source.kind) {
+        return None;
+    }
+    if let Some(path) = bern::files::file_path(&source.location) {
+        Some(LocalRoot::Path(path))
+    } else if is_local_folder_url(&source.location) {
+        Some(LocalRoot::Url(source.location.clone()))
+    } else {
+        None
+    }
 }
 
 /// The names leading from `root` to the video at `url`, its own last.
@@ -372,6 +538,7 @@ impl LibraryEngine {
             remote_request: 0,
             contents: HashMap::new(),
             names: HashMap::new(),
+            rel_paths: HashMap::new(),
             browse_sources: None,
             poster_index: HashMap::new(),
             listing_cache: Mutex::new(ListingCache::default()),
@@ -493,6 +660,24 @@ impl LibraryEngine {
 
     /// Refresh source management independently of the poster query, including
     /// while a scan is reporting progress or a wall cannot be read.
+    fn parts_of(&self, root: &LocalRoot, url: &str) -> Option<Vec<String>> {
+        match root {
+            LocalRoot::Path(root_path) => parts(root_path, url),
+            LocalRoot::Url(root_url) => self
+                .rel_paths
+                .get(url)
+                .map(|rel| {
+                    rel.split('/')
+                        .filter(|seg| !seg.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|segs| !segs.is_empty())
+                .or_else(|| url_parts(root_url, url))
+                .or_else(|| bern::files::name(url).map(|name| vec![name])),
+        }
+    }
+
     fn load_sources(&mut self) -> Vec<Source> {
         let sources = self.db.sources();
         self.state.sources = sources
@@ -505,7 +690,7 @@ impl LibraryEngine {
                 content: content_of(&source.content),
                 location: root_of(source).map_or_else(
                     || source.location.clone(),
-                    |root| root.display().to_string(),
+                    |root| root.display(),
                 ),
                 status: match self.busy.get(&source.id) {
                     Some(Busy::Scanning { done, total }) => SourceStatus::Scanning {
@@ -555,8 +740,8 @@ impl LibraryEngine {
                 .filter(|entry| entry.source == source.id && self.content(entry).is_none())
             {
                 let parts = root
-                    .as_deref()
-                    .and_then(|root| parts(root, &entry.url))
+                    .as_ref()
+                    .and_then(|root| self.parts_of(root, &entry.url))
                     .unwrap_or_default();
                 let name = self.name_of(&entry.url, &parts);
                 let place = std::iter::once(source.name.as_str())
@@ -650,7 +835,7 @@ impl LibraryEngine {
         let mut dirs: BTreeMap<String, (i64, i64)> = BTreeMap::new();
         let mut files = Vec::new();
         for entry in entries.iter().filter(|entry| entry.source == *id) {
-            let Some(parts) = parts(&root, &entry.url) else {
+            let Some(parts) = self.parts_of(&root, &entry.url) else {
                 continue;
             };
             if parts.len() <= path.len() || parts[..path.len()] != path[..] {
@@ -689,11 +874,7 @@ impl LibraryEngine {
             dandanplay: false,
             content: content_of(&source.content),
             title: path.last().cloned().unwrap_or_else(|| source.name.clone()),
-            location: path
-                .iter()
-                .fold(root, |at, name| at.join(name))
-                .display()
-                .to_string(),
+            location: root.display_sub(path),
             crumbs,
             can_batch: !missing && files.len() >= 2,
             empty: dirs.is_empty() && files.is_empty(),
@@ -874,9 +1055,10 @@ impl LibraryEngine {
             })
             .collect();
         let skip = scan::SkipPaths::parse(self.db.setting("downloads.active_v1").as_deref());
+        let root_url = root.url();
         self.busy.insert(id, Busy::Scanning { done: 0, total: 0 });
         in_background(&self.inbox, move |send| {
-            scan::scan(&root, &known, &skip, &|done| {
+            scan::scan(&root_url, &known, &skip, &|done| {
                 send(Done::Scan(id, ticket.clone(), done))
             })
         });
@@ -891,7 +1073,13 @@ impl LibraryEngine {
         let mut changed = false;
         let result: erika_store::catalog::Result<()> = (|| {
             match event {
-                Scanned::Walked { urls } => {
+                Scanned::Walked { entries } => {
+                    for (url, rel) in &entries {
+                        if !rel.is_empty() {
+                            self.rel_paths.insert(url.clone(), rel.clone());
+                        }
+                    }
+                    let urls: Vec<String> = entries.into_iter().map(|(url, _)| url).collect();
                     for paths in urls.chunks(10000) {
                         self.db.catalog_scan_saw(
                             id,
@@ -910,6 +1098,9 @@ impl LibraryEngine {
                     }
                 }
                 Scanned::Read { found, fingerprint } => {
+                    if !found.path.is_empty() {
+                        self.rel_paths.insert(found.url.clone(), found.path.clone());
+                    }
                     self.db.catalog_scan_read(
                         id,
                         &ticket.owner,
@@ -1030,8 +1221,8 @@ impl LibraryEngine {
                 continue;
             }
             let rel_parts = source_root
-                .as_deref()
-                .and_then(|root| parts(root, &seen.url))
+                .as_ref()
+                .and_then(|root| self.parts_of(root, &seen.url))
                 .unwrap_or_default();
             let name = self.name_of(&seen.url, &rel_parts);
             let directory = rel_parts
@@ -1349,7 +1540,7 @@ impl LibraryEngine {
             .into_iter()
             .find(|s| s.id == entry.source)?;
         let parts = root_of(&source)
-            .and_then(|r| parts(&r, &entry.url))
+            .and_then(|r| self.parts_of(&r, &entry.url))
             .unwrap_or_default();
         let name = self.name_of(&entry.url, &parts);
         let place = std::iter::once(source.name.clone())
@@ -1830,15 +2021,32 @@ impl library::Commands for LibraryEngine {
             self.notify(LibraryNotice::CannotScan);
             return Ok(());
         }
-        let Some(path) = bern::files::file_path(&folder.url).filter(|path| path.is_dir()) else {
+        let (location, name) = if let Some(path) = bern::files::file_path(&folder.url) {
+            if !path.is_dir() {
+                self.notify(LibraryNotice::FolderUnreadable);
+                return Ok(());
+            }
+            let location = MediaSource::file(&path).url;
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            (location, name)
+        } else if is_local_folder_url(&folder.url) {
+            if bern::files::list(&folder.url).is_err() {
+                self.notify(LibraryNotice::FolderUnreadable);
+                return Ok(());
+            }
+            let location = folder.url.clone();
+            let name = bern::files::name(&folder.url)
+                .filter(|name| !name.is_empty())
+                .or_else(|| content_folder_name(&folder.url))
+                .unwrap_or_else(|| folder.url.clone());
+            (location, name)
+        } else {
             self.notify(LibraryNotice::FolderUnreadable);
             return Ok(());
         };
-        let location = MediaSource::file(&path).url;
-        let name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
         if let Some(id) = self
             .db
             .add_source("folder", &name, &location, content_text(&content))
@@ -2120,7 +2328,7 @@ impl library::Commands for LibraryEngine {
             .find(|source| source.id == entry.source)
             .ok_or_else(unknown_file)?;
         let parts = root_of(&source)
-            .and_then(|root| parts(&root, &entry.url))
+            .and_then(|root| self.parts_of(&root, &entry.url))
             .unwrap_or_default();
         let title = self.name_of(&entry.url, &parts);
         library::emit::play_source(MediaSource::new(entry.url), title);
@@ -2322,8 +2530,8 @@ impl library::Queries for LibraryEngine {
                         continue;
                     }
                     let parts = root
-                        .as_deref()
-                        .and_then(|root| parts(root, &entry.url))
+                        .as_ref()
+                        .and_then(|root| self.parts_of(root, &entry.url))
                         .unwrap_or_default();
                     let name = self.name_of(&entry.url, &parts);
                     let place = std::iter::once(source.name.as_str())

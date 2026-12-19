@@ -531,9 +531,22 @@ impl LibraryEngine {
         let entry = addresses
             .first()
             .ok_or_else(|| error("文件没有可访问的地址"))?;
-        let name = self.name_of(&entry.url, &[]);
+        let rel_parts = self
+            .db
+            .sources()
+            .into_iter()
+            .find(|s| s.id == entry.source)
+            .and_then(|s| crate::root_of(&s))
+            .and_then(|root| self.parts_of(&root, &entry.url))
+            .unwrap_or_default();
+        let name = self.name_of(&entry.url, &rel_parts);
         let directory = bern::files::file_path(&entry.url)
             .and_then(|p| p.parent().map(|p| p.to_string_lossy().into_owned()))
+            .or_else(|| {
+                rel_parts
+                    .get(rel_parts.len().wrapping_sub(2))
+                    .cloned()
+            })
             .unwrap_or_default();
         let fp = self.db.fingerprint_of(file);
         let danmaku_revision = self

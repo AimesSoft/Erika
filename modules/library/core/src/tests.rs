@@ -656,3 +656,174 @@ fn sources_only_persists_and_restores_browsed_subpage() {
     at_root.visit().unwrap();
     assert!(!at_root.state.browsing);
 }
+
+#[test]
+fn android_saf_content_tree_uri_supports_add_scan_browse_match_and_play() {
+    struct MockSafOpener {
+        tree_url: String,
+        sub_url: String,
+        hidden_url: String,
+        files: std::collections::HashMap<String, (String, Vec<u8>)>,
+    }
+
+    impl bern::files::Opener for MockSafOpener {
+        fn name(&self, url: &str) -> Option<String> {
+            if url == self.tree_url {
+                return Some("Documents".into());
+            }
+            if url == self.sub_url {
+                return Some("葬送的芙莉莲".into());
+            }
+            self.files.get(url).map(|(name, _)| name.clone())
+        }
+
+        fn open(&self, url: &str) -> Result<bern::files::SourceFile, CommandError> {
+            let (_, bytes) = self
+                .files
+                .get(url)
+                .ok_or_else(|| CommandError::new("source_unavailable", "missing"))?;
+            Ok(bern::files::SourceFile::new(
+                std::io::Cursor::new(bytes.clone()),
+                bytes.len() as u64,
+            ))
+        }
+
+        fn list(&self, url: &str) -> Result<Vec<bern::files::Entry>, CommandError> {
+            if url == self.tree_url {
+                return Ok(vec![
+                    bern::files::Entry {
+                        url: self.sub_url.clone(),
+                        name: "葬送的芙莉莲".into(),
+                        path: "葬送的芙莉莲".into(),
+                        folder: true,
+                        size: 0,
+                        modified: None,
+                    },
+                    bern::files::Entry {
+                        url: self.hidden_url.clone(),
+                        name: ".hidden".into(),
+                        path: ".hidden".into(),
+                        folder: true,
+                        size: 0,
+                        modified: None,
+                    },
+                    bern::files::Entry {
+                        url: format!("{}/document/primary%3ADocuments%2F._04.mkv", self.tree_url),
+                        name: "._04.mkv".into(),
+                        path: "._04.mkv".into(),
+                        folder: false,
+                        size: 4,
+                        modified: None,
+                    },
+                ]);
+            }
+            if url == self.sub_url {
+                let mut entries = Vec::new();
+                for (file_url, (name, bytes)) in &self.files {
+                    if file_url.contains("%2F%E8%91%AC") || file_url.contains("opaque-ep2") {
+                        entries.push(bern::files::Entry {
+                            url: file_url.clone(),
+                            name: name.clone(),
+                            path: name.clone(),
+                            folder: false,
+                            size: bytes.len() as u64,
+                            modified: Some(
+                                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+                            ),
+                        });
+                    }
+                }
+                return Ok(entries);
+            }
+            Err(CommandError::new("source_unavailable", "unreadable"))
+        }
+    }
+
+    let tree_url = "content://com.android.externalstorage.documents/tree/primary%3ADocuments".to_string();
+    let sub_url = format!("{tree_url}/document/primary%3ADocuments%2F%E8%91%AC%E9%80%81%E7%9A%84%E8%8A%99%E8%8E%89%E8%8E%B2");
+    let hidden_url = format!("{tree_url}/document/primary%3ADocuments%2F.hidden");
+    let ep1_url = format!("{tree_url}/document/primary%3ADocuments%2F%E8%91%AC%E9%80%81%E7%9A%84%E8%8A%99%E8%8E%89%E8%8E%B2%2F01.mkv");
+    let ep2_url = format!("{tree_url}/document/opaque-ep2");
+    let txt_url = format!("{tree_url}/document/primary%3ADocuments%2F%E8%91%AC%E9%80%81%E7%9A%84%E8%8A%99%E8%8E%89%E8%8E%B2%2Fnotes.txt");
+
+    let mut files = std::collections::HashMap::new();
+    files.insert(ep1_url.clone(), ("01.mkv".into(), b"episode one data".to_vec()));
+    files.insert(ep2_url.clone(), ("02.mp4".into(), b"episode two data".to_vec()));
+    files.insert(txt_url.clone(), ("notes.txt".into(), b"ignored".to_vec()));
+
+    bern::files::install(
+        "content",
+        MockSafOpener {
+            tree_url: tree_url.clone(),
+            sub_url,
+            hidden_url,
+            files,
+        },
+    );
+
+    // Verify `url_parts` decodes Android SAF tree/document URIs even without `rel_paths`.
+    assert_eq!(
+        url_parts(&tree_url, &ep1_url),
+        Some(vec!["葬送的芙莉莲".to_string(), "01.mkv".to_string()])
+    );
+    assert_eq!(
+        content_folder_name(&tree_url),
+        Some("Documents".to_string())
+    );
+    assert!(is_local_folder_url(&tree_url));
+    assert!(!is_local_folder_url("https://example.com/videos"));
+
+    let (_metadata, mut engine) = engine();
+
+    // Unreadable content:// URI reports FolderUnreadable.
+    engine
+        .add_folder(
+            MediaSource::new("content://com.android.externalstorage.documents/tree/primary%3AMissing"),
+            SourceContent::Anime,
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.state.notice,
+        Some(LibraryNotice::FolderUnreadable)
+    ));
+    assert!(engine.state.sources.is_empty());
+
+    // Valid content:// tree URI adds, scans, fingerprints, browses, matches, and plays.
+    engine
+        .add_folder(MediaSource::new(&tree_url), SourceContent::Anime)
+        .unwrap();
+    engine.wake();
+    engine.wake();
+
+    assert_eq!(engine.state.sources.len(), 1);
+    assert_eq!(engine.state.sources[0].name, "Documents");
+    assert_eq!(engine.state.sources[0].location, tree_url);
+    assert_eq!(
+        engine.state.sources[0].status,
+        SourceStatus::Ready { files: 2 }
+    );
+
+    let source_id = engine.state.sources[0].id;
+    engine.open_source(source_id).unwrap();
+    assert_eq!(engine.state.folder.dirs.len(), 1);
+    assert_eq!(engine.state.folder.dirs[0].name, "葬送的芙莉莲");
+    assert_eq!(engine.state.folder.dirs[0].files, 2);
+
+    engine.open_dir("葬送的芙莉莲".into()).unwrap();
+    assert_eq!(engine.state.folder.title, "葬送的芙莉莲");
+    assert_eq!(engine.state.folder.files.len(), 2);
+    assert_eq!(engine.state.folder.files[0].name, "01.mkv");
+    assert_eq!(engine.state.folder.files[1].name, "02.mp4");
+
+    // `video_of` preserves parent directory hints for matching.
+    let (video, place) = engine
+        .video_of(engine.state.folder.files[0].key)
+        .expect("content video metadata");
+    assert_eq!(video.name, "01.mkv");
+    assert!(place.contains("葬送的芙莉莲"));
+
+    // `play_file` succeeds for content:// entries (including opaque document IDs).
+    engine
+        .play_file(engine.state.folder.files[1].key)
+        .expect("play opaque content uri");
+}
