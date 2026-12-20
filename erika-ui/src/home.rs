@@ -51,35 +51,35 @@ pub fn desktop_home(
                     }
                     Spacer
                 }
-                Canvas(height: 18)
+                Canvas(height: if window.short { 10 } else { 18 })
                 home_drop_banner(app: app)
                 if build.modules.anime && app.modules.anime {
                     if anime.has_stage {
-                        Canvas(height: 24)
+                        Canvas(height: if window.short { 14 } else { 24 })
                         Row(gap: 10, align: baseline) {
                             Text(content: tr! { "zh-Hans" => "最近观看", "en" => "Recently watched" }, style: title3)
                             Spacer
                             Button(id: watch_history, label: tr! { "zh-Hans" => "观看记录 ›", "en" => "History ›" }, prominence: plain, variant: more_link, anchor: watch_history) => anime.show_watch_history(true)
                         }
-                        Canvas(height: 12)
+                        Canvas(height: if window.short { 8 } else { 12 })
                         stage(anime: anime)
                     }
                 } else if app.has_recents {
-                    Canvas(height: 24)
+                    Canvas(height: if window.short { 14 } else { 24 })
                     Row(gap: 10, align: baseline) {
                         Text(content: tr! { "zh-Hans" => "最近播放", "en" => "Recently Played" }, style: title3)
                         Spacer
                     }
-                    Canvas(height: 12)
+                    Canvas(height: if window.short { 8 } else { 12 })
                     pure_recents(app: app)
                 }
                 if build.modules.anime && app.features.anime {
-                    Canvas(height: 30)
+                    Canvas(height: if window.short { 16 } else { 30 })
                     timeline(app: app, anime: anime)
                 }
                 // The other modules' sections, as the library's recently added.
                 Slot(id: home_sections)
-                Canvas(height: 32)
+                Canvas(height: if window.short { 16 } else { 32 })
             }
         }
     }
@@ -152,7 +152,23 @@ pub fn home_drop_banner(app: erika::Client, #[session] draft: PureDraft) -> impl
             }
         } else {
             Drop(id: home_drop, label: tr! { "zh-Hans" => "把视频拖到这里", "en" => "Drop a video here" }, value: draft.file, files: "video", over: draft.over) {
-                if window.medium {
+                if window.medium && window.short {
+                    Stack(align: center, height: 82.0, nudge: draft.over) {
+                        home_drop_frame_bg(height: 82.0, edge_height: 80.0, dash_height: 62.0, over: draft.over)
+                        Row(gap: 12, padding_x: 20, align: center) {
+                            Stack(variant: pure_symbol, width: 28, height: 28, align: center) {
+                                Label(title: tr! { "zh-Hans" => "视频", "en" => "Video" }, icon: "play.rectangle", display: icon, font_size: 24)
+                            }
+                            Text(content: tr! { "zh-Hans" => "打开视频", "en" => "Open Video" }, style: headline)
+                            Spacer
+                            Row(gap: 8, align: center) {
+                                Button(id: home_medium_short_open_file, label: tr! { "zh-Hans" => "打开文件", "en" => "Open File" }, icon: "folder", shape: capsule, height: 34, prominence: prominent, variant: primary, pick: draft.file, files: "video") => app.open_file(draft.file)
+                                Button(id: home_medium_short_open_folder, label: tr! { "zh-Hans" => "文件夹", "en" => "Folder" }, shape: capsule, height: 32, pick: draft.folder, files: "folder") => app.open_folder(draft.folder)
+                                Button(id: home_medium_short_open_link, label: tr! { "zh-Hans" => "链接", "en" => "Link" }, shape: capsule, height: 32) => app.show_link_prompt(true)
+                            }
+                        }
+                    }
+                } else if window.medium {
                     Stack(align: center, height: 148.0, nudge: draft.over) {
                         home_drop_frame_bg(height: 148.0, edge_height: 146.0, dash_height: 128.0, over: draft.over)
                         Column(gap: 12, padding_x: 22, align: center) {

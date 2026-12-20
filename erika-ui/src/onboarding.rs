@@ -67,7 +67,7 @@ pub fn onboarding_content(app: erika::Client) -> impl View {
                             Canvas(height: 4)
                         }
                     } else {
-                    Column(gap: 0, padding_x: if window.medium { 28 } else { 44 }, padding_y: 36) {
+                    Column(gap: 0, padding_x: if window.medium { 28 } else { 44 }, padding_y: if window.short { 16.0 } else { 36.0 }) {
                         if window.medium {
                             Column(gap: 22) {
                                 if app.onboarding.step == 1 { onboarding_features(app: app) }
@@ -101,12 +101,12 @@ pub fn onboarding_welcome() -> impl View {
             ScrollView {
                 Column(gap: 0) {
                     // `grid-template-rows: 220px 1fr`; the icon min(46 %, 200).
-                    Stack(variant: onboarding_art, height: if window.compact { 220.0 } else { 170.0 }) {
+                    Stack(variant: onboarding_art, height: if window.short { 96.0 } else if window.compact { 220.0 } else { 170.0 }) {
                         Canvas { Pattern(name: academy) }
-                    Svg(source: "design/brand/erika-icon-animated.svg", static_source: "design/brand/erika-icon-export/logo/erika-logo-icon.svg", width: if window.compact { 179.0 } else { 130.0 }, height: if window.compact { 179.0 } else { 130.0 }, label: tr! { "zh-Hans" => "Erika", "en" => "Erika" })
+                    Svg(source: "design/brand/erika-icon-animated.svg", static_source: "design/brand/erika-icon-export/logo/erika-logo-icon.svg", width: if window.short { 80.0 } else if window.compact { 179.0 } else { 130.0 }, height: if window.short { 80.0 } else if window.compact { 179.0 } else { 130.0 }, label: tr! { "zh-Hans" => "Erika", "en" => "Erika" })
                     }
                     // `.o-welcome .tx`: 24 from the edges; the wordmark 8 nearer.
-                    Column(gap: 0, padding_y: if window.compact { 26.0 } else { 28.0 }) {
+                    Column(gap: 0, padding_y: if window.short { 14.0 } else if window.compact { 26.0 } else { 28.0 }) {
                         Row(gap: 0, padding_x: if window.compact { 16.0 } else { 20.0 }) {
                             onboarding_wordmark()
                         }
@@ -322,12 +322,12 @@ pub fn onboarding_ready(app: erika::Client) -> impl View {
 #[component]
 pub fn onboarding_footer(app: erika::Client) -> impl View {
     ui! {
-        Stack(height: 72, align: top) {
+        Stack(height: if window.short { 56.0 } else { 72.0 }, align: top) {
             Divider
             Column(gap: 0) {
                 // `.o-foot`: skipping, the dots between growing room, then
                 // back and next.
-                Row(gap: 12, padding_x: 28, height: 72, align: center) {
+                Row(gap: 12, padding_x: 28, height: if window.short { 56.0 } else { 72.0 }, align: center) {
                     // A button the step does not offer keeps its room, as
                     // the design hides it, so the dots stay put.
                     if app.onboarding.step < 3 {

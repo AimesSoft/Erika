@@ -36,17 +36,17 @@ pub fn anime_clock(anime: anime::Client) -> impl View {
 pub fn stage(anime: anime::Client) -> impl View {
     ui! {
         // A tablet held upright has no room beside the frame.
-        if window.medium {
+        if window.medium && !(window.short && window.touch) {
             Column(gap: 16) {
                 phone_stage(anime: anime)
                 stage_side(anime: anime, side_by_side: false)
             }
         } else {
-            // Side-by-side stage: desktop 528×297 (+28 gap), TV 608×342 (+36 gap);
+            // Side-by-side stage: phone landscape 352×198 (+20 gap), desktop 528×297 (+28 gap), TV 608×342 (+36 gap);
             // the right column locks to the same height with two cards flush to the bottom.
-            Row(gap: if window.tv { 36 } else { 28 }, align: top) {
+            Row(gap: if window.tv { 36 } else if window.short && window.touch { 20 } else { 28 }, align: top) {
                 stage_frame(anime: anime)
-                stage_side(anime: anime, side_by_side: true)
+                stage_side(anime: anime, side_by_side: !(window.short && window.touch))
             }
         }
     }
@@ -95,7 +95,7 @@ pub fn watch_history_modal(app: erika::Client, anime: anime::Client) -> impl Vie
                     IconButton(id: close_watch_history, icon: "xmark", label: tr! { "zh-Hans" => "关闭", "en" => "Close" }, prominence: plain, shortcut: app.keys.back) => anime.show_watch_history(false)
                 }
                 if anime.has_watch_history {
-                    Column(height: 420) {
+                    Column(height: if window.short { 240.0 } else { 420.0 }) {
                         ScrollView {
                             Column(gap: 4) {
                                 ForEach(items: anime.watch_history, key: url) |item| {
@@ -105,7 +105,7 @@ pub fn watch_history_modal(app: erika::Client, anime: anime::Client) -> impl Vie
                         }
                     }
                 } else {
-                    Stack(height: 420, align: center) {
+                    Stack(height: if window.short { 240.0 } else { 420.0 }, align: center) {
                         Column(gap: 8, align: center) {
                             Stack(variant: pure_symbol, width: 40, height: 40, align: center) {
                                 Label(title: tr! { "zh-Hans" => "观看记录", "en" => "Watch History" }, icon: "play.rectangle", display: icon, font_size: 32)
@@ -200,7 +200,7 @@ pub fn stage_frame(anime: anime::Client) -> impl View {
             Button(id: stage, label: anime.stage.title, variant: stage) {
                 Stack(align: center) {
                     Stack(align: bottom_leading) {
-                        Image(source: anime.stage.still, width: if window.tv { 608 } else { 528 }, height: if window.tv { 342 } else { 297 }, corner: card, fit: cover, label: anime.stage.title, hero: frame, hero_key: anime.stage.title)
+                        Image(source: anime.stage.still, width: if window.tv { 608 } else if window.short && window.touch { 352 } else { 528 }, height: if window.tv { 342 } else if window.short && window.touch { 198 } else { 297 }, corner: card, fit: cover, label: anime.stage.title, hero: frame, hero_key: anime.stage.title)
                         Rail {
                             Canvas(from: 0, to: anime.stage.progress, height: 5) {
                                 Shape(kind: rect, fill: accent)
@@ -513,7 +513,7 @@ pub fn episode_list_modal(
 ) -> impl View {
     ui! {
         Modal(width: 640, cover: compact, from: episode_list) {
-            Column(gap: 12, padding: 18) {
+            Column(gap: if window.short { 8.0 } else { 12.0 }, padding: if window.short { 14.0 } else { 18.0 }) {
                 if anime.episode_jump_target != "" {
                     Watch(value: anime.episode_jump_seq) => draft.episode_list_pos.set(anime.episode_jump_target)
                 }
@@ -543,7 +543,7 @@ pub fn episode_list_modal(
                     Text(content: anime.episode_jump_error, style: caption, emphasis: secondary)
                 }
                 if anime.has_listed_episodes {
-                    Column(height: 380) {
+                    Column(height: if window.short { 220.0 } else { 380.0 }) {
                         ScrollView(position: draft.episode_list_pos, arrival: nudge) {
                             Column(gap: 4) {
                                 ForEach(items: anime.listed_episodes, key: id) |episode| {
@@ -675,7 +675,7 @@ pub fn status_popover(anime: anime::Client) -> impl View {
 #[component]
 pub fn comments_popover(anime: anime::Client) -> impl View {
     ui! {
-        Column(gap: 12, padding: 18, height: 420) {
+        Column(gap: 12, padding: if window.short { 14.0 } else { 18.0 }, height: if window.short { 240.0 } else { 420.0 }) {
             Row(gap: 8, align: center) {
                 Text(content: tr! { "zh-Hans" => "评论", "en" => "Comments" }, style: headline)
                 Spacer
@@ -839,25 +839,25 @@ pub fn desktop_details(anime: anime::Client) -> impl View {
 #[component]
 pub fn desktop_details_hero(anime: anime::Client) -> impl View {
     ui! {
-        Row(gap: 36, align: top) {
-            Stack(variant: detail_poster, width: 212, height: 318) {
-                Image(source: anime.show.poster, width: 212, height: 318, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
+        Row(gap: if window.short { 20 } else { 36 }, align: top) {
+            Stack(variant: detail_poster, width: if window.short { 140 } else { 212 }, height: if window.short { 210 } else { 318 }) {
+                Image(source: anime.show.poster, width: if window.short { 140 } else { 212 }, height: if window.short { 210 } else { 318 }, fit: cover, corner: poster, label: anime.show.title, hero: poster, hero_key: anime.hero_id)
                 if anime.detail_actions_ready && anime.hover_glow {
-                    Stack(width: 212, height: 318, glow: 1, glow_opacity: 0.35) {
-                        Canvas(width: 212, height: 318)
+                    Stack(width: if window.short { 140 } else { 212 }, height: if window.short { 210 } else { 318 }, glow: 1, glow_opacity: 0.35) {
+                        Canvas(width: if window.short { 140 } else { 212 }, height: if window.short { 210 } else { 318 })
                     }
                 }
             }
             Column(gap: 0) {
-                Canvas(height: 8)
+                Canvas(height: if window.short { 2 } else { 8 })
                 Stack(height: 16, align: leading) {
                     if anime.detail_body_ready {
                         detail_kind(anime: anime)
                     }
                 }
-                Canvas(height: 8)
+                Canvas(height: if window.short { 4 } else { 8 })
                 if anime.detail_body_ready && anime.show.logo.url != "" {
-                    Image(source: anime.show.logo, width: 320, height: 88, fit: contain, label: anime.show.title) {
+                    Image(source: anime.show.logo, width: if window.short { 220 } else { 320 }, height: if window.short { 60 } else { 88 }, fit: contain, label: anime.show.title) {
                         Text(content: anime.show.title, style: title, lines: 2)
                     }
                 } else {

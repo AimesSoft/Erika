@@ -37,14 +37,27 @@ pub fn pure_window(app: erika::Client, windows: AppWindows) -> impl View {
                 Spacer
                 IconButton(id: pure_settings, icon: "gearshape", label: tr! { "zh-Hans" => "设置", "en" => "Settings" }, shortcut: app.keys.settings) => windows.settings.open()
             }
-            ScaleBox(width: 1280, height: 800) {
-                Stack(width: 1280, height: 800, align: top_leading) {
-                    Positioned(x: 103, y: 64, width: 1074, height: 604.125) {
-                        pure_frame(app: app)
+            if window.short || window.compact || window.medium {
+                ScaleBox(width: 844, height: 390) {
+                    Stack(width: 844, height: 390, align: top_leading) {
+                        Positioned(x: 62, y: 44, width: 720, height: 248) {
+                            pure_frame_compact(app: app)
+                        }
+                        Positioned(x: 62, y: 310, width: 720, height: 61.5) {
+                            pure_recents(app: app)
+                        }
                     }
-                    // 22 points under the frame (`.i-recent`).
-                    Positioned(x: 103, y: 690.125, width: 1074, height: 61.5) {
-                        pure_recents(app: app)
+                }
+            } else {
+                ScaleBox(width: 1280, height: 800) {
+                    Stack(width: 1280, height: 800, align: top_leading) {
+                        Positioned(x: 103, y: 64, width: 1074, height: 604.125) {
+                            pure_frame(app: app)
+                        }
+                        // 22 points under the frame (`.i-recent`).
+                        Positioned(x: 103, y: 690.125, width: 1074, height: 61.5) {
+                            pure_recents(app: app)
+                        }
                     }
                 }
             }
@@ -54,6 +67,45 @@ pub fn pure_window(app: erika::Client, windows: AppWindows) -> impl View {
                 link_resolving(app: app)
             }
         }
+    }
+}
+
+/// Compact drop frame sized for short/landscape viewports inside the 844 × 390 scene.
+#[component]
+pub fn pure_frame_compact(app: erika::Client, #[session] draft: PureDraft) -> impl View {
+    ui! {
+        Drop(id: pure_drop_compact, label: tr! { "zh-Hans" => "把视频拖到这里", "en" => "Drop a video here" }, value: draft.file, files: "video", over: draft.over) {
+            Stack(width: 720, height: 248, nudge: draft.over, appear: pure_frame_in) {
+                if draft.over {
+                    Canvas(width: 720, height: 248) {
+                        Shape(kind: rounded, corner: card, fill: accent, opacity: 0.08)
+                        Shape(kind: rounded, x: 1, y: 1, width: 718, height: 246, corner: frame_edge, stroke: accent, stroke_width: 2)
+                        Shape(kind: rounded, x: 10.75, y: 10.75, width: 698.5, height: 226.5, corner: frame_dash, stroke: accent, stroke_width: 1.5, dash: 4.5, dash_gap: 3)
+                    }
+                } else {
+                    Canvas(width: 720, height: 248) {
+                        Shape(kind: rounded, corner: card, fill: fill.subtle)
+                        Shape(kind: rounded, x: 1, y: 1, width: 718, height: 246, corner: frame_edge, stroke: text.placeholder, stroke_width: 2)
+                        Shape(kind: rounded, x: 10.75, y: 10.75, width: 698.5, height: 226.5, corner: frame_dash, stroke: text.placeholder, stroke_width: 1.5, dash: 4.5, dash_gap: 3)
+                    }
+                }
+                Column(gap: 0, align: center) {
+                    Stack(variant: pure_symbol, width: 44, height: 44, align: center) {
+                        Label(title: tr! { "zh-Hans" => "视频", "en" => "Video" }, icon: "play.rectangle", display: icon, font_size: 36)
+                    }
+                    Canvas(height: 10)
+                    Text(content: tr! { "zh-Hans" => "把视频拖到这里", "en" => "Drop a video here" }, style: title3)
+                    Canvas(height: 6)
+                    Text(content: tr! { "zh-Hans" => "支持文件、文件夹、链接和字幕文件", "en" => "Files, folders, links and subtitle files work" }, style: caption, emphasis: secondary)
+                    Canvas(height: 16)
+                    Row(gap: 10, align: center) {
+                        Button(id: pure_compact_open_file, label: tr! { "zh-Hans" => "打开文件", "en" => "Open File" }, icon: "folder", shape: capsule, height: 36, prominence: prominent, variant: primary, pick: draft.file, files: "video", shortcut: app.keys.open_file) => app.open_file(draft.file)
+                        Button(id: pure_compact_open_folder, label: tr! { "zh-Hans" => "打开文件夹", "en" => "Open Folder" }, shape: capsule, height: 32, pick: draft.folder, files: "folder") => app.open_folder(draft.folder)
+                        Button(id: pure_compact_open_link, label: tr! { "zh-Hans" => "打开链接…", "en" => "Open Link…" }, shape: capsule, height: 32) => app.show_link_prompt(true)
+                    }
+                }
+            }
+        } => app.open_file(draft.file)
     }
 }
 

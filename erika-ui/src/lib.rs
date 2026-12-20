@@ -950,7 +950,11 @@ pub fn main_shell(
                     SidebarHeader(role: title) {
                         // Material's rail has 「打开」 at its top (design 6.2).
                         if window.rail {
-                            IconButton(id: open_rail, label: tr! { "zh-Hans" => "打开", "en" => "Open" }, icon: "plus", font_size: 22, height: 56, prominence: prominent, pick: draft.file, files: "video") => app.open_file(draft.file)
+                            if window.short {
+                                IconButton(id: open_rail_short, label: tr! { "zh-Hans" => "打开", "en" => "Open" }, icon: "plus", font_size: 18, height: 36, prominence: prominent, pick: draft.file, files: "video") => app.open_file(draft.file)
+                            } else {
+                                IconButton(id: open_rail, label: tr! { "zh-Hans" => "打开", "en" => "Open" }, icon: "plus", font_size: 22, height: 56, prominence: prominent, pick: draft.file, files: "video") => app.open_file(draft.file)
+                            }
                         } else {
                         // Match the navigation icon centers and title column.
                         Row(variant: brand, align: center) {
@@ -984,13 +988,23 @@ pub fn main_shell(
                             mini_player(app: app, players: players)
                         }
                         if window.rail {
-                            Column(gap: 10, align: center) {
+                            if window.short {
                                 if build.modules.account && app.features.account {
-                                    Button(id: accounts_rail, label: tr! { "zh-Hans" => "账号", "en" => "Accounts" }, variant: row) {
+                                    Button(id: accounts_rail_short, label: tr! { "zh-Hans" => "账号与设置", "en" => "Account and Settings" }, variant: row) {
                                         avatar(app: app)
-                                    } => app.show_account_picker(true)
+                                    } => app.open_settings_page(SettingsPage::Account)
+                                } else {
+                                    IconButton(id: settings_rail_short, icon: "gearshape", label: tr! { "zh-Hans" => "设置", "en" => "Settings" }, prominence: plain) => windows.settings.open()
                                 }
-                                IconButton(id: settings_rail, icon: "gearshape", label: tr! { "zh-Hans" => "设置", "en" => "Settings" }, prominence: plain) => windows.settings.open()
+                            } else {
+                                Column(gap: 10, align: center) {
+                                    if build.modules.account && app.features.account {
+                                        Button(id: accounts_rail, label: tr! { "zh-Hans" => "账号", "en" => "Accounts" }, variant: row) {
+                                            avatar(app: app)
+                                        } => app.show_account_picker(true)
+                                    }
+                                    IconButton(id: settings_rail, icon: "gearshape", label: tr! { "zh-Hans" => "设置", "en" => "Settings" }, prominence: plain) => windows.settings.open()
+                                }
                             }
                         } else {
                         Row(gap: 10, align: center) {

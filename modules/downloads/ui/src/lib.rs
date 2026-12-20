@@ -39,7 +39,7 @@ pub fn downloads_clock(app: erika::Client, downloads: downloads::Client) -> impl
 #[component]
 pub fn downloads_page(downloads: downloads::Client) -> impl View {
     ui! {
-        Column(gap: 0, padding_x: if window.compact { 16.0 } else if window.medium { 24.0 } else { 32.0 }, padding_y: 6, appear: page_in) {
+        Column(gap: 0, padding_x: if window.medium { 24.0 } else { 32.0 }, padding_y: 6, appear: page_in) {
             Adaptive {
                 Layout(size: expanded) {
                     Row(gap: 12, align: center) {
@@ -56,14 +56,7 @@ pub fn downloads_page(downloads: downloads::Client) -> impl View {
                         Row(gap: 12, height: 48, align: center) {
                             Text(content: tr! { "zh-Hans" => "下载", "en" => "Downloads" }, style: large_title)
                             Spacer
-                            if window.compact {
-                                ControlGroup(label: tr! { "zh-Hans" => "下载操作", "en" => "Download actions" }, height: 44) {
-                                    if downloads.available {
-                                        IconButton(id: add_phone, label: tr! { "zh-Hans" => "添加任务", "en" => "Add task" }, icon: "plus", prominence: plain) => downloads.open_add()
-                                    }
-                                    Slot(id: phone_header_settings)
-                                }
-                            } else if downloads.available {
+                            if downloads.available {
                                 IconButton(id: add_small, label: tr! { "zh-Hans" => "添加任务", "en" => "Add task" }, icon: "plus", prominence: plain) => downloads.open_add()
                             }
                         }
@@ -259,7 +252,7 @@ pub fn download_add(
     ui! {
         Modal(width: 600, appear: pop_in, disappear: fade) {
             ScrollView {
-                Column(gap: 12, padding: 24) {
+                Column(gap: if window.short { 8.0 } else { 12.0 }, padding: if window.short { 16.0 } else { 24.0 }) {
                     Row(gap: 8, align: center) {
                         Text(content: tr! { "zh-Hans" => "添加任务", "en" => "Add task" }, style: title2)
                         Spacer
@@ -357,7 +350,7 @@ pub fn download_resource_search(
 ) -> impl View {
     ui! {
         Modal(width: 680, appear: pop_in, disappear: fade) {
-            Column(gap: 12, padding: 24) {
+            Column(gap: if window.short { 8.0 } else { 12.0 }, padding: if window.short { 16.0 } else { 24.0 }) {
                 Row(gap: 8, align: center) {
                     Text(content: tr! { "zh-Hans" => "搜索资源", "en" => "Search resources" }, style: title2)
                     Spacer
@@ -391,26 +384,39 @@ pub fn download_resource_search(
                     Text(content: tr! { "zh-Hans" => "没有找到匹配的资源", "en" => "No matching resources" }, style: caption, emphasis: secondary)
                 }
                 if app.resource_search.has_items {
-                    ScrollView {
-                        Stack(variant: row_group) {
-                            Column(gap: 0) {
-                                ForEach(items: app.resource_search.items, key: id) |item| {
-                                    Column(gap: 0) {
-                                        if !item.first { Divider }
-                                        Row(gap: 12, padding_x: 14, padding_y: 10, align: center) {
-                                            Column(gap: 3) {
-                                                Text(content: item.title, font_size: 13, lines: 2)
-                                                if "" != item.meta {
-                                                    Text(content: item.meta, style: caption, emphasis: secondary, lines: 1)
-                                                }
-                                            }
-                                            Spacer
-                                            Row(gap: 6, align: center) {
-                                                Button(id: preview_searched_resource, label: tr! { "zh-Hans" => "预览", "en" => "Preview" }, shape: capsule, height: 28) => app.preview_searched_resource(item.magnet)
-                                                Button(id: add_searched_resource, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, shape: capsule, height: 28, prominence: prominent) => app.add_searched_resource(item.magnet)
-                                            }
-                                        }
+                    if window.short {
+                        Column(height: 180) {
+                            download_resource_search_results(app: app)
+                        }
+                    } else {
+                        download_resource_search_results(app: app)
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn download_resource_search_results(app: erika::Client) -> impl View {
+    ui! {
+        ScrollView {
+            Stack(variant: row_group) {
+                Column(gap: 0) {
+                    ForEach(items: app.resource_search.items, key: id) |item| {
+                        Column(gap: 0) {
+                            if !item.first { Divider }
+                            Row(gap: 12, padding_x: 14, padding_y: 10, align: center) {
+                                Column(gap: 3) {
+                                    Text(content: item.title, font_size: 13, lines: 2)
+                                    if "" != item.meta {
+                                        Text(content: item.meta, style: caption, emphasis: secondary, lines: 1)
                                     }
+                                }
+                                Spacer
+                                Row(gap: 6, align: center) {
+                                    Button(id: preview_searched_resource, label: tr! { "zh-Hans" => "预览", "en" => "Preview" }, shape: capsule, height: 28) => app.preview_searched_resource(item.magnet)
+                                    Button(id: add_searched_resource, label: tr! { "zh-Hans" => "下载", "en" => "Download" }, shape: capsule, height: 28, prominence: prominent) => app.add_searched_resource(item.magnet)
                                 }
                             }
                         }

@@ -35,7 +35,7 @@ pub fn assistant_overlay(app: erika::Client, #[session] draft: ErikaDraft) -> im
 #[component]
 pub fn assistant_popover(app: erika::Client, #[content] context: String, library: bool) -> impl View {
     ui! {
-        Column(width: 420, height: if window.short { 340.0 } else { 480.0 }, gap: 0) {
+        Column(width: 420, height: if window.short { 270.0 } else { 480.0 }, gap: 0) {
             assistant_chat(app: app, context: context, library: library, page: false)
         }
     }
@@ -216,7 +216,7 @@ pub fn chat_welcome(app: erika::Client, #[content] context: String, #[session] d
 #[component]
 pub fn chat_history_panel(app: erika::Client, #[session] draft: ChatDraft) -> impl View {
     ui! {
-        Column(width: if window.compact { 262 } else { 322 }, gap: 10, align: leading, tint: text.primary) {
+        Column(width: if window.compact || (window.short && window.touch) { 262 } else { 322 }, gap: 10, align: leading, tint: text.primary) {
             Text(content: tr! { "zh-Hans" => "对话记录", "en" => "Conversations" }, style: headline)
             TextInput(id: history_search, label_hidden: true, label: tr! { "zh-Hans" => "搜索对话", "en" => "Search conversations" }, prompt: tr! { "zh-Hans" => "搜索对话标题", "en" => "Search by title" }, value: draft.history_query)
             Stack(height: if window.short { 168 } else { 304 }, align: top_leading) {

@@ -291,7 +291,7 @@ pub fn phone_search(
             Column(gap: 0, padding_x: 16) {
                 Canvas(height: 4)
                 // `.c-field.x-search`: 34 points, 13.5-point text.
-                Search(id: phone_search, value: draft.query, prompt: tr! { "zh-Hans" => "番剧、剧集、设置", "en" => "Shows, episodes, settings" }, height: 34, font_size: 13.5) {
+                Search(id: phone_search, value: draft.query, prompt: tr! { "zh-Hans" => "番剧、剧集、设置", "en" => "Shows, episodes, settings" }, height: 34, font_size: 13.5, suggest: true) {
                     Column(gap: 0) {
                         Canvas(height: 8)
                         search_results(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows, phone: true)
