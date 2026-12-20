@@ -55,33 +55,16 @@ pub fn settings(
         Stack(variant: app_window, align: bottom, reduce_motion: app.preferences.reduce_motion) {
             SplitView {
                 Sidebar(id: settings_sections, width: 220, selection: draft.page) {
-                    if window.rail {
-                        Search(id: settings_search_rail, value: draft.query, style: palette, display: icon, width: 420, height: 320, panel_prompt: tr! { "zh-Hans" => "搜索设置", "en" => "Search settings" }, prompt: tr! { "zh-Hans" => "搜索设置", "en" => "Search settings" }, shortcut: app.keys.search) {
-                            if "" != draft.query {
-                                Query(id: settings_results_rail, query: app.find_settings(draft.query), empty: tr! { "zh-Hans" => "没有匹配的设置", "en" => "No matching settings" }) |results| {
-                                    ForEach(items: results, key: id) |result| {
-                                        Button(id: settings_result_rail, label: result.item, variant: row, clears: draft.query) {
-                                            Column(gap: 2) {
-                                                Text(content: result.item)
-                                                Text(content: result.page, style: caption, emphasis: secondary)
-                                            }
-                                        } => draft.page.set(result.page)
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        Search(id: settings_search, value: draft.query, prompt: tr! { "zh-Hans" => "搜索设置", "en" => "Search settings" }, shortcut: app.keys.search) {
-                            if "" != draft.query {
-                                Query(id: settings_results, query: app.find_settings(draft.query), empty: tr! { "zh-Hans" => "没有匹配的设置", "en" => "No matching settings" }) |results| {
-                                    ForEach(items: results, key: id) |result| {
-                                        Button(id: settings_result, label: result.item, variant: row, clears: draft.query) {
-                                            Column(gap: 2) {
-                                                Text(content: result.item)
-                                                Text(content: result.page, style: caption, emphasis: secondary)
-                                            }
-                                        } => draft.page.set(result.page)
-                                    }
+                    Search(id: settings_search, value: draft.query, prompt: tr! { "zh-Hans" => "搜索设置", "en" => "Search settings" }, shortcut: app.keys.search) {
+                        if "" != draft.query {
+                            Query(id: settings_results, query: app.find_settings(draft.query), empty: tr! { "zh-Hans" => "没有匹配的设置", "en" => "No matching settings" }) |results| {
+                                ForEach(items: results, key: id) |result| {
+                                    Button(id: settings_result, label: result.item, variant: row, clears: draft.query) {
+                                        Column(gap: 2) {
+                                            Text(content: result.item)
+                                            Text(content: result.page, style: caption, emphasis: secondary)
+                                        }
+                                    } => draft.page.set(result.page)
                                 }
                             }
                         }
