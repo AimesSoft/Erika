@@ -30,6 +30,6 @@ erika-dandanplay = { path = "erika-dandanplay" }
 erika-torrent = { path = "erika-torrent" }
 # Remote builds use the pinned source revision; .cargo/config.toml can patch
 # this to a local checkout. See docs/dependencies.md.
-liberika = { package = "erika", git = "https://github.com/AimesSoft/liberika", rev = "173b002126e5a74c1d69ae71202598cfd3eec658" }
+liberika = { package = "erika", git = "https://github.com/AimesSoft/liberika", rev = "00151193ce6a6eb3c795cac898dec6c4f41af3ed" }
 # The playback half of the plugin interface, without native libraries.
-liberika-plugin = { package = "erika_plugin", git = "https://github.com/AimesSoft/liberika", rev = "173b002126e5a74c1d69ae71202598cfd3eec658" }
+liberika-plugin = { package = "erika_plugin", git = "https://github.com/AimesSoft/liberika", rev = "00151193ce6a6eb3c795cac898dec6c4f41af3ed" }

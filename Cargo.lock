@@ -1471,7 +1471,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "erika"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?rev=173b002126e5a74c1d69ae71202598cfd3eec658#173b002126e5a74c1d69ae71202598cfd3eec658"
+source = "git+https://github.com/AimesSoft/liberika?rev=00151193ce6a6eb3c795cac898dec6c4f41af3ed#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
@@ -1903,7 +1903,7 @@ dependencies = [
 [[package]]
 name = "erika_ffmpeg_sys"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?rev=173b002126e5a74c1d69ae71202598cfd3eec658#173b002126e5a74c1d69ae71202598cfd3eec658"
+source = "git+https://github.com/AimesSoft/liberika?rev=00151193ce6a6eb3c795cac898dec6c4f41af3ed#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "bindgen 0.72.1",
  "libc",
@@ -1913,7 +1913,7 @@ dependencies = [
 [[package]]
 name = "erika_plugin"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?rev=173b002126e5a74c1d69ae71202598cfd3eec658#173b002126e5a74c1d69ae71202598cfd3eec658"
+source = "git+https://github.com/AimesSoft/liberika?rev=00151193ce6a6eb3c795cac898dec6c4f41af3ed#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "regex",
  "serde",
