@@ -28,7 +28,7 @@ use erika_anime_ui::{
 };
 #[cfg(feature = "bern-module-downloads")]
 use erika_downloads_protocol::downloads;
-use erika_protocol::erika::{self, AppIcon, PlaybackSpeed};
+use erika_protocol::erika::{self, AppIcon, PlaybackSpeed, SettingsPage};
 #[cfg(feature = "bern-module-account")]
 mod account;
 #[cfg(feature = "bern-module-account")]

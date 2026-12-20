@@ -15,7 +15,7 @@
 Decoding, super-resolution, subtitles and danmaku compositing belong to our own kernel, <a href="https://github.com/AimesSoft/liberika">liberika</a>; <a href="https://github.com/AimesSoft/Bern">Bern</a> compiles the interface into each platform's own native controls.</p>
 
 <p>
-<img alt="Version 0.2.1" src="https://img.shields.io/badge/Erika-v0.2.1-213A6B?style=for-the-badge">
+<img alt="Version 0.2.2" src="https://img.shields.io/badge/Erika-v0.2.2-213A6B?style=for-the-badge">
 <img alt="Rust 1.100.1" src="https://img.shields.io/badge/Rust-1.100.1-CE422B?style=for-the-badge&logo=rust&logoColor=white">
 <a href="https://github.com/AimesSoft/liberika"><img alt="Powered by liberika" src="https://img.shields.io/badge/Powered%20by-liberika-213A6B?style=for-the-badge"></a>
 <a href="https://github.com/AimesSoft/Bern"><img alt="Built with Bern 0.7" src="https://img.shields.io/badge/Built%20with-Bern%200.7-222222?style=for-the-badge"></a>
@@ -279,7 +279,7 @@ Web comes in two modes: `web_app` compiles the Rust engine into WASM for pure st
 2. Install the matching `bern` CLI (Bern `0.7.1`):
 
 ```sh
-cargo install --locked --git https://github.com/AimesSoft/Bern --rev be0fa4c3d7917e99e2af8c4d8b0a3bf5f64dda35 bern-cli
+cargo install --locked --git https://github.com/AimesSoft/Bern --rev 4fcd21c86d9c7d0decf746f10788cc5c1ecda5f7 bern-cli
 ```
 
 3. Clone Erika and build liberika's native dependencies once (FFmpeg, dav1d, libass, etc.):
@@ -310,7 +310,7 @@ When hacking on adjacent Bern or liberika checkouts, place them beside Erika and
 
 ## Status
 
-Erika is in active development (`v0.2.1`):
+Erika is in active development (`v0.2.2`):
 
 - **Tested on real devices**: macOS, Windows 11, Linux (GTK 4 and Qt 6 on Ubuntu 25.04 GNOME Wayland, plus SteamOS / Steam Deck) and Chrome / modern browsers; real-kernel playback is also verified on iOS, iPadOS, Apple TV and Android.
 - **Not yet complete**: the network media sources module (`sources`) is still a placeholder planned for plugin-backed sources; audio delay, forced aspect ratio and picture-in-picture await kernel support; releases do not carry commercial code-signing certificates yet.
