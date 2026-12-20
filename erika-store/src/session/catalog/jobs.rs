@@ -209,23 +209,41 @@ impl Db {
             let stale_source = source.is_some_and(|expected| {
                 expected.file != file || s.plugin_item(&expected.url).as_ref() != Some(&expected)
             });
+            let previous_binding = s.catalog.bindings.get(&file).cloned();
             if stale_source
                 || s.catalog.revision(file) != j.input_revision
-                || s.catalog
-                    .bindings
-                    .get(&file)
+                || previous_binding
+                    .as_ref()
                     .is_some_and(|b| b.decision != Decision::Auto)
             {
                 j.state = "stale".into();
                 j.error = "文件绑定已改变，未应用过期结果".into();
             } else {
+                let old_fallback = if matches!(
+                    report.resolution,
+                    Ok(erika_catalog::resolve::Resolution::Bound { .. })
+                ) {
+                    previous_binding.as_ref().and_then(|prev| {
+                        let old_nodes: Vec<_> = prev
+                            .items
+                            .iter()
+                            .filter_map(|item| s.catalog.nodes.get(&item.media).cloned())
+                            .filter(|n| n.is_fallback())
+                            .collect();
+                        (!old_nodes.is_empty()).then_some((prev.revision, old_nodes))
+                    })
+                } else {
+                    None
+                };
                 let mut edit = crate::catalog_resolution::plan(
                     &mut j,
                     dm_revision,
                     s.catalog.danmaku_revision(file),
+                    previous_binding.as_ref(),
                     s.catalog.danmaku.get(&file),
                     report,
                 )?;
+                let wrote_binding = !edit.bindings.is_empty();
                 let identities = s.catalog.identities(&edit.nodes)?;
                 edit.links.retain(|l| {
                     !s.catalog.links.iter().any(|old| {
@@ -233,6 +251,100 @@ impl Db {
                     })
                 });
                 s.apply(&edit.nodes, &edit.links, &edit.bindings, &edit.danmaku)?;
+                if wrote_binding && j.state != "bound" {
+                    j.input_revision = s.catalog.revision(file);
+                }
+                if let Some((old_rev, old_nodes)) = old_fallback
+                    && let Ok(erika_catalog::resolve::Resolution::Bound { result }) =
+                        &report.resolution
+                {
+                    let new_rev = s.catalog.revision(file);
+                    let new_root = identities.resolve(&result.work.node.id);
+                    let new_items: Vec<_> = result
+                        .items
+                        .iter()
+                        .map(|item| identities.resolve(&item.media))
+                        .collect();
+                    if let Some(pb) = s.catalog.played.get_mut(&file)
+                        && pb.0 == old_rev
+                    {
+                        pb.0 = new_rev;
+                    }
+                    if old_nodes.len() == 1 && new_items.len() == 1 {
+                        let old_media = &old_nodes[0].id;
+                        let new_media = &new_items[0];
+                        if old_media != new_media
+                            && !s.catalog.watched.contains_key(new_media)
+                            && let Some(mut w) = s.catalog.watched.get(old_media).cloned()
+                        {
+                            w.media = new_media.clone();
+                            s.catalog.watched.insert(new_media.clone(), w);
+                        }
+                        if let Some(dm) = s.catalog.danmaku.get_mut(&file)
+                            && dm.media.as_ref() == Some(old_media)
+                        {
+                            dm.media = Some(new_media.clone());
+                        }
+                    }
+                    for old in &old_nodes {
+                        if &old.root != &new_root {
+                            let marks: Vec<_> = s
+                                .catalog
+                                .marks
+                                .iter()
+                                .filter(|m| m.media == old.root)
+                                .cloned()
+                                .collect();
+                            for mut m in marks {
+                                m.media = new_root.clone();
+                                if !s
+                                    .catalog
+                                    .marks
+                                    .iter()
+                                    .any(|e| e.media == m.media && e.reference == m.reference)
+                                {
+                                    s.catalog.marks.push(m);
+                                }
+                            }
+                        }
+                    }
+                    let mut candidates = Vec::new();
+                    for old in &old_nodes {
+                        candidates.push(old.id.clone());
+                        if let Some(parent) = &old.parent {
+                            candidates.push(parent.clone());
+                        }
+                        candidates.push(old.root.clone());
+                    }
+                    for id in candidates {
+                        if s.catalog
+                            .nodes
+                            .get(&id)
+                            .is_some_and(erika_catalog::MediaNode::is_fallback)
+                        {
+                            let referenced = s
+                                .catalog
+                                .bindings
+                                .values()
+                                .any(|b| b.items.iter().any(|i| i.media == id))
+                                || s.catalog
+                                    .nodes
+                                    .values()
+                                    .any(|n| n.parent.as_ref() == Some(&id))
+                                || s.catalog.watch.values().any(|w| w.media == id)
+                                || s.catalog
+                                    .danmaku
+                                    .values()
+                                    .any(|d| d.media.as_ref() == Some(&id));
+                            if !referenced {
+                                s.catalog.links.retain(|l| l.media != id);
+                                s.catalog.marks.retain(|m| m.media != id);
+                                s.catalog.watched.remove(&id);
+                                s.catalog.nodes.remove(&id);
+                            }
+                        }
+                    }
+                }
             }
             s.catalog.jobs[index] = (j.clone(), 0);
             Ok(j)

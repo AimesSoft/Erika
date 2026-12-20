@@ -3,7 +3,7 @@ use crate::catalog::{CatalogJob, Error, Result};
 use erika_catalog::{
     DanmakuBinding, Decision, FileBinding, MediaNode, ProviderLink, Relation,
     client::ErrorCode,
-    resolve::{FileResolution, Resolution},
+    resolve::{FileResolution, Resolution, danmaku_display, fallback_from_recognition},
 };
 
 pub(crate) struct ResolutionEdit {
@@ -16,7 +16,8 @@ pub(crate) fn plan(
     job: &mut CatalogJob,
     input_danmaku_revision: u64,
     current_danmaku_revision: u64,
-    previous: Option<&DanmakuBinding>,
+    previous_binding: Option<&FileBinding>,
+    previous_danmaku: Option<&DanmakuBinding>,
     report: &FileResolution,
 ) -> Result<ResolutionEdit> {
     let file = job.file.ok_or_else(|| Error::invalid("识别任务没有文件"))?;
@@ -95,10 +96,64 @@ pub(crate) fn plan(
             };
         }
     }
+    // Scheme A fallback: when TMDB cannot bind yet (gateway outage or pending
+    // disambiguation) but dandanplay already positively recognized the show
+    // and episode, enter the library using deterministic dandanplay nodes so
+    // the file never becomes a ghost "unmatched" entry, while keeping the job
+    // in `retry` / `pending` for automatic lossless upgrade once TMDB resolves.
+    if !matches!(report.resolution, Ok(Resolution::Bound { .. }))
+        && let Some(recognized) = &report.recognition
+        && let Some(fallback) = fallback_from_recognition(recognized)
+    {
+        if fallback.items.len() == 1 {
+            media = Some(fallback.items[0].media.clone());
+        }
+        let already_same = previous_binding.is_some_and(|prev| {
+            prev.decision == Decision::Auto && prev.items == fallback.items
+        });
+        edit.nodes = fallback.nodes;
+        if !already_same {
+            edit.bindings.push(FileBinding {
+                file,
+                decision: Decision::Auto,
+                items: fallback.items,
+                evidence: fallback.evidence,
+                revision: job.input_revision,
+            });
+        }
+        for reference in recognized
+            .work
+            .iter()
+            .chain(recognized.bangumi_subject.iter())
+        {
+            edit.links.push(ProviderLink {
+                media: fallback.root.id.clone(),
+                reference: reference.clone(),
+                relation: Relation::Related,
+                coverage: vec![],
+                evidence: "弹弹play兜底识别关联（待TMDB升级）".into(),
+                confirmed: false,
+                manual: false,
+                revision: 0,
+            });
+        }
+        if let (Some(media), Some(reference)) = (&media, &recognized.episode) {
+            edit.links.push(ProviderLink {
+                media: media.clone(),
+                reference: reference.clone(),
+                relation: Relation::Related,
+                coverage: vec![],
+                evidence: "弹弹play兜底分集关联（待TMDB升级）".into(),
+                confirmed: false,
+                manual: false,
+                revision: 0,
+            });
+        }
+    }
     if let Some(recognized) = &report.recognition {
         if let Some(reference) = &recognized.episode {
             if current_danmaku_revision == input_danmaku_revision
-                && !previous.is_some_and(|b| b.manual)
+                && !previous_danmaku.is_some_and(|b| b.manual)
             {
                 edit.danmaku.push(DanmakuBinding {
                     file,
@@ -107,8 +162,9 @@ pub(crate) fn plan(
                     manual: false,
                     fingerprint_verified: false,
                     shift_seconds: recognized.shift_seconds,
-                    user_shift_seconds: previous.map_or(0., |b| b.user_shift_seconds),
+                    user_shift_seconds: previous_danmaku.map_or(0., |b| b.user_shift_seconds),
                     revision: input_danmaku_revision,
+                    display: danmaku_display(recognized),
                 });
             }
         }

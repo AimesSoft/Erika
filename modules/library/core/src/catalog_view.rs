@@ -1,6 +1,6 @@
 //! Catalogue projections are shared by the wall, recent rows and source browser.
 use super::*;
-use erika_catalog::{Kind, MediaNode};
+use erika_catalog::{Kind, MediaNode, Provider};
 use erika_store::catalog::{MediaShelf, MediaShelves, Result};
 
 pub(super) struct Content {
@@ -32,6 +32,39 @@ pub(super) struct PosterMemo {
     roots: HashMap<erika_catalog::MediaId, Option<MediaNode>>,
 }
 
+fn fallback_poster_url(
+    db: &erika_store::Db,
+    node: &MediaNode,
+    root: Option<&MediaNode>,
+) -> Option<String> {
+    let bgm = season_bangumi_id(db, &node.id)
+        .or_else(|| root.and_then(|r| season_bangumi_id(db, &r.id)));
+    if let Some(cover) = bgm
+        .and_then(|id| db.setting(&format!("bangumi.cover.{id}")))
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+    {
+        return Some(erika_catalog::artwork::accelerate_bangumi_image(&cover));
+    }
+    let ddp_id = root
+        .unwrap_or(node)
+        .reference
+        .as_ref()
+        .filter(|r| r.provider == Provider::Dandanplay)
+        .map(|r| r.id.clone())
+        .or_else(|| {
+            db.catalog_links(&root.unwrap_or(node).id)
+                .ok()
+                .into_iter()
+                .flatten()
+                .find(|l| l.reference.provider == Provider::Dandanplay)
+                .map(|l| l.reference.id)
+        });
+    ddp_id
+        .and_then(|id| db.setting(&format!("dandanplay.cover.{id}")))
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .map(|u| erika_catalog::artwork::accelerate_bangumi_image(&u))
+}
+
 impl PosterMemo {
     pub(super) fn poster(
         &mut self,
@@ -59,22 +92,23 @@ impl PosterMemo {
                     Some(n) => format!("{base_title} 第 {n} 季"),
                 });
             let season_tmdb = images.url(shelf.node.artwork.poster.as_ref(), 342);
+            let root_tmdb = images.url(root.as_ref().and_then(|r| r.artwork.poster.as_ref()), 342);
             let poster_url = if !season_tmdb.is_empty() {
                 season_tmdb
-            } else if let Some(cover) = bgm
-                .and_then(|id| db.setting(&format!("bangumi.cover.{id}")))
-                .filter(|u| u.starts_with("https://"))
-            {
-                erika_catalog::artwork::accelerate_bangumi_image(&cover)
+            } else if let Some(cover) = fallback_poster_url(db, &shelf.node, root.as_ref()) {
+                cover
             } else {
-                images.url(root.as_ref().and_then(|r| r.artwork.poster.as_ref()), 342)
+                root_tmdb
             };
             (title, poster_url)
         } else {
-            (
-                shelf.node.title.clone(),
-                images.url(shelf.node.artwork.poster.as_ref(), 342),
-            )
+            let tmdb = images.url(shelf.node.artwork.poster.as_ref(), 342);
+            let poster_url = if !tmdb.is_empty() {
+                tmdb
+            } else {
+                fallback_poster_url(db, &shelf.node, Some(&shelf.node)).unwrap_or_default()
+            };
+            (shelf.node.title.clone(), poster_url)
         };
         LibraryPoster {
             id: shelf.node.id.0.clone(),

@@ -63,6 +63,8 @@ pub struct Details {
     #[serde(default, deserialize_with = "super::text_or_null")]
     pub anime_title: String,
     #[serde(default, deserialize_with = "super::text_or_null")]
+    pub image_url: String,
+    #[serde(default, deserialize_with = "super::text_or_null")]
     pub summary: String,
     /// `tvseries`, `web`, `movie`, `ova` and the like.
     #[serde(default, rename = "type", deserialize_with = "super::text_or_null")]
@@ -92,6 +94,8 @@ pub struct Matched {
     pub anime_title: String,
     #[serde(default, deserialize_with = "super::text_or_null")]
     pub episode_title: String,
+    #[serde(default, deserialize_with = "super::text_or_null")]
+    pub image_url: String,
     #[serde(default, rename = "type", deserialize_with = "super::text_or_null")]
     pub media_type: String,
     #[serde(default)]
@@ -199,6 +203,10 @@ pub fn evidence(matched: &Matched, details: Option<&Details>) -> Result<Recognit
             kind: Kind::Episode,
             id: matched.episode_id.to_string(),
         }),
+        episode_title: (!matched.episode_title.trim().is_empty())
+            .then(|| matched.episode_title.trim().to_owned()),
+        image_url: (!matched.image_url.trim().is_empty())
+            .then(|| matched.image_url.trim().to_owned()),
         shift_seconds: matched.shift,
         ..Default::default()
     };
@@ -217,33 +225,27 @@ pub fn evidence(matched: &Matched, details: Option<&Details>) -> Result<Recognit
     if let Some(details) = details {
         result.tmdb = details.tmdb_refs();
         result.bangumi_subject = details.bangumi_ref();
+        if !details.summary.trim().is_empty() {
+            result.summary = Some(details.summary.trim().to_owned());
+        }
+        if !details.image_url.trim().is_empty() {
+            result.image_url = Some(details.image_url.trim().to_owned());
+        }
         result.kind = match details.media_type.as_str() {
             "movie" | "jpmovie" => Some(Kind::Movie),
             "tvseries" | "web" | "tvspecial" | "jpdrama" => Some(Kind::Tv),
             _ => None,
         };
-        if let Some((year, date)) = erika_catalog::resolve::earliest_premiere(
-            details
-                .seasons
-                .iter()
-                .filter_map(|s| s.air_date.as_deref())
-                .chain(
-                    details
-                        .episodes
-                        .iter()
-                        .filter_map(|e| e.air_date.as_deref()),
-                ),
-        ) {
-            result.year = Some(year);
-            result.premiere_date = Some(date);
-        }
         let episodes: Vec<_> = details
             .episodes
             .iter()
             .filter(|e| e.episode_id == matched.episode_id)
             .collect();
-        if episodes.len() == 1 {
+        let matched_season_id = if episodes.len() == 1 {
             let episode = episodes[0];
+            if !episode.episode_title.trim().is_empty() {
+                result.episode_title = Some(episode.episode_title.trim().to_owned());
+            }
             result.provider_season_id =
                 (!episode.season_id.is_empty()).then(|| episode.season_id.clone());
             result.episode_label =
@@ -260,6 +262,42 @@ pub fn evidence(matched: &Matched, details: Option<&Details>) -> Result<Recognit
                     result.special_label = Some(label.into());
                 }
             }
+            (!episode.season_id.is_empty()).then_some(episode.season_id.as_str())
+        } else {
+            None
+        };
+        let season_premiere = matched_season_id.and_then(|sid| {
+            erika_catalog::resolve::earliest_premiere(
+                details
+                    .seasons
+                    .iter()
+                    .filter(|s| s.id == sid)
+                    .filter_map(|s| s.air_date.as_deref())
+                    .chain(
+                        details
+                            .episodes
+                            .iter()
+                            .filter(|e| e.season_id == sid)
+                            .filter_map(|e| e.air_date.as_deref()),
+                    ),
+            )
+        });
+        if let Some((year, date)) = season_premiere.or_else(|| {
+            erika_catalog::resolve::earliest_premiere(
+                details
+                    .seasons
+                    .iter()
+                    .filter_map(|s| s.air_date.as_deref())
+                    .chain(
+                        details
+                            .episodes
+                            .iter()
+                            .filter_map(|e| e.air_date.as_deref()),
+                    ),
+            )
+        }) {
+            result.year = Some(year);
+            result.premiere_date = Some(date);
         }
     }
     Ok(result)
@@ -454,9 +492,25 @@ pub async fn resolve_file(
     {
         recognition = recognize_from_public_bangumi(&hints).await;
     }
+    let fallback_season = hints.season;
+    let fallback_episode = (hints.special_label.is_none() && hints.episodes.len() == 1)
+        .then(|| hints.episodes[0])
+        .filter(|&n| n > 0);
     // Keep the independently obtained danmaku evidence even if TMDB is down.
     let resolution =
         erika_catalog::resolve::resolve(client, hints, kind, recognition.clone(), known).await;
+    if !matches!(resolution, Ok(erika_catalog::resolve::Resolution::Bound { .. }))
+        && let Some(rec) = recognition.as_mut()
+        && rec.episode.is_some()
+        && rec.special_label.is_none()
+    {
+        if rec.episode_number.is_none() {
+            rec.episode_number = fallback_episode;
+        }
+        if rec.season_number.is_none() {
+            rec.season_number = fallback_season;
+        }
+    }
     FileResolution {
         recognition,
         recognition_error,
@@ -623,11 +677,27 @@ pub async fn recognize(file_name: &str, md5: &str, size: u64) -> Result<Option<R
     if !reply.success {
         return Err(Error::new("弹弹play 没能匹配"));
     }
-    if !reply.is_matched || reply.matches.len() != 1 {
+    if !reply.is_matched {
         return Ok(None);
     }
-    let matched = &reply.matches[0];
-    let details = details(&matched.anime_id.to_string(), false).await.ok();
+    let mut unique_matches: Vec<&Matched> = Vec::new();
+    for m in &reply.matches {
+        if !unique_matches
+            .iter()
+            .any(|existing| existing.anime_id == m.anime_id && existing.episode_id == m.episode_id)
+        {
+            unique_matches.push(m);
+        }
+    }
+    if unique_matches.len() != 1 {
+        return Ok(None);
+    }
+    let matched = unique_matches[0];
+    let details_id = matched.anime_id.to_string();
+    let details = match details(&details_id, false).await {
+        Ok(d) => Some(d),
+        Err(_) => details(&details_id, true).await.ok(),
+    };
     let mut result = evidence(matched, details.as_ref())?;
     if result.tmdb.is_empty()
         && let Some(subject) = result
@@ -641,6 +711,12 @@ pub async fn recognize(file_name: &str, md5: &str, size: u64) -> Result<Option<R
             if !result.titles.contains(&name) {
                 result.titles.insert(insert_at, name);
             }
+        }
+        if result.image_url.is_none() && !bgm.image_url.trim().is_empty() {
+            result.image_url = Some(bgm.image_url.trim().to_owned());
+        }
+        if result.summary.is_none() && !bgm.summary.trim().is_empty() {
+            result.summary = Some(bgm.summary.trim().to_owned());
         }
         if result.premiere_date.is_none()
             && let Some((year, date)) =

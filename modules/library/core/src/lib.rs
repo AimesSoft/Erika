@@ -121,6 +121,10 @@ pub struct LibraryEngine {
     /// re-attempted on the next matching pass (explicit rescan, new download,
     /// sign-in, or content-type change).
     retry_sources: HashSet<i64>,
+    /// Earliest Unix timestamp (`next_attempt`) when a source has a `retry`
+    /// job due for automatic re-attempt (e.g. upgrading a fallback binding
+    /// once TMDB recovers).
+    next_retry_at: HashMap<i64, i64>,
     /// The folder being browsed: its source and the names leading to it.
     at: Option<(i64, Vec<String>)>,
     /// Whether a persisted source subpage has already been restored for this session.
@@ -529,6 +533,7 @@ impl LibraryEngine {
             announce: HashSet::new(),
             pending_rescan: HashSet::new(),
             retry_sources: HashSet::new(),
+            next_retry_at: HashMap::new(),
             at: None,
             restored_source_path: false,
             session: None,
@@ -1162,6 +1167,41 @@ impl LibraryEngine {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn record_retry_at(&mut self, source: i64, at: i64) {
+        if at <= 0 {
+            return;
+        }
+        self.next_retry_at
+            .entry(source)
+            .and_modify(|existing| {
+                if at < *existing {
+                    *existing = at;
+                }
+            })
+            .or_insert(at);
+    }
+
+    fn run_due_retries(&mut self) -> bool {
+        if !self.full_loaded || self.next_retry_at.is_empty() {
+            return false;
+        }
+        let now = erika_store::now();
+        let due: Vec<i64> = self
+            .next_retry_at
+            .iter()
+            .filter(|&(id, &at)| at <= now && !self.busy.contains_key(id))
+            .map(|(&id, _)| id)
+            .collect();
+        if due.is_empty() {
+            return false;
+        }
+        for id in due {
+            self.next_retry_at.remove(&id);
+            self.start_matching(id);
+        }
+        true
+    }
+
     fn prepare_matching(&mut self, id: i64) -> erika_store::catalog::Result<()> {
         if self.busy.contains_key(&id) {
             return Ok(());
@@ -1186,7 +1226,7 @@ impl LibraryEngine {
             .db
             .seen(id)
             .into_iter()
-            .filter(|s| !s.matched && !s.decided)
+            .filter(|s| (!s.matched || s.fallback) && !s.decided)
         {
             let Some(fingerprint) = seen.fingerprint else {
                 continue;
@@ -1198,7 +1238,8 @@ impl LibraryEngine {
                 continue;
             }
             let revision = self.db.catalog_revision(file)?;
-            let previous = self.db.catalog_file_job(file, erika_store::now())?;
+            let now = erika_store::now();
+            let previous = self.db.catalog_file_job(file, now)?;
             if previous.as_ref().is_some_and(|job| {
                 if job.input_revision != revision {
                     return false;
@@ -1207,7 +1248,21 @@ impl LibraryEngine {
                     return true;
                 }
                 if job.state == "retry" {
-                    return job.next_attempt > erika_store::now();
+                    if !retry_unresolved && job.next_attempt > now {
+                        self.record_retry_at(id, job.next_attempt);
+                        return true;
+                    }
+                    if retry_unresolved && job.next_attempt > now {
+                        let _ = self.db.catalog_job_transition(
+                            &job.id,
+                            "retry",
+                            "cancelled",
+                            "cancelled",
+                            "重新扫描覆盖重试等待",
+                            0,
+                        );
+                    }
+                    return false;
                 }
                 if matches!(job.state.as_str(), "pending" | "failed") {
                     if retry_unresolved {
@@ -1225,10 +1280,19 @@ impl LibraryEngine {
                 .and_then(|root| self.parts_of(root, &seen.url))
                 .unwrap_or_default();
             let name = self.name_of(&seen.url, &rel_parts);
-            let directory = rel_parts
-                .get(rel_parts.len().wrapping_sub(2))
-                .cloned()
-                .unwrap_or_default();
+            let directory = match rel_parts.len() {
+                0 | 1 => String::new(),
+                2 => rel_parts[0].clone(),
+                n => {
+                    let parent = &rel_parts[n - 2];
+                    let parsed = erika_catalog::names::parse(parent);
+                    if parsed.titles.is_empty() && parsed.season.is_some() {
+                        format!("{} {parent}", rel_parts[n - 3])
+                    } else {
+                        parent.clone()
+                    }
+                }
+            };
             let job = match previous.filter(|j| j.state == "queued" && j.input_revision == revision)
             {
                 Some(job) => job,
@@ -1492,7 +1556,12 @@ impl LibraryEngine {
                                 .db
                                 .catalog_finish_resolution(&job, danmaku_revision, &report)
                             {
-                                Ok(_) => changed = true,
+                                Ok(finished) => {
+                                    changed = true;
+                                    if finished.state == "retry" && finished.next_attempt > 0 {
+                                        self.record_retry_at(id, finished.next_attempt);
+                                    }
+                                }
                                 Err(error) => {
                                     eprintln!("erika: recognition result rejected: {error}")
                                 }
@@ -2254,6 +2323,7 @@ impl library::Commands for LibraryEngine {
         self.busy.remove(&source);
         self.pending_rescan.remove(&source);
         self.retry_sources.remove(&source);
+        self.next_retry_at.remove(&source);
         self.missing.remove(&source);
         self.notify(LibraryNotice::Removed { name: known.name });
         self.load();
@@ -2625,7 +2695,8 @@ impl library::Engine for LibraryEngine {
     fn wake(&mut self) {
         let notice_cleared = self.clear_expired_notice();
         let had_done = self.take_done();
-        self.quiet = !notice_cleared && !had_done;
+        let started_retries = self.run_due_retries();
+        self.quiet = !notice_cleared && !had_done && !started_retries;
         if !self.quiet {
             self.dirty.sync(&self.state);
         }

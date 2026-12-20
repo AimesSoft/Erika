@@ -221,7 +221,11 @@ pub(super) fn is_detail_fresh_on_db(
     let Ok(Some(node)) = db.catalog_node(work_id) else {
         return false;
     };
-    if node.reference.is_none() {
+    if !node
+        .reference
+        .as_ref()
+        .is_some_and(|r| r.provider == Provider::Tmdb)
+    {
         return false;
     }
     if node.kind == Kind::Tv {
@@ -815,6 +819,7 @@ impl AnimeEngine {
         let (reference, merge_seasons, preloaded_fresh) = if let Some(hint) = hint {
             let reference = if self.source_intro(&opened).is_none() {
                 hint.reference
+                    .filter(|r| r.provider == Provider::Tmdb)
             } else {
                 None
             };
@@ -826,6 +831,7 @@ impl AnimeEngine {
                     .ok()
                     .flatten()
                     .and_then(|n| n.reference)
+                    .filter(|r| r.provider == Provider::Tmdb)
             } else {
                 None
             };

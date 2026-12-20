@@ -79,7 +79,23 @@ impl ErikaEngine {
             return;
         }
         self.media_playing = media;
-        if self.catalog_playback.original.is_none() && self.catalog_playback.root.is_some() {
+        let blocked = self
+            .catalog_playback
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.decision == erika_catalog::Decision::Blocked);
+        let danmaku_display = (self.catalog_playback.root.is_none() && !blocked)
+            .then(|| {
+                self.danmaku_binding
+                    .as_ref()
+                    .and_then(|b| b.display.as_ref())
+                    .filter(|d| !d.anime_title.trim().is_empty())
+                    .cloned()
+            })
+            .flatten();
+        if self.catalog_playback.original.is_none()
+            && (self.catalog_playback.root.is_some() || danmaku_display.is_some())
+        {
             let original = if let Some(source) = self.current_source() {
                 (self.source_name(source), player::source_note(source), 0)
             } else {
@@ -109,6 +125,46 @@ impl ErikaEngine {
                         .current_source()
                         .map(|source| self.source_name(source))
                         .unwrap_or_default(),
+                },
+            };
+        } else if let Some(display) = danmaku_display {
+            self.state.title = display.anime_title.clone();
+            self.state.player.episode = display.episode_number.map_or(0, i64::from);
+            let ep_title = display
+                .episode_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            let ep_label = display
+                .episode_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            self.state.subtitle = match (display.season_number, display.episode_number) {
+                (Some(season), Some(episode)) => {
+                    episode_note(season, episode, ep_title.unwrap_or(""))
+                }
+                (None, Some(episode)) => match ep_title {
+                    Some(title) => PlayingNote::Media {
+                        label: format!("第 {episode} 集 · {title}"),
+                    },
+                    None => PlayingNote::Episode {
+                        episode: i64::from(episode),
+                    },
+                },
+                _ => match (ep_label, ep_title) {
+                    (Some(label), Some(title)) => PlayingNote::Media {
+                        label: format!("{label} · {title}"),
+                    },
+                    (None, Some(title)) => PlayingNote::Media {
+                        label: title.to_owned(),
+                    },
+                    (Some(label), None) => PlayingNote::Media {
+                        label: label.to_owned(),
+                    },
+                    (None, None) => PlayingNote::Media {
+                        label: display.anime_title,
+                    },
                 },
             };
         } else if let Some((title, note, episode)) = self.catalog_playback.original.take() {

@@ -17,7 +17,7 @@ macro_rules! contract {
             let season = tmdb::parse_season(&work, 0, &json!({"id":72,"season_number":0,"name":"特别篇","episodes":[{"id":73,"season_number":0,"episode_number":1,"name":"SP"}]})).unwrap();
             let episode = season.episodes[0].clone();
             let binding = FileBinding { file, items: vec![BindingItem { media:episode.id.clone(), start_seconds:None, end_seconds:None }], decision:Decision::Manual, evidence:"test".into(), revision:0 };
-            let danmaku = DanmakuBinding { file, reference:ProviderRef { provider:Provider::Dandanplay, scope:String::new(), kind:Kind::Episode, id:"901".into() }, media:Some(episode.id.clone()), manual:true, fingerprint_verified:false, shift_seconds:1., user_shift_seconds:0., revision:0 };
+            let danmaku = DanmakuBinding { file, reference:ProviderRef { provider:Provider::Dandanplay, scope:String::new(), kind:Kind::Episode, id:"901".into() }, media:Some(episode.id.clone()), manual:true, fingerprint_verified:false, shift_seconds:1., user_shift_seconds:0., revision:0, display:None };
             let change = db.catalog_apply(&[work.node.clone(), season.node.clone(), episode.clone()], &[], &[binding], &[danmaku]).unwrap();
             let before = db.catalog_context(file).unwrap();
             assert_eq!(before.nodes.len(), 3);
@@ -101,6 +101,7 @@ fn sqlite_snapshot_never_mixes_two_atomic_catalogue_commits() {
                 shift_seconds: 0.,
                 user_shift_seconds: 0.,
                 revision,
+                display: None,
             };
             db.catalog_apply(&[], &[], &[binding], &[danmaku]).unwrap();
         }

@@ -15,7 +15,7 @@ macro_rules! contract {
             FileBinding { file:f, revision, decision:Decision::Manual, evidence:"manual".into(), items:vec![BindingItem {media:n.id.clone(),start_seconds:None,end_seconds:None}] }
         }
         fn track(f: i64) -> DanmakuBinding {
-            DanmakuBinding {file:f,reference:ProviderRef {provider:Provider::Dandanplay,scope:String::new(),kind:Kind::Episode,id:"123".into()},media:None,manual:true,fingerprint_verified:false,revision:0,shift_seconds:0.,user_shift_seconds:2.}
+            DanmakuBinding {file:f,reference:ProviderRef {provider:Provider::Dandanplay,scope:String::new(),kind:Kind::Episode,id:"123".into()},media:None,manual:true,fingerprint_verified:false,revision:0,shift_seconds:0.,user_shift_seconds:2.,display:None}
         }
         fn link(n: &MediaNode, external: &str) -> ProviderLink {
             ProviderLink { media:n.id.clone(),reference:ProviderRef {provider:Provider::Bangumi,scope:String::new(),kind:Kind::Subject,id:external.into()},relation:Relation::Exact,coverage:vec![],evidence:"confirmed by user".into(),confirmed:true,manual:true,revision:0 }

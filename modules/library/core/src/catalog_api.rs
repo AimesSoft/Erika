@@ -212,6 +212,7 @@ pub(super) fn input_danmaku(
                 fingerprint_verified: b.fingerprint_verified,
                 shift_seconds: b.shift_seconds,
                 user_shift_seconds: b.user_shift_seconds,
+                display: None,
             })
         })
         .collect()

@@ -8,7 +8,42 @@ impl CatalogSnapshot {
     /// projection of the current schema, not a persistent alias or a conversion
     /// from a previous file format.
     pub fn for_sync(&self) -> Result<Self> {
-        let mut identities = self.nodes.clone();
+        let fallback_ids: HashSet<&MediaId> = self
+            .nodes
+            .iter()
+            .filter(|n| n.is_fallback())
+            .map(|n| &n.id)
+            .collect();
+        let filtered = if fallback_ids.is_empty() {
+            self.clone()
+        } else {
+            let mut copy = self.clone();
+            copy.nodes.retain(|n| !fallback_ids.contains(&n.id));
+            copy.links.retain(|l| {
+                !fallback_ids.contains(&l.media)
+                    && !l.coverage.iter().any(|id| fallback_ids.contains(id))
+            });
+            copy.bindings.retain(|entry| {
+                !entry
+                    .binding
+                    .items
+                    .iter()
+                    .any(|item| fallback_ids.contains(&item.media))
+            });
+            for (_, binding) in &mut copy.danmaku {
+                if binding
+                    .media
+                    .as_ref()
+                    .is_some_and(|id| fallback_ids.contains(id))
+                {
+                    binding.media = None;
+                }
+            }
+            copy.watched.retain(|w| !fallback_ids.contains(&w.media));
+            copy.marks.retain(|m| !fallback_ids.contains(&m.media));
+            copy
+        };
+        let mut identities = filtered.nodes.clone();
         for node in &mut identities {
             node.id = MediaId::for_ref(
                 node.reference
@@ -16,7 +51,7 @@ impl CatalogSnapshot {
                     .ok_or_else(|| Error::invalid("规范媒体缺少 TMDB 身份"))?,
             );
         }
-        let mut out = normalize(self, &identities)?;
+        let mut out = normalize(&filtered, &identities)?;
         for link in &mut out.links {
             link.revision = 0;
         }

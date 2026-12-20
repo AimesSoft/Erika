@@ -23,7 +23,7 @@ impl Identities {
             let reference = n
                 .reference
                 .as_ref()
-                .ok_or_else(|| Error::invalid("规范媒体缺少 TMDB 身份"))?;
+                .ok_or_else(|| Error::invalid("规范媒体缺少身份标识"))?;
             if !ids.insert(&n.id) || !refs.insert(reference) {
                 return Err(Error::invalid("媒体记录重复"));
             }

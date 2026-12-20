@@ -844,7 +844,11 @@ impl AnimeEngine {
         else {
             return;
         };
-        let Some(work_ref) = work_node.reference.clone() else {
+        let Some(work_ref) = work_node
+            .reference
+            .clone()
+            .filter(|r| r.provider == Provider::Tmdb)
+        else {
             return;
         };
         // Wait for a search summary's real season nodes before bridging so the
@@ -944,7 +948,10 @@ impl AnimeEngine {
         let work_node = MediaId::parse(&self.state.opened)
             .ok()
             .and_then(|root| self.db.catalog_node(&root).ok().flatten())?;
-        let work_ref = work_node.reference.clone()?;
+        let work_ref = work_node
+            .reference
+            .clone()
+            .filter(|r| r.provider == Provider::Tmdb)?;
         if work_node.kind == Kind::Tv && self.state.seasons.is_empty() && self.state.details_loading
         {
             return None;

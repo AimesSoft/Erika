@@ -152,8 +152,12 @@ pub(super) fn put_node(conn: &Connection, input: &MediaNode) -> Result<MediaNode
     }
     value.validate_artwork()?;
     value.revision = next_revision(previous.as_ref().map_or(0, |n| n.revision))?;
-    let tmdb_kind = value.reference.as_ref().map(|r| r.kind.as_str());
-    let tmdb_id = value.reference.as_ref().map(|r| r.id.as_str());
+    let tmdb_ref = value
+        .reference
+        .as_ref()
+        .filter(|r| r.provider == Provider::Tmdb);
+    let tmdb_kind = tmdb_ref.map(|r| r.kind.as_str());
+    let tmdb_id = tmdb_ref.map(|r| r.id.as_str());
     conn.execute("INSERT INTO media_node(id,kind,parent_id,root_id,season_number,episode_number,tmdb_kind,tmdb_id,title,data,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id,season_number=excluded.season_number,episode_number=excluded.episode_number,title=excluded.title,data=excluded.data,revision=excluded.revision", params![value.id.0,value.kind.as_str(),value.parent.as_ref().map(|p| &p.0),value.root.0,value.season_number,value.episode_number,tmdb_kind,tmdb_id,value.title,json(&value)?,sql_revision(value.revision)?])?;
     for asset in [
         &value.artwork.poster,
@@ -176,14 +180,18 @@ pub(super) fn identities(
         nodes,
         |id| node(conn, id),
         |r| {
-            conn.query_row(
-                "SELECT data FROM media_node WHERE tmdb_kind=?1 AND tmdb_id=?2",
-                params![r.kind.as_str(), r.id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(decode)
-            .transpose()
+            if r.provider == Provider::Tmdb {
+                conn.query_row(
+                    "SELECT data FROM media_node WHERE tmdb_kind=?1 AND tmdb_id=?2",
+                    params![r.kind.as_str(), r.id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .map(decode)
+                .transpose()
+            } else {
+                node(conn, &MediaId::for_ref(r))
+            }
         },
     )
 }

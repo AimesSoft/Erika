@@ -1029,7 +1029,11 @@ impl Db {
                 let mut statement = conn.prepare(
                     "SELECT ad.path, coalesce(ad.size, -1), coalesce(ad.modified, -1), f.md5, f.size,
                             EXISTS(SELECT 1 FROM file_binding_item bi WHERE bi.file_id=f.id),
-                            coalesce(b.decision IN ('manual','blocked'),0)
+                            coalesce(b.decision IN ('manual','blocked'),0),
+                            CASE WHEN b.decision='auto' AND EXISTS(
+                                SELECT 1 FROM file_binding_item bi JOIN media_node mn ON mn.id=bi.media_id
+                                WHERE bi.file_id=f.id AND mn.tmdb_id IS NULL
+                            ) THEN 1 ELSE 0 END
                      FROM address ad LEFT JOIN file f ON f.id = ad.file_id
                      LEFT JOIN file_binding b ON b.file_id=f.id
                      WHERE ad.source_id = ?1",
@@ -1044,6 +1048,7 @@ impl Db {
                         fingerprint: md5.zip(size).map(|(md5, size)| Fingerprint { md5, size: size as u64 }),
                         matched: row.get(5)?,
                         decided: row.get(6)?,
+                        fallback: row.get(7)?,
                     })
                 })?;
                 rows.collect()

@@ -335,6 +335,7 @@ fn provider_coverage_and_danmaku_are_independent_of_media_rematching() {
         shift_seconds: 5.,
         user_shift_seconds: -1.,
         revision: 0,
+        display: None,
     };
     db.catalog_set_danmaku(&danmaku).unwrap();
     db.catalog_apply(&[], &[], &[bind(f, &nodes[4], 0, Decision::Manual)], &[])
@@ -603,6 +604,7 @@ fn bound_report(film: &MediaNode) -> erika_catalog::resolve::FileResolution {
                     split_seasons: vec![],
                     active_dates: vec![],
                     original_overview: String::new(),
+                    season_episode_counts: Default::default(),
                 },
                 season: None,
                 items: vec![BindingItem {
@@ -632,6 +634,7 @@ fn resolution_commits_job_and_binding_atomically_and_preserves_manual_danmaku() 
         shift_seconds: 0.,
         user_shift_seconds: -9.,
         revision: 0,
+        display: None,
     };
     manual.reference.id = "456".into();
     db.catalog_set_danmaku(&manual).unwrap();
@@ -726,6 +729,7 @@ fn danmaku_only_undo_has_its_own_monotonic_revision() {
         shift_seconds: 0.,
         user_shift_seconds: 0.,
         revision: 0,
+        display: None,
     };
     let change = db.catalog_apply(&[], &[], &[], &[value.clone()]).unwrap();
     db.catalog_undo(&change.id).unwrap();
@@ -982,4 +986,164 @@ fn mismatched_databases_are_rejected_without_changes_or_backups() {
     }
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dandanplay_fallback_enters_library_and_losslessly_upgrades_to_tmdb_when_available() {
+    let db = Db::in_memory();
+    let src = db
+        .add_source("folder", "下载", "file:///downloads", "anime")
+        .unwrap();
+    let fp = Fingerprint {
+        md5: "d".repeat(32),
+        size: 4096,
+    };
+    let f = db
+        .saw(src, "file:///downloads/ep01.mkv", 4096, 1000, Some(&fp))
+        .unwrap();
+    let job1 = recognition_job(&db, f);
+    let rec = erika_catalog::resolve::Recognition {
+        work: Some(ProviderRef {
+            provider: Provider::Dandanplay,
+            scope: String::new(),
+            kind: Kind::Subject,
+            id: "19444".into(),
+        }),
+        episode: Some(ProviderRef {
+            provider: Provider::Dandanplay,
+            scope: String::new(),
+            kind: Kind::Episode,
+            id: "194440001".into(),
+        }),
+        titles: vec!["药屋少女的呢喃 续篇".into()],
+        episode_number: Some(1),
+        episode_title: Some("第一话".into()),
+        image_url: Some("https://lain.bgm.tv/pic/cover/l/test.jpg".into()),
+        premiere_date: Some("2026-10-02".into()),
+        kind: Some(Kind::Tv),
+        ..Default::default()
+    };
+    let report1 = erika_catalog::resolve::FileResolution {
+        recognition: Some(rec.clone()),
+        recognition_error: None,
+        resolution: Err(erika_catalog::Error::unavailable()),
+    };
+    let res1 = db.catalog_finish_resolution(&job1.id, 0, &report1).unwrap();
+    assert_eq!(res1.state, "retry");
+    assert_eq!(res1.input_revision, db.catalog_revision(f).unwrap());
+    // File enters library immediately via fallback nodes and shows on shelf.
+    let seen1 = db.seen(src);
+    assert!(seen1[0].matched);
+    assert!(seen1[0].fallback);
+    assert_eq!(db.sources()[0].unmatched, 0);
+    let shelf1 = db.catalog_shelf(Some(src)).unwrap();
+    assert_eq!(shelf1.len(), 1);
+    assert!(shelf1[0].node.is_fallback());
+    assert_eq!(shelf1[0].node.title, "药屋少女的呢喃 续篇");
+    assert_eq!(
+        db.setting("dandanplay.cover.19444").as_deref(),
+        Some("https://lain.bgm.tv/pic/cover/l/test.jpg")
+    );
+    let fb_binding = db.catalog_binding(f).unwrap().unwrap();
+    let fb_ep_id = fb_binding.items[0].media.clone();
+    let fb_root_id = shelf1[0].node.id.clone();
+    // Cross-device canonical sync strips fallback nodes without failing.
+    let synced = db.catalog_export().unwrap().for_sync().unwrap();
+    assert!(synced.nodes.is_empty());
+    assert!(synced.bindings.is_empty());
+    assert_eq!(synced.danmaku.len(), 1);
+    assert!(synced.danmaku[0].1.media.is_none());
+    assert_eq!(
+        synced.danmaku[0].1.display.as_ref().unwrap().anime_title,
+        "药屋少女的呢喃 续篇"
+    );
+
+    // Record watched state, playback progress, and a manual danmaku edit on fallback.
+    db.catalog_set_watched(&Watched {
+        media: fb_ep_id.clone(),
+        watched: true,
+        manual: true,
+        updated_at: 500,
+        revision: 0,
+    })
+    .unwrap();
+    let mut played1 = erika_catalog::playback::Intervals::default();
+    played1.add(0.0, 120.0).unwrap();
+    db.catalog_record_playback(f, fb_binding.revision, &played1, 1400.0, false)
+        .unwrap();
+    let mut manual_dm = db.catalog_danmaku(f).unwrap().unwrap();
+    manual_dm.manual = true;
+    manual_dm.user_shift_seconds = 3.5;
+    db.catalog_set_danmaku(&manual_dm).unwrap();
+
+    // TMDB recovers (explicit rescan cancels the retry backoff window and
+    // enqueues a fresh upgrade job at current file_revision).
+    db.catalog_job_transition(&res1.id, "retry", "cancelled", "cancelled", "rescan", 0)
+        .unwrap();
+    let job2 = recognition_job(&db, f);
+    let tmdb_work = erika_catalog::tmdb::parse_work(
+        Kind::Tv,
+        220542,
+        &json!({
+            "id": 220542, "name": "药屋少女的呢喃", "first_air_date": "2023-10-22",
+            "seasons": [{"id": 2205421, "season_number": 1, "name": "第 1 季", "air_date": "2023-10-22"}]
+        }),
+    )
+    .unwrap();
+    let tmdb_season = erika_catalog::tmdb::parse_season(
+        &tmdb_work,
+        1,
+        &json!({
+            "id": 2205421, "season_number": 1, "name": "第 1 季",
+            "episodes": [{"id": 220542101, "season_number": 1, "episode_number": 1, "name": "猫猫"}]
+        }),
+    )
+    .unwrap();
+    let tmdb_ep_id = tmdb_season.episodes[0].id.clone();
+    let report2 = erika_catalog::resolve::FileResolution {
+        recognition: Some(rec),
+        recognition_error: None,
+        resolution: Ok(erika_catalog::resolve::Resolution::Bound {
+            result: erika_catalog::resolve::Resolved {
+                work: tmdb_work.clone(),
+                season: Some(tmdb_season),
+                items: vec![BindingItem {
+                    media: tmdb_ep_id.clone(),
+                    start_seconds: None,
+                    end_seconds: None,
+                }],
+                recognition: None,
+                evidence: "confirmed TMDB".into(),
+            },
+        }),
+    };
+    let dm_rev = db.catalog_danmaku_revision(f).unwrap();
+    let res2 = db
+        .catalog_finish_resolution(&job2.id, dm_rev, &report2)
+        .unwrap();
+    assert_eq!(res2.state, "bound");
+    // Upgraded cleanly to canonical TMDB!
+    let seen2 = db.seen(src);
+    assert!(seen2[0].matched);
+    assert!(!seen2[0].fallback);
+    let binding2 = db.catalog_binding(f).unwrap().unwrap();
+    assert_eq!(binding2.items[0].media, tmdb_ep_id);
+    // Watched state, manual danmaku (with re-pointed media), and playback survived!
+    assert!(db.catalog_watched(&tmdb_ep_id).unwrap().unwrap().watched);
+    let dm2 = db.catalog_danmaku(f).unwrap().unwrap();
+    assert!(dm2.manual);
+    assert_eq!(dm2.user_shift_seconds, 3.5);
+    assert_eq!(dm2.media, Some(tmdb_ep_id.clone()));
+    // Playback interval revision was migrated, so continuing playback succeeds.
+    let mut played2 = erika_catalog::playback::Intervals::default();
+    played2.add(120.0, 240.0).unwrap();
+    db.catalog_record_playback(f, binding2.revision, &played2, 1400.0, false)
+        .unwrap();
+    // Orphaned fallback nodes were pruned completely.
+    assert!(db.catalog_node(&fb_ep_id).unwrap().is_none());
+    assert!(db.catalog_node(&fb_root_id).unwrap().is_none());
+    let shelf2 = db.catalog_shelf(Some(src)).unwrap();
+    assert_eq!(shelf2.len(), 1);
+    assert_eq!(shelf2[0].node.id, tmdb_work.node.id);
+    assert!(!shelf2[0].node.is_fallback());
 }

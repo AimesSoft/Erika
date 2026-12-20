@@ -327,6 +327,7 @@ fn movie_versions_have_no_episode_number_and_preserve_danmaku_and_resume() {
             shift_seconds: 0.,
             user_shift_seconds: 2.,
             revision: 0,
+            display: None,
         })
         .unwrap();
     e.db.save_progress(f, 45., 100.);

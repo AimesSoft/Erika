@@ -1,7 +1,10 @@
 //! Evidence-based resolution. File recognition is supplied by the dandanplay
 //! adapter first; only its unresolved result proceeds to filename/TMDB search.
 use crate::names::NameHints;
-use crate::{BindingItem, Client, Kind, MediaId, MediaNode, Provider, ProviderRef, Result, tmdb};
+use crate::{
+    BindingItem, Client, DanmakuDisplay, Kind, MediaId, MediaNode, Provider, ProviderRef, Result,
+    artwork::Artwork, tmdb,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -17,6 +20,12 @@ pub struct Recognition {
     pub provider_season_id: Option<String>,
     #[serde(default)]
     pub episode_label: Option<String>,
+    #[serde(default)]
+    pub episode_title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
     pub special_label: Option<String>,
     pub shift_seconds: f64,
     pub bangumi_subject: Option<ProviderRef>,
@@ -28,6 +37,211 @@ pub struct Recognition {
     pub premiere_date: Option<String>,
     #[serde(default)]
     pub kind: Option<Kind>,
+}
+
+/// Fallback library nodes synthesized from a verified dandanplay recognition
+/// when TMDB is unreachable or cannot uniquely resolve the show yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FallbackResolved {
+    pub root: MediaNode,
+    pub nodes: Vec<MediaNode>,
+    pub items: Vec<BindingItem>,
+    pub evidence: String,
+}
+
+pub fn danmaku_display(recognition: &Recognition) -> Option<DanmakuDisplay> {
+    let anime_title = recognition
+        .titles
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())?
+        .to_owned();
+    let episode_title = recognition
+        .episode_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let episode_label = recognition
+        .episode_label
+        .as_deref()
+        .or(recognition.special_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(DanmakuDisplay {
+        anime_title,
+        episode_title,
+        season_number: recognition.season_number,
+        episode_number: recognition.episode_number,
+        episode_label,
+    })
+}
+
+/// Build deterministic fallback library nodes (`Provider::Dandanplay`) from a
+/// verified dandanplay recognition. Never invents episode numbers for unnumbered
+/// specials or incomplete recognitions.
+pub fn fallback_from_recognition(recognition: &Recognition) -> Option<FallbackResolved> {
+    let work_provider = recognition
+        .work
+        .as_ref()
+        .filter(|r| r.provider == Provider::Dandanplay && !r.id.trim().is_empty())?;
+    let ep_provider = recognition
+        .episode
+        .as_ref()
+        .filter(|r| r.provider == Provider::Dandanplay && !r.id.trim().is_empty())?;
+    let title = recognition
+        .titles
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())?
+        .to_owned();
+    let original_title = recognition
+        .titles
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty() && *s != title.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let overview = recognition
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let date = recognition
+        .premiere_date
+        .clone()
+        .or_else(|| recognition.year.map(|y| format!("{y:04}-01-01")))
+        .unwrap_or_default();
+
+    if recognition.kind == Some(Kind::Movie) {
+        let work_ref = ProviderRef::dandanplay(Kind::Movie, work_provider.id.trim()).ok()?;
+        let work_id = MediaId::for_ref(&work_ref);
+        let root = MediaNode {
+            id: work_id.clone(),
+            kind: Kind::Movie,
+            parent: None,
+            root: work_id.clone(),
+            season_number: None,
+            episode_number: None,
+            original_label: String::new(),
+            title,
+            original_title,
+            overview,
+            date,
+            original_language: String::new(),
+            runtime_minutes: None,
+            reference: Some(work_ref),
+            artwork: Artwork::default(),
+            revision: 0,
+        };
+        root.validate().ok()?;
+        return Some(FallbackResolved {
+            nodes: vec![root.clone()],
+            items: vec![BindingItem {
+                media: work_id,
+                start_seconds: None,
+                end_seconds: None,
+            }],
+            root,
+            evidence: "弹弹play识别兜底入库（待TMDB升级）".into(),
+        });
+    }
+
+    if recognition.special_label.is_some() {
+        return None;
+    }
+    let episode_number = recognition.episode_number.filter(|&n| n > 0)?;
+    let season_number = recognition.season_number.unwrap_or(1);
+    let work_ref = ProviderRef::dandanplay(Kind::Tv, work_provider.id.trim()).ok()?;
+    let season_ref = ProviderRef::dandanplay(
+        Kind::Season,
+        format!("{}:s{season_number}", work_provider.id.trim()),
+    )
+    .ok()?;
+    let episode_ref = ProviderRef::dandanplay(Kind::Episode, ep_provider.id.trim()).ok()?;
+    let work_id = MediaId::for_ref(&work_ref);
+    let season_id = MediaId::for_ref(&season_ref);
+    let episode_id = MediaId::for_ref(&episode_ref);
+    let root = MediaNode {
+        id: work_id.clone(),
+        kind: Kind::Tv,
+        parent: None,
+        root: work_id.clone(),
+        season_number: None,
+        episode_number: None,
+        original_label: String::new(),
+        title,
+        original_title,
+        overview,
+        date: date.clone(),
+        original_language: String::new(),
+        runtime_minutes: None,
+        reference: Some(work_ref),
+        artwork: Artwork::default(),
+        revision: 0,
+    };
+    let season = MediaNode {
+        id: season_id.clone(),
+        kind: Kind::Season,
+        parent: Some(work_id.clone()),
+        root: work_id.clone(),
+        season_number: Some(season_number),
+        episode_number: None,
+        original_label: String::new(),
+        title: if season_number == 0 {
+            "特别篇".into()
+        } else {
+            format!("第 {season_number} 季")
+        },
+        original_title: String::new(),
+        overview: String::new(),
+        date,
+        original_language: String::new(),
+        runtime_minutes: None,
+        reference: Some(season_ref),
+        artwork: Artwork::default(),
+        revision: 0,
+    };
+    let ep_title = recognition
+        .episode_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("第 {episode_number} 集"));
+    let episode = MediaNode {
+        id: episode_id.clone(),
+        kind: Kind::Episode,
+        parent: Some(season_id),
+        root: work_id,
+        season_number: Some(season_number),
+        episode_number: Some(episode_number),
+        original_label: recognition.episode_label.clone().unwrap_or_default(),
+        title: ep_title,
+        original_title: String::new(),
+        overview: String::new(),
+        date: String::new(),
+        original_language: String::new(),
+        runtime_minutes: None,
+        reference: Some(episode_ref),
+        artwork: Artwork::default(),
+        revision: 0,
+    };
+    root.validate().ok()?;
+    season.validate().ok()?;
+    episode.validate().ok()?;
+    Some(FallbackResolved {
+        nodes: vec![root.clone(), season, episode],
+        items: vec![BindingItem {
+            media: episode_id,
+            start_seconds: None,
+            end_seconds: None,
+        }],
+        root,
+        evidence: "弹弹play识别兜底入库（待TMDB升级）".into(),
+    })
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Resolved {
@@ -160,12 +374,32 @@ pub async fn search_work(
     let mut pages = Vec::new();
     let mut last_error = None;
     for title in queries.into_iter().take(4) {
+        let mut title_pages = Vec::new();
+        let mut title_error = None;
         for kind in &kinds {
             match client.search(*kind, title, hints.year, 1).await {
-                Ok(page) => pages.push(page),
-                Err(error) => last_error = Some(error),
+                Ok(page) => title_pages.push(page),
+                Err(error) => {
+                    title_error = Some(error.clone());
+                    last_error = Some(error);
+                }
             }
         }
+        let title_complete = title_error.is_none()
+            && !title_pages.is_empty()
+            && title_pages
+                .iter()
+                .all(|p| p.page == 1 && p.total_pages <= 1);
+        if title_complete {
+            let mut probe = combine_search(hints, title_pages.clone(), true);
+            if probe.accepted.is_none() {
+                probe.accepted = continuing(client, hints, &probe.candidates).await?;
+            }
+            if probe.accepted.is_some() {
+                return Ok(probe);
+            }
+        }
+        pages.extend(title_pages);
     }
     if pages.is_empty()
         && let Some(error) = last_error
@@ -224,7 +458,17 @@ async fn continuing(
             let Some(reference) = &node.reference else {
                 continue;
             };
-            let work = client.work(reference).await?;
+            let mut work = client.work(reference).await?;
+            if !work.airs_in(year) {
+                let regular_count = work
+                    .seasons
+                    .iter()
+                    .filter(|s| s.season_number.is_some_and(|n| n > 0))
+                    .count();
+                if regular_count <= 1 {
+                    work = client.with_episode_groups(work).await;
+                }
+            }
             if work.airs_in(year) {
                 found.push(reference.clone());
             }
@@ -415,6 +659,11 @@ pub async fn locate(
         .as_ref()
         .and_then(|r| r.premiere_date.as_deref())
         .and_then(parse_days);
+    let abs_gt_recognized = hints.season.is_none()
+        && hints.episodes.len() == 1
+        && hints.absolute.zip(recognition.as_ref().and_then(|r| r.episode_number)).is_some_and(
+            |(abs, ep)| abs > ep,
+        );
     let needs_group_split = {
         let regular: Vec<_> = work
             .seasons
@@ -423,6 +672,7 @@ pub async fn locate(
             .collect();
         regular.len() <= 1
             && (season_number.is_some_and(|n| n > 1)
+                || abs_gt_recognized
                 || (!regular.is_empty()
                     && premiere_days
                         .zip(parse_days(&regular[0].date))
@@ -451,21 +701,69 @@ pub async fn locate(
             }
         } else if let Some(premiere) = premiere {
             let matching: Vec<_> = regular
-                .into_iter()
+                .iter()
                 .filter(|s| {
-                    parse_days(&s.date).is_some_and(|season| (season - premiere).abs() <= 60)
+                    parse_days(&s.date).is_some_and(|season| (season - premiere).abs() <= 75)
                 })
                 .collect();
             if matching.len() == 1 {
                 season_number = matching[0].season_number;
             }
         }
+        // When filename carries a fansub absolute episode number (`- 57`) and
+        // recognition carries a smaller season-relative episode number (`9`),
+        // align against cumulative prior season episode counts if unique.
+        if season_number.is_none()
+            && hints.season.is_none()
+            && hints.episodes.len() == 1
+            && let (Some(abs), Some(rec_ep)) = (
+                hints.absolute,
+                recognition.as_ref().and_then(|r| r.episode_number),
+            )
+            && abs > rec_ep
+        {
+            let mut matched_seasons = Vec::new();
+            for s in &regular {
+                let Some(sno) = s.season_number.filter(|&n| n > 1) else {
+                    continue;
+                };
+                if let Some(prior) = prior_regular_episodes(client, &work, sno).await
+                    && prior.checked_add(rec_ep) == Some(abs)
+                {
+                    matched_seasons.push(sno);
+                }
+            }
+            if matched_seasons.len() == 1 {
+                season_number = Some(matched_seasons[0]);
+            }
+        }
     }
     let mut numbers = hints.episodes.clone();
+    let mut absolute_converted = false;
+    if let Some(s) = season_number.filter(|&n| n > 1)
+        && hints.season.is_none()
+        && numbers.len() == 1
+        && hints.absolute == Some(numbers[0])
+    {
+        let abs = numbers[0];
+        if let Some(prior) = prior_regular_episodes(client, &work, s).await
+            && abs > prior
+        {
+            let relative = abs - prior;
+            let rec_ep = recognition.as_ref().and_then(|r| r.episode_number);
+            if rec_ep == Some(relative) || rec_ep.is_none() {
+                numbers = vec![relative];
+                absolute_converted = true;
+            }
+        }
+    }
     if let Some(recognized) = &recognition {
         if numbers.is_empty() && !special {
             numbers.extend(recognized.episode_number);
-        } else if numbers.len() == 1 && recognized.episode_number.is_some_and(|n| numbers[0] != n) {
+        } else if numbers.len() == 1
+            && !absolute_converted
+            && recognized.episode_number.is_some_and(|n| numbers[0] != n)
+        {
             return Ok(Resolution::Pending {
                 candidates: vec![work.node],
                 recognition,
@@ -519,6 +817,48 @@ pub async fn locate(
             evidence: evidence.into(),
         },
     })
+}
+
+/// Sum episode counts for all regular seasons strictly preceding `season_number`.
+/// Returns `None` if any prior regular season count is unknown or zero.
+async fn prior_regular_episodes(
+    client: &Client,
+    work: &tmdb::Work,
+    season_number: u32,
+) -> Option<u32> {
+    if season_number <= 1 {
+        return Some(0);
+    }
+    let prior_seasons: Vec<u32> = work
+        .seasons
+        .iter()
+        .filter_map(|s| s.season_number)
+        .filter(|&n| n >= 1 && n < season_number)
+        .collect();
+    if prior_seasons.is_empty() {
+        return None;
+    }
+    let mut total: u32 = 0;
+    for prev in prior_seasons {
+        let count = if let Some(&c) = work.season_episode_counts.get(&prev).filter(|&&c| c > 0) {
+            c
+        } else if let Some(split) = work
+            .split_seasons
+            .iter()
+            .find(|s| s.node.season_number == Some(prev) && !s.episodes.is_empty())
+        {
+            u32::try_from(split.episodes.len()).ok()?
+        } else {
+            let loaded = client.season(work, prev).await.ok()?;
+            let c = u32::try_from(loaded.episodes.len()).ok()?;
+            if c == 0 {
+                return None;
+            }
+            c
+        };
+        total = total.checked_add(count)?;
+    }
+    (total > 0).then_some(total)
 }
 
 pub fn parse_ymd(text: &str) -> Option<(u16, u8, u8)> {
@@ -717,5 +1057,124 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(result, Resolution::Pending { .. }));
+    }
+
+    #[test]
+    fn absolute_episode_aligns_with_season_relative_recognition_using_prior_season_counts() {
+        let client = Client::new("http://127.0.0.1:1/", "zh-CN").unwrap();
+        let mut work = tmdb::parse_work(
+            Kind::Tv,
+            220542,
+            &json!({
+                "id":220542,"name":"药屋少女的呢喃","first_air_date":"2023-10-22",
+                "seasons":[{"id":1,"season_number":1,"name":"第 1 季","air_date":"2023-10-22","episode_count":72}]
+            }),
+        )
+        .unwrap();
+        let make_eps = |season_offset: u64, count: u64, first_date: &str| -> Vec<serde_json::Value> {
+            (1..=count)
+                .map(|i| {
+                    json!({
+                        "id": season_offset * 1000 + i,
+                        "name": format!("第 {i} 话"),
+                        "air_date": if i == 1 { first_date } else { "" },
+                        "season_number": 1,
+                        "episode_number": (season_offset - 1) * 24 + i
+                    })
+                })
+                .collect()
+        };
+        let group = json!({
+            "id": "660000000000000000000001",
+            "type": 6,
+            "groups": [
+                {"id": "660000000000000000000011", "name": "第 1 季", "order": 1, "episodes": make_eps(1, 24, "2023-10-22")},
+                {"id": "660000000000000000000012", "name": "第 2 季", "order": 2, "episodes": make_eps(2, 24, "2025-01-10")},
+                {"id": "660000000000000000000013", "name": "第 3 季", "order": 3, "episodes": make_eps(3, 24, "2026-10-02")}
+            ]
+        });
+        assert!(work.apply_episode_group(&group).unwrap());
+        let recognition = Recognition {
+            episode_number: Some(9),
+            year: Some(2026),
+            premiere_date: Some("2026-10-02".into()),
+            ..Default::default()
+        };
+        let hints = crate::names::parse(
+            "[Nekomoe kissaten&LoliHouse] Kusuriya no Hitorigoto - 57 [WebRip 1080p].mkv",
+        );
+        let result = futures_lite::future::block_on(locate(
+            &client,
+            work,
+            &hints,
+            Some(recognition),
+            "test",
+        ))
+        .unwrap();
+        let Resolution::Bound { result } = result else {
+            panic!("expected absolute episode 57 to align to S03E09, got {result:?}");
+        };
+        let season = result.season.expect("season bound");
+        assert_eq!(season.node.season_number, Some(3));
+        let bound_ep = season
+            .episodes
+            .iter()
+            .find(|e| e.id == result.items[0].media)
+            .expect("bound episode present");
+        assert_eq!(bound_ep.season_number, Some(3));
+        assert_eq!(bound_ep.episode_number, Some(9));
+    }
+
+    #[test]
+    fn fallback_from_recognition_builds_deterministic_tv_and_movie_nodes_without_inventing_specials()
+    {
+        let rec = Recognition {
+            work: Some(ProviderRef {
+                provider: Provider::Dandanplay,
+                scope: String::new(),
+                kind: Kind::Subject,
+                id: "19444".into(),
+            }),
+            episode: Some(ProviderRef {
+                provider: Provider::Dandanplay,
+                scope: String::new(),
+                kind: Kind::Episode,
+                id: "194440009".into(),
+            }),
+            titles: vec!["药屋少女的呢喃 续篇".into()],
+            episode_number: Some(9),
+            episode_title: Some("第九话".into()),
+            premiere_date: Some("2026-10-02".into()),
+            kind: Some(Kind::Tv),
+            ..Default::default()
+        };
+        let fb = fallback_from_recognition(&rec).expect("tv fallback built");
+        assert_eq!(fb.nodes.len(), 3);
+        assert!(fb.root.is_fallback());
+        assert_eq!(fb.root.title, "药屋少女的呢喃 续篇");
+        assert_eq!(fb.nodes[2].episode_number, Some(9));
+        assert_eq!(fb.nodes[2].title, "第九话");
+        assert_eq!(
+            fb.root.id,
+            fallback_from_recognition(&rec).unwrap().root.id,
+            "deterministic across episodes"
+        );
+
+        let special = Recognition {
+            special_label: Some("SP1".into()),
+            episode_number: None,
+            ..rec.clone()
+        };
+        assert!(fallback_from_recognition(&special).is_none());
+
+        let movie_rec = Recognition {
+            kind: Some(Kind::Movie),
+            episode_number: None,
+            ..rec
+        };
+        let mfb = fallback_from_recognition(&movie_rec).expect("movie fallback built");
+        assert_eq!(mfb.nodes.len(), 1);
+        assert_eq!(mfb.root.kind, Kind::Movie);
+        assert_eq!(mfb.items[0].media, mfb.root.id);
     }
 }

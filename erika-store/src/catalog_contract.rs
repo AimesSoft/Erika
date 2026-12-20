@@ -7,7 +7,7 @@ macro_rules! contract {
         fn movie(id:u64)->MediaNode { tmdb::parse_work(Kind::Movie,id,&json!({"id":id,"title":format!("Movie {id}")})).unwrap().node }
         fn file(db:&Db,name:&str)->i64 {db.opened(&format!("https://example.invalid/{name}.mkv"),Some(&crate::Fingerprint {md5:name.repeat(32),size:100})).unwrap()}
         fn binding(file:i64,n:&MediaNode,revision:u64,decision:Decision)->FileBinding {FileBinding {file,items:vec![BindingItem {media:n.id.clone(),start_seconds:None,end_seconds:None}],decision,revision,evidence:"test".into()}}
-        fn dm(file:i64)->DanmakuBinding {DanmakuBinding {file,reference:ProviderRef {provider:Provider::Dandanplay,scope:String::new(),kind:Kind::Episode,id:"opaque-episode".into()},media:None,manual:true,fingerprint_verified:false,shift_seconds:5.,user_shift_seconds:-1.,revision:0}}
+        fn dm(file:i64)->DanmakuBinding {DanmakuBinding {file,reference:ProviderRef {provider:Provider::Dandanplay,scope:String::new(),kind:Kind::Episode,id:"opaque-episode".into()},media:None,manual:true,fingerprint_verified:false,shift_seconds:5.,user_shift_seconds:-1.,revision:0,display:None}}
         #[test]
         fn file_identity_and_resume_are_shared_between_addresses() {
             let db=Db::in_memory();let a=file(&db,"a");

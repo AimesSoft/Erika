@@ -109,6 +109,16 @@ impl ProviderRef {
         value.validate()?;
         Ok(value)
     }
+    pub fn dandanplay(kind: Kind, id: impl Into<String>) -> Result<Self> {
+        let value = Self {
+            provider: Provider::Dandanplay,
+            scope: String::new(),
+            kind,
+            id: id.into(),
+        };
+        value.validate()?;
+        Ok(value)
+    }
     /// TMDB episode-group season node (`24`-character lowercase hex ObjectId).
     pub fn tmdb_group_season(id: &str) -> Result<Self> {
         let normalized = id.trim().to_ascii_lowercase();
@@ -237,6 +247,14 @@ impl MediaNode {
         Ok(())
     }
 
+    /// Whether this node was created from a non-TMDB fallback recognition
+    /// (e.g. dandanplay) and should be upgraded once TMDB metadata resolves.
+    pub fn is_fallback(&self) -> bool {
+        self.reference
+            .as_ref()
+            .is_some_and(|r| r.provider != Provider::Tmdb)
+    }
+
     pub fn validate(&self) -> Result<()> {
         MediaId::parse(&self.id.0)?;
         MediaId::parse(&self.root.0)?;
@@ -277,11 +295,13 @@ impl MediaNode {
             Kind::Tv | Kind::Movie | Kind::Season | Kind::Episode
         ) && self.reference.is_none()
         {
-            return Err(Error::invalid("规范媒体缺少 TMDB 身份"));
+            return Err(Error::invalid("规范媒体缺少身份标识"));
         }
         if let Some(reference) = &self.reference {
             reference.validate()?;
-            if reference.provider != Provider::Tmdb || reference.kind != self.kind {
+            if !matches!(reference.provider, Provider::Tmdb | Provider::Dandanplay)
+                || reference.kind != self.kind
+            {
                 return Err(Error::invalid("规范引用的提供方或类型不正确"));
             }
         }
@@ -416,6 +436,18 @@ impl FileBinding {
         })
     }
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DanmakuDisplay {
+    pub anime_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_label: Option<String>,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DanmakuBinding {
     pub file: i64,
@@ -426,6 +458,8 @@ pub struct DanmakuBinding {
     pub shift_seconds: f64,
     pub user_shift_seconds: f64,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<DanmakuDisplay>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

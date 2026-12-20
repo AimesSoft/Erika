@@ -150,6 +150,7 @@ fn current_backup_carries_media_without_aliases_or_device_row_ids() {
         shift_seconds: 4.0,
         user_shift_seconds: -2.0,
         revision: 0,
+        display: None,
     })
     .unwrap();
     watched(&a.db, &original.id, false, true, 17);

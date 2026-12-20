@@ -278,7 +278,6 @@ mod tests {
         e.match_details = Some(details());
         e.state.matching.open = true;
         e.capture_match_revisions().unwrap();
-        let subtitle = e.state.subtitle.clone();
         e.confirm_episode(danmaku_key(420002)).unwrap();
         assert!(e.db.file_episode(file).is_none());
         assert!(e.db.catalog_binding(file).unwrap().is_none());
@@ -287,7 +286,14 @@ mod tests {
             "420002"
         );
         assert_eq!(e.episode_playing, Some(420002));
-        assert_eq!(e.state.subtitle, subtitle);
+        assert_eq!(e.state.title, details().anime_title);
+        assert_eq!(
+            e.state.subtitle,
+            PlayingNote::Media {
+                label: "第 2 集 · 第二集".into(),
+            }
+        );
+        assert_eq!(e.state.player.episode, 2);
         assert!(!e.state.matching.open);
     }
 }
@@ -585,8 +591,18 @@ impl ErikaEngine {
             self.db.catalog_danmaku_revision(file)?,
         );
         let binding = self.db.catalog_binding(file)?;
-        let decided = binding.is_some();
-        self.read_playing_content(clock, binding)?;
+        let decided = binding.as_ref().is_some_and(|b| {
+            b.decision != erika_catalog::Decision::Auto
+                || (!b.items.is_empty()
+                    && b.items.iter().all(|item| {
+                        self.db
+                            .catalog_node(&item.media)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|n| !n.is_fallback())
+                    }))
+        });
+        let mut fetch_id = None;
         if let Some(danmaku) = self.db.catalog_danmaku(file)? {
             let changed = self
                 .danmaku_binding
@@ -599,12 +615,16 @@ impl ErikaEngine {
                     && track_changed
                     && let Some(id) = self.episode_playing
                 {
-                    self.fetch_online_danmaku(id);
+                    fetch_id = Some(id);
                 }
             }
         } else if self.danmaku_binding.is_some() {
             self.reset_file_danmaku();
             self.apply_danmaku();
+        }
+        self.read_playing_content(clock, binding)?;
+        if let Some(id) = fetch_id {
+            self.fetch_online_danmaku(id);
         }
         Ok(decided)
     }
@@ -1195,6 +1215,17 @@ impl ErikaEngine {
             id: id.unsigned_abs().to_string(),
         };
         let same = current.as_ref().is_some_and(|b| b.reference == reference);
+        let display = (!details.anime_title.trim().is_empty()).then(|| {
+            let ep_label = info.episode_number.trim();
+            let ep_title = info.episode_title.trim();
+            erika_catalog::DanmakuDisplay {
+                anime_title: details.anime_title.trim().to_owned(),
+                episode_title: (!ep_title.is_empty()).then(|| ep_title.to_owned()),
+                season_number: None,
+                episode_number: ep_label.parse::<u32>().ok().filter(|&n| n > 0),
+                episode_label: (!ep_label.is_empty()).then(|| ep_label.to_owned()),
+            }
+        });
         let binding = erika_catalog::DanmakuBinding {
             file,
             reference,
@@ -1207,6 +1238,7 @@ impl ErikaEngine {
                 .map_or(0.0, |b| b.shift_seconds),
             user_shift_seconds: current.as_ref().map_or(0.0, |b| b.user_shift_seconds),
             revision,
+            display,
         };
         self.db
             .catalog_apply(&[], &[], &[], &[binding])

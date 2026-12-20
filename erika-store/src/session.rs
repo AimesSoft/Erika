@@ -628,6 +628,15 @@ impl Db {
                 .filter(|a| a.source == source)
                 .map(|a| {
                     let binding = a.file.and_then(|f| s.catalog.bindings.get(&f));
+                    let fallback = binding.is_some_and(|b| {
+                        b.decision == erika_catalog::Decision::Auto
+                            && b.items.iter().any(|item| {
+                                s.catalog
+                                    .nodes
+                                    .get(&item.media)
+                                    .is_some_and(erika_catalog::MediaNode::is_fallback)
+                            })
+                    });
                     Seen {
                         url: a.url.clone(),
                         size: a.size,
@@ -636,6 +645,7 @@ impl Db {
                         matched: binding.is_some_and(|b| !b.items.is_empty()),
                         decided: binding
                             .is_some_and(|b| b.decision != erika_catalog::Decision::Auto),
+                        fallback,
                     }
                 })
                 .collect()

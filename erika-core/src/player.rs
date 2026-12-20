@@ -453,17 +453,30 @@ impl ErikaEngine {
     }
 
     fn preload_title(&self, file: erika_store::FileId, fallback: &str) -> String {
-        let bound = self
-            .db
-            .catalog_binding(file)
-            .ok()
-            .flatten()
+        let binding = self.db.catalog_binding(file).ok().flatten();
+        if binding
+            .as_ref()
+            .is_some_and(|b| b.decision == erika_catalog::Decision::Blocked)
+        {
+            return fallback.to_string();
+        }
+        let bound = binding
             .and_then(|binding| binding.items.first().cloned())
             .and_then(|item| self.db.catalog_node(&item.media).ok().flatten())
             .and_then(|node| self.db.catalog_node(&node.root).ok().flatten())
             .map(|root| root.title)
             .filter(|title| !title.trim().is_empty());
-        bound.unwrap_or_else(|| fallback.to_string())
+        bound
+            .or_else(|| {
+                self.db
+                    .catalog_danmaku(file)
+                    .ok()
+                    .flatten()
+                    .and_then(|d| d.display)
+                    .map(|d| d.anime_title)
+                    .filter(|title| !title.trim().is_empty())
+            })
+            .unwrap_or_else(|| fallback.to_string())
     }
 
     fn can_preload_online_danmaku(
@@ -3560,6 +3573,7 @@ pub(crate) mod tests {
             shift_seconds: 0.,
             user_shift_seconds: 0.,
             revision: 0,
+            display: None,
         };
         dm = e.db.catalog_set_danmaku(&dm).unwrap();
         e.show_catalog(file).unwrap();
@@ -3864,6 +3878,7 @@ pub(crate) mod tests {
             shift_seconds: 0.0,
             user_shift_seconds: 0.0,
             revision: 0,
+            display: None,
         };
         e.db.catalog_apply(&[work, season, ep], &[], &[binding], &[danmaku])
             .unwrap();
@@ -3943,6 +3958,7 @@ pub(crate) mod tests {
             shift_seconds: 0.0,
             user_shift_seconds: 0.0,
             revision: 0,
+            display: None,
         };
         e.db.catalog_apply(&[], &[], &[], &[danmaku]).unwrap();
 

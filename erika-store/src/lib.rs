@@ -202,6 +202,9 @@ pub struct Seen {
     pub fingerprint: Option<Fingerprint>,
     pub matched: bool,
     pub decided: bool,
+    /// True when the file currently holds an automatic non-TMDB fallback
+    /// binding (e.g. dandanplay) that should still upgrade once TMDB resolves.
+    pub fallback: bool,
 }
 
 /// A video in a source and what it was matched to, for browsing the source.

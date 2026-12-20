@@ -22,6 +22,11 @@ pub struct Work {
     /// anime whose primary `seasons` list merges multiple seasons into Season 1.
     #[serde(default)]
     pub split_seasons: Vec<Season>,
+    /// Regular season episode counts (`season_number > 0 -> episode_count`)
+    /// from TMDB work metadata or applied `episode_groups`, used to align
+    /// fansub absolute episode numbering with season-relative episode numbers.
+    #[serde(default)]
+    pub season_episode_counts: std::collections::BTreeMap<u32, u32>,
 }
 impl Work {
     pub fn airs_in(&self, year: u16) -> bool {
@@ -243,6 +248,7 @@ pub fn parse_work(kind: Kind, expected: u64, body: &Value) -> Result<Work> {
     let reference = ProviderRef::tmdb(kind, expected)?;
     let work = node(body, reference, None, None, None, None)?;
     let mut seasons = Vec::new();
+    let mut season_episode_counts = std::collections::BTreeMap::new();
     if kind == Kind::Tv {
         let rows = body["seasons"]
             .as_array()
@@ -252,6 +258,14 @@ pub fn parse_work(kind: Kind, expected: u64, body: &Value) -> Result<Work> {
             let number = number(row, "season_number")?;
             if !positions.insert(number) {
                 return Err(Error::invalid("TMDB季位置重复"));
+            }
+            if number > 0
+                && let Some(count) = row["episode_count"]
+                    .as_u64()
+                    .and_then(|c| u32::try_from(c).ok())
+                    .filter(|&c| c > 0)
+            {
+                season_episode_counts.insert(number, count);
             }
             let reference = ProviderRef::tmdb(Kind::Season, id(row)?)?;
             let mut row = row.clone();
@@ -291,6 +305,7 @@ pub fn parse_work(kind: Kind, expected: u64, body: &Value) -> Result<Work> {
         active_dates,
         original_overview: String::new(),
         split_seasons: Vec::new(),
+        season_episode_counts,
     })
 }
 
@@ -490,6 +505,15 @@ impl Work {
         }
         new_seasons.sort_by_key(|s| s.season_number);
         split_seasons.sort_by_key(|s| s.node.season_number);
+        self.season_episode_counts.clear();
+        for season in &split_seasons {
+            if let Some(number) = season.node.season_number.filter(|&n| n > 0)
+                && !season.episodes.is_empty()
+            {
+                self.season_episode_counts
+                    .insert(number, season.episodes.len() as u32);
+            }
+        }
         self.seasons = new_seasons;
         self.split_seasons = split_seasons;
         Ok(true)

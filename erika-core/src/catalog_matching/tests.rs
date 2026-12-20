@@ -64,6 +64,7 @@ fn danmaku(e: &ErikaEngine, shift: f64, user_shift: f64) -> DanmakuBinding {
         shift_seconds: shift,
         user_shift_seconds: user_shift,
         revision: 0,
+        display: None,
     }
 }
 
