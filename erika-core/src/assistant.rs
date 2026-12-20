@@ -499,6 +499,7 @@ mod active {
             Action::RememberSkill { skill } => {
                 format!("保存可复用技巧「{}」", skill.when_to_use)
             }
+            Action::ForgetSkill { id } => format!("移除可复用技巧「{id}」"),
             Action::Plugin { id, operation, .. } => {
                 let verb = match operation.as_str() {
                     "install" => "安装",
@@ -1201,7 +1202,9 @@ mod active {
                     self.line(ChatRole::Status, "插件清单已更新", "");
                 }
                 // Learning is private bookkeeping, not part of the saved conversation.
-                Event::SkillRemembered { .. } | Event::SkillLearningSkipped { .. } => {}
+                Event::SkillRemembered { .. }
+                | Event::SkillForgotten { .. }
+                | Event::SkillLearningSkipped { .. } => {}
                 Event::Completed { text } => {
                     if self.chat.test.is_some() {
                         self.state.chat.notice = text;

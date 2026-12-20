@@ -7,15 +7,50 @@
 
 use crate::auth;
 use crate::{Error, Result};
+use std::sync::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
 const SITE: &str = "https://bgm.tv";
 
 static SESSION: auth::Registry = auth::Registry::new();
+static USER_AGENT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Stable User-Agent for `bgm.tv` website sessions.
+///
+/// Bangumi binds `chii_auth` session cookies to the login `User-Agent`, so
+/// omitting the package version keeps saved logins valid across app upgrades.
+pub fn user_agent() -> String {
+    format!(
+        "AimesSoft/Erika ({}) (https://github.com/AimesSoft/Erika)",
+        std::env::consts::OS
+    )
+}
+
+pub fn set_user_agent(ua: Option<String>) {
+    let cleaned = ua
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    *USER_AGENT.lock().unwrap_or_else(|e| e.into_inner()) = cleaned;
+}
+
+pub fn session_user_agent() -> String {
+    USER_AGENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(user_agent)
+}
+
 pub fn set_session(cookies: Option<String>) {
+    if cookies.is_none() {
+        set_user_agent(None);
+    }
     SESSION.set(None, cookies);
 }
 pub fn set_account(user: &str, cookies: Option<String>) {
+    if cookies.is_none() {
+        set_user_agent(None);
+    }
     let user = user.trim();
     SESSION.set(
         user.parse::<u64>()
@@ -339,7 +374,7 @@ mod http {
             .http_status_as_error(false)
             .https_only(true)
             .max_redirects(0)
-            .user_agent(crate::bangumi::user_agent())
+            .user_agent(session_user_agent())
             .build()
             .into();
         agent
@@ -744,5 +779,27 @@ mod tests {
         assert!(save(393010, &Collection::default()).is_err());
         assert!(mark(393010, &Collection::default(), &[], true).is_ok());
         assert_eq!(Interest::from_key("on_hold"), Some(Interest::OnHold));
+    }
+
+    #[test]
+    fn website_user_agent_is_version_independent_and_respects_saved_override() {
+        let default_ua = user_agent();
+        assert!(
+            !default_ua.contains(env!("CARGO_PKG_VERSION")),
+            "bgm.tv session UA must not include package version: {default_ua}"
+        );
+        assert!(
+            default_ua.starts_with("AimesSoft/Erika ("),
+            "unexpected website UA format: {default_ua}"
+        );
+
+        set_user_agent(None);
+        assert_eq!(session_user_agent(), default_ua);
+
+        set_user_agent(Some("  AimesSoft/Erika/0.2.2 (macos)  ".into()));
+        assert_eq!(session_user_agent(), "AimesSoft/Erika/0.2.2 (macos)");
+
+        set_session(None);
+        assert_eq!(session_user_agent(), default_ua);
     }
 }

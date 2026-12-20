@@ -23,7 +23,10 @@ fn request_error(stage: &str, error: ureq::Error) -> String {
     format!("Bangumi {stage}失败：{reason}，请重试")
 }
 
-pub struct Session(ureq::Agent);
+pub struct Session {
+    agent: ureq::Agent,
+    user_agent: String,
+}
 
 pub struct User {
     pub id: String,
@@ -48,20 +51,24 @@ fn selector(value: &str) -> Selector {
     Selector::parse(value).expect("constant Bangumi selector")
 }
 
-fn agent() -> ureq::Agent {
+fn site_agent(user_agent: &str) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
         .https_only(true)
         // Follow GET redirects ourselves; never replay a password to a redirect.
         .max_redirects(0)
-        .user_agent(format!(
-            "AimesSoft/Erika/{} ({}) (https://github.com/AimesSoft/Erika)",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS
-        ))
+        .user_agent(user_agent)
         .build()
         .into()
+}
+
+fn public_agent() -> ureq::Agent {
+    site_agent(&format!(
+        "AimesSoft/Erika/{} ({}) (https://github.com/AimesSoft/Erika)",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    ))
 }
 
 fn html(mut response: ureq::http::Response<ureq::Body>, stage: &str) -> Result<String, String> {
@@ -90,10 +97,24 @@ fn redirect(location: &str) -> Result<String, String> {
 }
 
 impl Session {
-    pub fn restore(cookies: &str) -> Result<Self, String> {
-        let session = Self(agent());
+    fn new(user_agent: String) -> Self {
+        let agent = site_agent(&user_agent);
+        Self { agent, user_agent }
+    }
+
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
+    pub fn restore(cookies: &str, user_agent: Option<&str>) -> Result<Self, String> {
+        let ua = user_agent
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(erika_dandanplay::bangumi::site::user_agent);
+        let session = Self::new(ua);
         session
-            .0
+            .agent
             .cookie_jar_lock()
             .load_json(cookies.as_bytes())
             .map_err(|_| "保存的 Bangumi 登录信息无法读取，请重新登录".to_string())?;
@@ -102,7 +123,7 @@ impl Session {
 
     pub fn save(&self) -> Result<String, String> {
         let mut bytes = Vec::new();
-        self.0
+        self.agent
             .cookie_jar_lock()
             .save_json(&mut bytes)
             .map_err(|_| "无法保存 Bangumi 登录信息".to_string())?;
@@ -120,11 +141,11 @@ impl Session {
             // A read can safely reconnect once if a proxy/server closed an
             // idle socket. Password submissions are never automatically replayed.
             let response = self
-                .0
+                .agent
                 .get(&url)
                 .call()
                 .or_else(|_| {
-                    self.0
+                    self.agent
                         .get(&url)
                         .config()
                         .max_idle_age(Duration::ZERO)
@@ -184,7 +205,7 @@ impl Session {
 }
 
 pub fn prepare(directory: PathBuf) -> Result<Challenge, String> {
-    let session = Session(agent());
+    let session = Session::new(erika_dandanplay::bangumi::site::user_agent());
     let formhash = login_form(&session.get("/login")?)?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nonce = format!(
@@ -196,7 +217,7 @@ pub fn prepare(directory: PathBuf) -> Result<Challenge, String> {
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
     let mut response = session
-        .0
+        .agent
         .get(format!("{SITE}/signup/captcha?{nonce}"))
         .header("Referer", "https://bgm.tv/login")
         .call()
@@ -233,7 +254,7 @@ impl Challenge {
     pub fn submit(&self, email: &str, password: &str, captcha: &str) -> Result<User, String> {
         let response = self
             .session
-            .0
+            .agent
             .post("https://bgm.tv/FollowTheRabbit")
             // The user may spend minutes filling the form. Keep the cookie
             // jar but establish a fresh connection for this one-time POST.
@@ -289,7 +310,7 @@ impl Challenge {
 /// requires the custom username. Use a separate agent so website cookies
 /// never accompany this public profile request.
 fn with_profile(mut user: User) -> User {
-    let response = agent()
+    let response = public_agent()
         .get(format!("https://api.bgm.tv/user/{}", user.id))
         .call();
     if let Ok(mut response) = response {
@@ -512,7 +533,7 @@ mod tests {
         std::fs::write(&image, b"test image").unwrap();
         engine.state.bangumi.captcha = Some(bern::prelude::MediaSource::file(&image));
         let challenge = Challenge {
-            session: Session(agent()),
+            session: Session::new(erika_dandanplay::bangumi::site::user_agent()),
             image: image.clone(),
             formhash: "test".into(),
         };
@@ -642,10 +663,10 @@ mod tests {
     }
     #[test]
     fn cookie_roundtrip_keeps_persistent_cookies_and_discards_expired_ones() {
-        let session = Session(agent());
+        let session = Session::new(erika_dandanplay::bangumi::site::user_agent());
         let uri = "https://bgm.tv/".parse().unwrap();
         {
-            let mut jar = session.0.cookie_jar_lock();
+            let mut jar = session.agent.cookie_jar_lock();
             for cookie in [
                 "auth=example; Path=/; Secure; HttpOnly; Max-Age=3600",
                 "gone=x; Path=/; Max-Age=0",
@@ -654,10 +675,22 @@ mod tests {
                 let _ = jar.insert(ureq::Cookie::parse(cookie, &uri).unwrap(), &uri);
             }
         }
-        let restored = Session::restore(&session.save().unwrap()).unwrap();
-        let jar = restored.0.cookie_jar_lock();
+        let saved = session.save().unwrap();
+        let restored = Session::restore(&saved, None).unwrap();
+        assert_eq!(
+            restored.user_agent(),
+            erika_dandanplay::bangumi::site::user_agent()
+        );
+        assert!(
+            !restored.user_agent().contains(env!("CARGO_PKG_VERSION")),
+            "restored default session UA must not include app version"
+        );
+        let jar = restored.agent.cookie_jar_lock();
         assert_eq!(jar.get("bgm.tv", "/", "auth").unwrap().value(), "example");
         assert!(jar.get("bgm.tv", "/", "gone").is_none());
         assert!(jar.get("bgm.tv", "/", "temporary").is_none());
+
+        let pinned = Session::restore(&saved, Some("Custom/Agent (macos)")).unwrap();
+        assert_eq!(pinned.user_agent(), "Custom/Agent (macos)");
     }
 }

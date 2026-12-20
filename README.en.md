@@ -279,7 +279,7 @@ Web comes in two modes: `web_app` compiles the Rust engine into WASM for pure st
 2. Install the matching `bern` CLI (Bern `0.7.1`):
 
 ```sh
-cargo install --locked --git https://github.com/AimesSoft/Bern --rev 5ef9abdb7bce376b9f10a67cf3ae8ab3a07dcefa bern-cli
+cargo install --locked --git https://github.com/AimesSoft/Bern --rev 3560b16f646f4e216d843454bd0849acbb43a82b bern-cli
 ```
 
 3. Clone Erika and build liberika's native dependencies once (FFmpeg, dav1d, libass, etc.):

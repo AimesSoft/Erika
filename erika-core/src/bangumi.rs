@@ -19,7 +19,10 @@ mod http {
         pub image: std::path::PathBuf,
     }
     impl Session {
-        pub fn restore(_: &str) -> Result<Self, String> {
+        pub fn user_agent(&self) -> &str {
+            ""
+        }
+        pub fn restore(_: &str, _: Option<&str>) -> Result<Self, String> {
             Err(UNAVAILABLE.into())
         }
         pub fn save(&self) -> Result<String, String> {
@@ -44,6 +47,7 @@ const USER: &str = "bangumi.user";
 const EMAIL: &str = "bangumi.email";
 const NAME: &str = "bangumi.name";
 const AVATAR: &str = "bangumi.avatar";
+const USER_AGENT: &str = "bangumi.user_agent";
 const CHECK_AFTER: i64 = 6 * 3600;
 const RETRY_AFTER: i64 = 5 * 60;
 
@@ -76,28 +80,33 @@ impl ErikaEngine {
         self.bangumi = Runtime::default();
         self.state.bangumi = BangumiAccount::default();
         match bern::secrets::read(SECRET) {
-            Ok(Some(cookies)) => match http::Session::restore(&cookies) {
-                Ok(session) => {
-                    // The anime module syncs the collection with the same session.
-                    erika_dandanplay::bangumi::site::set_account(
-                        &self.db.setting(USER).unwrap_or_default(),
-                        Some(cookies.clone()),
-                    );
-                    self.bangumi.session = Some(session);
-                    self.state.bangumi.signed_in = true;
-                    self.state.bangumi.name =
-                        self.db.setting(NAME).unwrap_or_else(|| "Bangumi".into());
-                    self.state.bangumi.user = self.db.setting(USER).unwrap_or_default();
-                    self.state.bangumi.email = self.db.setting(EMAIL).unwrap_or_default();
-                    self.state.bangumi.avatar = self.db.setting(AVATAR).map(|url| {
-                        MediaSource::new(erika_catalog::artwork::accelerate_bangumi_image(&url))
-                    });
+            Ok(Some(cookies)) => {
+                let saved_ua = self.db.setting(USER_AGENT);
+                match http::Session::restore(&cookies, saved_ua.as_deref()) {
+                    Ok(session) => {
+                        let ua = session.user_agent().to_string();
+                        // The anime module syncs the collection with the same session.
+                        erika_dandanplay::bangumi::site::set_account(
+                            &self.db.setting(USER).unwrap_or_default(),
+                            Some(cookies.clone()),
+                        );
+                        erika_dandanplay::bangumi::site::set_user_agent(Some(ua));
+                        self.bangumi.session = Some(session);
+                        self.state.bangumi.signed_in = true;
+                        self.state.bangumi.name =
+                            self.db.setting(NAME).unwrap_or_else(|| "Bangumi".into());
+                        self.state.bangumi.user = self.db.setting(USER).unwrap_or_default();
+                        self.state.bangumi.email = self.db.setting(EMAIL).unwrap_or_default();
+                        self.state.bangumi.avatar = self.db.setting(AVATAR).map(|url| {
+                            MediaSource::new(erika_catalog::artwork::accelerate_bangumi_image(&url))
+                        });
+                    }
+                    Err(error) => {
+                        self.state.bangumi.error = error;
+                        self.state.bangumi.expired = true;
+                    }
                 }
-                Err(error) => {
-                    self.state.bangumi.error = error;
-                    self.state.bangumi.expired = true;
-                }
-            },
+            }
             Ok(None) => self.state.bangumi.expired = self.db.setting(USER).is_some(),
             // An unreadable store leaves the account signed out, without a
             // word: signing in again saves it anew.
@@ -176,7 +185,7 @@ impl ErikaEngine {
         // Do not claim logout succeeded if the persisted credential remains.
         bern::secrets::delete(SECRET)?;
         self.suspend_bangumi();
-        for key in [USER, EMAIL, NAME, AVATAR] {
+        for key in [USER, EMAIL, NAME, AVATAR, USER_AGENT] {
             self.db.set_setting(key, None);
         }
         Ok(())
@@ -203,8 +212,10 @@ impl ErikaEngine {
 
     fn keep_bangumi(&mut self, session: &http::Session, user: http::User) {
         let was_signed_in = self.state.bangumi.signed_in;
+        let user_agent = session.user_agent().to_string();
         let saved = session.save().and_then(|cookies| {
             erika_dandanplay::bangumi::site::set_account(&user.id, Some(cookies.clone()));
+            erika_dandanplay::bangumi::site::set_user_agent(Some(user_agent.clone()));
             bern::secrets::write(SECRET, &cookies)
                 .map_err(|_| "已登录，但无法安全保存登录信息；关闭应用后需要重新登录".to_string())
         });
@@ -233,6 +244,7 @@ impl ErikaEngine {
         self.db.set_setting(USER, Some(&self.state.bangumi.user));
         self.db.set_setting(EMAIL, Some(&self.state.bangumi.email));
         self.db.set_setting(NAME, Some(&self.state.bangumi.name));
+        self.db.set_setting(USER_AGENT, Some(&user_agent));
         self.bangumi.next_check = erika_store::now() + CHECK_AFTER;
         self.refresh_account_profile();
         if !was_signed_in || !same_user {
@@ -261,7 +273,9 @@ impl ErikaEngine {
                         .session
                         .save()
                         .ok()
-                        .and_then(|s| http::Session::restore(&s).ok());
+                        .and_then(|s| {
+                            http::Session::restore(&s, Some(challenge.session.user_agent())).ok()
+                        });
                     self.state.bangumi.prompt = false;
                     self.state.bangumi.captcha = None;
                 }
@@ -278,6 +292,7 @@ impl ErikaEngine {
                 Done::Checked(_, Ok(None)) => {
                     // Keep the account marker so dismissal is per launch, not forever.
                     let _ = bern::secrets::delete(SECRET);
+                    self.db.set_setting(USER_AGENT, None);
                     self.state.bangumi.signed_in = false;
                     self.state.bangumi.expired = true;
                     self.state.bangumi.error = "Bangumi 登录已过期，请重新登录".into();
@@ -514,7 +529,7 @@ mod tests {
         e.state.bangumi.name = "Bangumi Name".into();
         e.state.bangumi.avatar = Some(MediaSource::new("bangumi.png"));
         e.refresh_account_profile();
-        let session = http::Session::restore("[]").unwrap();
+        let session = http::Session::restore("[]", None).unwrap();
         e.bangumi
             .inbox
             .lock()
