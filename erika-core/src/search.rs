@@ -396,6 +396,13 @@ pub(crate) fn settings(text: &str, features: &FeatureSelection) -> Vec<SettingRe
             true,
         ),
         (
+            I::Logs,
+            P::Logs,
+            "运行日志 runtime logs",
+            "日志 报错 警告 调试 导出 复制 log error warn debug trace export copy",
+            true,
+        ),
+        (
             I::SourceCode,
             P::About,
             "开源地址 source code",
@@ -425,6 +432,7 @@ pub(crate) fn settings(text: &str, features: &FeatureSelection) -> Vec<SettingRe
                 P::Optional => "可选功能 optional features",
                 P::Plugins => "插件 plugins",
                 P::Keys => "快捷键 keyboard shortcuts",
+                P::Logs => "运行日志 runtime logs",
                 P::About => "关于 about",
             };
             let terms = format!("{name} {aliases} {category} 设置 settings");

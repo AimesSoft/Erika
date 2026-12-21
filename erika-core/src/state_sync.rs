@@ -202,6 +202,8 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
         keys,
         default_keys,
         keys_changed,
+        runtime_log_revision,
+        runtime_log_level,
     } = dst;
 
     // Hot playback clock scalars first.
@@ -397,6 +399,18 @@ fn diff_state(dst: &mut State, src: &State, dirty: &mut Vec<usize>) {
         resource_search,
         &src.resource_search,
         F::RESOURCE_SEARCH,
+        dirty,
+    );
+    sync_copy(
+        runtime_log_revision,
+        src.runtime_log_revision,
+        F::RUNTIME_LOG_REVISION,
+        dirty,
+    );
+    sync_eq(
+        runtime_log_level,
+        &src.runtime_log_level,
+        F::RUNTIME_LOG_LEVEL,
         dirty,
     );
     sync_vec(recents, &src.recents, F::RECENTS, dirty);

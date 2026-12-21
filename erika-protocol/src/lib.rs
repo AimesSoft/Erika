@@ -73,6 +73,8 @@ pub mod erika {
         Plugins,
         #[label(tr! { "zh-Hans" => "快捷键", "en" => "Keyboard Shortcuts" })]
         Keys,
+        #[label(tr! { "zh-Hans" => "运行日志", "en" => "Runtime Logs" })]
+        Logs,
         #[label(tr! { "zh-Hans" => "关于", "en" => "About" })]
         About,
     }
@@ -543,6 +545,8 @@ pub mod erika {
         Plugins,
         #[label(tr! { "zh-Hans" => "快捷键", "en" => "Keyboard Shortcuts" })]
         Keys,
+        #[label(tr! { "zh-Hans" => "运行日志", "en" => "Runtime Logs" })]
+        Logs,
         #[label(tr! { "zh-Hans" => "开源地址", "en" => "Source Code" })]
         SourceCode,
     }
@@ -1138,6 +1142,60 @@ pub mod erika {
         ExternalAiPromptCopied,
         #[label(tr! { "zh-Hans" => "当前版本暂不支持对接外部 AI", "en" => "External AI handoff is unavailable in this build" })]
         ExternalAiUnavailable,
+        #[label(tr! { "zh-Hans" => "已复制运行日志", "en" => "Runtime logs copied" })]
+        RuntimeLogsCopied,
+        #[label(tr! { "zh-Hans" => "已复制该条日志", "en" => "Log line copied" })]
+        RuntimeLogLineCopied,
+        #[label(tr! { "zh-Hans" => "已导出运行日志：{file}", "en" => "Runtime logs exported: {file}" })]
+        RuntimeLogsExported {
+            #[content]
+            file: String,
+        },
+        #[label(tr! { "zh-Hans" => "已清空运行日志", "en" => "Runtime logs cleared" })]
+        RuntimeLogsCleared,
+        #[label(tr! { "zh-Hans" => "当前没有可复制的日志", "en" => "No logs to copy" })]
+        RuntimeLogsEmpty,
+    }
+
+    #[value]
+    pub enum RuntimeLogLevel {
+        #[label(tr! { "zh-Hans" => "Error", "en" => "Error" })]
+        Error,
+        #[label(tr! { "zh-Hans" => "Warn", "en" => "Warn" })]
+        Warn,
+        #[label(tr! { "zh-Hans" => "Info", "en" => "Info" })]
+        Info,
+        #[label(tr! { "zh-Hans" => "Debug", "en" => "Debug" })]
+        Debug,
+        #[label(tr! { "zh-Hans" => "Trace", "en" => "Trace" })]
+        Trace,
+    }
+
+    #[value]
+    pub struct RuntimeLogEntry {
+        pub seq: i64,
+        #[content]
+        pub time: String,
+        pub level: RuntimeLogLevel,
+        #[content]
+        pub level_label: String,
+        #[content]
+        pub source: String,
+        #[content]
+        pub target: String,
+        #[content]
+        pub message: String,
+        #[content]
+        pub raw_line: String,
+    }
+
+    #[value]
+    pub struct RuntimeLogSnapshot {
+        pub entries: Vec<RuntimeLogEntry>,
+        pub latest_seq: i64,
+        pub dropped: i64,
+        pub total: i64,
+        pub empty: bool,
     }
 
     /// The line under the title of what plays.
@@ -1934,6 +1992,8 @@ pub mod erika {
         pub keys: KeyBindings,
         pub default_keys: KeyBindings,
         pub keys_changed: bool,
+        pub runtime_log_revision: i64,
+        pub runtime_log_level: RuntimeLogLevel,
     }
 
     #[value]
@@ -2602,6 +2662,26 @@ pub mod erika {
         fn reset_shortcut(&mut self, action: KeyAction) -> Result<(), CommandError>;
         /// Every shortcut as it is by default.
         fn reset_shortcuts(&mut self) -> Result<(), CommandError>;
+
+        /// Adjust the minimum process-wide runtime log capture level.
+        fn set_runtime_log_level(&mut self, level: RuntimeLogLevel) -> Result<(), CommandError>;
+        /// Clear the in-memory runtime log ring buffer.
+        fn clear_runtime_logs(&mut self) -> Result<(), CommandError>;
+        /// Copy filtered runtime logs as plain text to the clipboard.
+        fn copy_runtime_logs(
+            &mut self,
+            level: RuntimeLogLevel,
+            keyword: String,
+        ) -> Result<(), CommandError>;
+        /// Copy a single formatted log line to the clipboard.
+        fn copy_runtime_log_line(&mut self, line: String) -> Result<(), CommandError>;
+        /// Export filtered runtime logs to a chosen file, SAF document, or browser download target.
+        fn export_runtime_logs(
+            &mut self,
+            target: String,
+            level: RuntimeLogLevel,
+            keyword: String,
+        ) -> Result<(), CommandError>;
     }
     #[value]
     pub struct BangumiSubject {
@@ -2689,6 +2769,15 @@ pub mod erika {
         fn bangumi_subject(&self, subject_id: i64, answer: Answer<BangumiSubjectDetail>);
         /// Return a JSON array of AI tools registered by enabled plugins via `extend.agentTools`.
         fn plugin_tools(&self, answer: Answer<String>);
+        /// Read buffered runtime logs matching `level` and `keyword` without storing the list in global state.
+        #[reads(runtime_log_revision, runtime_log_level)]
+        fn runtime_logs(
+            &self,
+            level: RuntimeLogLevel,
+            keyword: String,
+            limit: i64,
+            answer: Answer<RuntimeLogSnapshot>,
+        );
     }
 }
 
@@ -2812,6 +2901,12 @@ impl Default for erika::LanPeerAuthMode {
 impl Default for erika::LanPeerPermissions {
     fn default() -> Self {
         Self::Full
+    }
+}
+
+impl Default for erika::RuntimeLogLevel {
+    fn default() -> Self {
+        Self::Info
     }
 }
 

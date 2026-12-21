@@ -470,6 +470,7 @@ dependencies = [
  "dispatch2",
  "keyring",
  "libc",
+ "log",
  "objc2",
  "objc2-app-kit",
  "objc2-avf-audio",

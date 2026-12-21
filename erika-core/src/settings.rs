@@ -539,6 +539,16 @@ impl erika::Queries for ErikaEngine {
     fn plugin_tools(&self, answer: Answer<String>) {
         answer.ok(self.plugin_tools_json());
     }
+
+    fn runtime_logs(
+        &self,
+        level: erika::RuntimeLogLevel,
+        keyword: String,
+        limit: i64,
+        answer: Answer<erika::RuntimeLogSnapshot>,
+    ) {
+        answer.ok(crate::runtime_logs::query_snapshot(level, &keyword, limit));
+    }
 }
 
 #[cfg(test)]

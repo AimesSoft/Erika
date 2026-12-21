@@ -529,6 +529,8 @@ style! {
     #[target(ios)]
     Stack.settings_keys { background: color(light: "#8E8E93", dark: "#8E8E93"), foreground: color(light: "#FFFFFF", dark: "#FFFFFF"), corner: 7 }
     #[target(ios)]
+    Stack.settings_logs { background: color(light: "#636366", dark: "#636366"), foreground: color(light: "#FFFFFF", dark: "#FFFFFF"), corner: 7 }
+    #[target(ios)]
     Stack.settings_about { background: color(light: "#007AFF", dark: "#0A84FF"), foreground: color(light: "#FFFFFF", dark: "#FFFFFF"), corner: 7 }
 
     // A show's tags (`.d-tags span`): pills on the neutral fill.

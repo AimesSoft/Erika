@@ -64,6 +64,8 @@ pub enum PhoneSettings {
     Plugins,
     #[label(tr! { "zh-Hans" => "快捷键", "en" => "Keyboard Shortcuts" })]
     Keys,
+    #[label(tr! { "zh-Hans" => "运行日志", "en" => "Runtime Logs" })]
+    Logs,
     #[label(tr! { "zh-Hans" => "关于", "en" => "About" })]
     About,
 }
@@ -561,6 +563,14 @@ pub fn phone_settings(
                                 }
                             }
                         }
+                        NavLink(id: settings_logs, route: PhoneSettings::Logs) {
+                            Row(gap: 14, align: center) {
+                                Stack(variant: settings_logs, width: 30, height: 30, align: center) {
+                                    Label(title: tr! { "zh-Hans" => "运行日志", "en" => "Runtime Logs" }, icon: "note.text", display: icon, font_size: 20)
+                                }
+                                Text(content: tr! { "zh-Hans" => "运行日志", "en" => "Runtime Logs" }, font_size: 17, line_height: 22)
+                            }
+                        }
                         NavLink(id: settings_about, route: PhoneSettings::About) {
                             Row(gap: 14, align: center) {
                                 Stack(variant: settings_about, width: 30, height: 30, align: center) {
@@ -643,6 +653,9 @@ pub fn phone_settings(
                                         if window.keyboard {
                                             NavLink(id: result_keys, route: PhoneSettings::Keys) { phone_settings_hit(result: result) }
                                         }
+                                    }
+                                    SettingsPage::Logs => {
+                                        NavLink(id: result_logs, route: PhoneSettings::Logs) { phone_settings_hit(result: result) }
                                     }
                                     SettingsPage::About => {
                                         NavLink(id: result_about, route: PhoneSettings::About) { phone_settings_hit(result: result) }
@@ -745,6 +758,7 @@ pub fn phone_settings_section(
             PhoneSettings::Optional => { settings_optional(app: app) }
             PhoneSettings::Plugins => { settings_plugins(app: app) }
             PhoneSettings::Keys => { settings_keys(app: app) }
+            PhoneSettings::Logs => { settings_logs(app: app) }
             PhoneSettings::About => { settings_about(app: app) }
             _ => {}
         }

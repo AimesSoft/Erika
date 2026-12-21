@@ -107,6 +107,7 @@ pub fn settings(
                         if window.keyboard {
                             SidebarItem(value: SettingsPage::Keys, label: tr! { "zh-Hans" => "快捷键", "en" => "Keyboard Shortcuts" }, icon: "keyboard")
                         }
+                        SidebarItem(value: SettingsPage::Logs, label: tr! { "zh-Hans" => "运行日志", "en" => "Runtime Logs" }, icon: "note.text")
                         SidebarItem(value: SettingsPage::About, label: tr! { "zh-Hans" => "关于", "en" => "About" }, icon: "info.circle")
                     }
                 }
@@ -141,6 +142,7 @@ pub fn settings(
                         SettingsPage::Optional => { settings_optional(app: app) }
                         SettingsPage::Plugins => { settings_plugins(app: app) }
                         SettingsPage::Keys => { settings_keys(app: app) }
+                        SettingsPage::Logs => { settings_logs(app: app) }
                         SettingsPage::About => { settings_about(app: app) }
                         #[cfg(any(not(feature = "bern-module-danmaku"), not(feature = "bern-module-enhance"), not(feature = "bern-module-anime"), not(feature = "bern-module-library"), not(feature = "bern-module-sync"), not(feature = "bern-module-sources"), not(feature = "bern-module-remote"), not(feature = "bern-module-downloads")))]
                         _ => {}
@@ -249,6 +251,7 @@ pub fn settings_page(
                 SettingsPage::Optional => { settings_optional(app: app) }
                 SettingsPage::Plugins => { settings_plugins(app: app) }
                 SettingsPage::Keys => { settings_keys(app: app) }
+                SettingsPage::Logs => { settings_logs(app: app) }
                 SettingsPage::About => { settings_about(app: app) }
                 #[cfg(any(not(feature = "bern-module-danmaku"), not(feature = "bern-module-enhance"), not(feature = "bern-module-anime"), not(feature = "bern-module-library"), not(feature = "bern-module-sync"), not(feature = "bern-module-sources"), not(feature = "bern-module-remote"), not(feature = "bern-module-downloads")))]
                 _ => {}
@@ -502,6 +505,19 @@ pub fn tv_settings(
                                             }
                                         }
                                     } => draft.page.set(SettingsPage::Keys)
+                                    Button(id: tv_settings_logs, label: tr! { "zh-Hans" => "运行日志", "en" => "Runtime Logs" }, variant: settings_tv_nav) {
+                                        Stack(width: 280, height: 46, align: leading) {
+                                            if draft.page == SettingsPage::Logs {
+                                                Canvas {
+                                                    Shape(kind: capsule, fill: fill.strong)
+                                                }
+                                            }
+                                            Row(gap: 0, padding_x: 16) {
+                                                Text(content: tr! { "zh-Hans" => "运行日志", "en" => "Runtime Logs" }, lines: 1)
+                                                Spacer
+                                            }
+                                        }
+                                    } => draft.page.set(SettingsPage::Logs)
                                     Button(id: tv_settings_about, label: tr! { "zh-Hans" => "关于", "en" => "About" }, variant: settings_tv_nav) {
                                         Stack(width: 280, height: 46, align: leading) {
                                             if draft.page == SettingsPage::About {
@@ -1466,6 +1482,104 @@ pub fn settings_keys(app: erika::Client) -> impl View {
         }
     }
 }
+#[bern::session]
+pub struct LogsDraft {
+    pub log_keyword: String,
+    #[initial(true)]
+    pub log_auto_scroll: bool,
+    pub log_export_path: String,
+}
+
+#[component]
+pub fn settings_logs(app: erika::Client, #[session] draft: LogsDraft) -> impl View {
+    ui! {
+        Column(gap: 0, appear: settings_page_in) {
+            Watch(value: app.features.plugins) => app.visit_settings_page(SettingsPage::Logs)
+            if window.compact {
+                Row(gap: 0, padding_x: 16, height: 44, align: bottom) {
+                    Text(content: tr! { "zh-Hans" => "运行日志", "en" => "Runtime Logs" }, style: large_title, line_height: 36)
+                }
+            }
+            Column(gap: 10, padding_x: if window.compact { 16.0 } else { 24.0 }, padding_y: if window.compact { 12.0 } else { 18.0 }) {
+                Row(gap: 8, align: center) {
+                    Picker(id: runtime_log_level, label: tr! { "zh-Hans" => "级别", "en" => "Level" }, selected: app.runtime_log_level, style: menu, label_hidden: true) => app.set_runtime_log_level(app.runtime_log_level)
+                    TextInput(id: runtime_log_keyword, label: tr! { "zh-Hans" => "筛选", "en" => "Filter" }, label_hidden: true, value: draft.log_keyword, prompt: tr! { "zh-Hans" => "筛选日志", "en" => "Filter logs" })
+                }
+                Flow(gap: 8) {
+                    Switch(id: runtime_log_auto_scroll, label: tr! { "zh-Hans" => "自动滚动", "en" => "Auto-scroll" }, value: draft.log_auto_scroll, style: switch)
+                    Spacer
+                    Button(id: runtime_log_copy, label: tr! { "zh-Hans" => "复制", "en" => "Copy" }, icon: "square.on.square", prominence: plain) => app.copy_runtime_logs(app.runtime_log_level, draft.log_keyword)
+                    if !window.tv {
+                        Button(id: runtime_log_export, label: tr! { "zh-Hans" => "导出", "en" => "Export" }, icon: "square.and.arrow.up", prominence: plain, save: draft.log_export_path, suggested_name: tr! { "zh-Hans" => "erika-runtime.log", "en" => "erika-runtime.log" }, files: ".log .txt") => app.export_runtime_logs(draft.log_export_path, app.runtime_log_level, draft.log_keyword)
+                    }
+                    Button(id: runtime_log_clear, label: tr! { "zh-Hans" => "清空", "en" => "Clear" }, icon: "trash", role: destructive, prominence: plain) => app.clear_runtime_logs()
+                }
+            }
+            Query(id: runtime_logs_query, query: app.runtime_logs(app.runtime_log_level, draft.log_keyword, 500)) |snapshot| {
+                if snapshot.empty {
+                    Column(gap: 0, padding_x: if window.compact { 16.0 } else { 24.0 }, padding_y: 28, align: center) {
+                        Text(content: tr! { "zh-Hans" => "暂无日志", "en" => "No logs" }, emphasis: secondary)
+                    }
+                } else {
+                    ScrollView(open_at: 1, scroll_to: snapshot.latest_seq, scroll_key: if draft.log_auto_scroll { snapshot.latest_seq } else { 0 }, anchor: 1) {
+                        Column(gap: 6, padding_x: if window.compact { 16.0 } else { 24.0 }, padding_y: 8) {
+                            if snapshot.dropped > 0 {
+                                Row(gap: 8, align: center) {
+                                    Badge(content: tr! { "zh-Hans" => "已折叠 {count} 条早期日志", "en" => "{count} earlier entries trimmed"; count: snapshot.dropped }, tone: neutral)
+                                    Spacer
+                                }
+                            }
+                            ForEach(items: snapshot.entries, key: seq) |entry| {
+                                runtime_log_row(app: app, entry: entry)
+                            }
+                            Canvas(height: 16)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn runtime_log_row(app: erika::Client, entry: RuntimeLogEntry) -> impl View {
+    ui! {
+        Stack(variant: settings_card) {
+            Canvas {
+                Shape(kind: rounded, corner: 12, stroke: control.border, stroke_width: 0.5)
+            }
+            Column(gap: 4, padding_x: 12, padding_y: 8, align: leading) {
+                Row(gap: 8, align: center) {
+                    match entry.level {
+                        RuntimeLogLevel::Error => { Badge(content: entry.level_label, tone: error) }
+                        RuntimeLogLevel::Warn => { Badge(content: entry.level_label, tone: warning) }
+                        RuntimeLogLevel::Info => { Badge(content: entry.level_label, tone: accent) }
+                        _ => { Badge(content: entry.level_label, tone: neutral) }
+                    }
+                    Text(content: entry.time, style: code, emphasis: secondary, lines: 1, selectable: true)
+                    Text(content: tr! { "zh-Hans" => "{source} · {target}", "en" => "{source} · {target}"; source: entry.source, target: entry.target }, style: code, emphasis: secondary, lines: 1, selectable: true)
+                    Spacer
+                    IconButton(id: copy_log_line, icon: "square.on.square", label: tr! { "zh-Hans" => "复制该条日志", "en" => "Copy log line" }, prominence: plain) => app.copy_runtime_log_line(entry.raw_line)
+                }
+                match entry.level {
+                    RuntimeLogLevel::Error => {
+                        Text(content: entry.message, style: code, color: status.error, lines: 0, selectable: true)
+                    }
+                    RuntimeLogLevel::Warn => {
+                        Text(content: entry.message, style: code, color: status.warning, lines: 0, selectable: true)
+                    }
+                    RuntimeLogLevel::Info => {
+                        Text(content: entry.message, style: code, lines: 0, selectable: true)
+                    }
+                    _ => {
+                        Text(content: entry.message, style: code, emphasis: secondary, lines: 0, selectable: true)
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn settings_about(app: erika::Client) -> impl View {
     ui! {

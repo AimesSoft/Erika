@@ -29,6 +29,7 @@ mod plugins;
 mod queue;
 #[cfg(feature = "bern-module-remote")]
 mod remote_control;
+mod runtime_logs;
 mod search;
 mod session_scope;
 mod state_sync;
@@ -130,6 +131,8 @@ pub struct ErikaEngine {
     preloaded_danmaku: Option<player::PreloadedDanmaku>,
     preload_revision: u64,
     notice_at: Option<web_time::Instant>,
+    log_subscription: Option<bern::logs::LogSubscription>,
+    observed_log_seq: u64,
     pub(crate) remote_sessions: std::collections::BTreeMap<String, session_scope::RemoteSession>,
     pub(crate) dirty_sessions: std::collections::BTreeSet<String>,
     pub(crate) extra_dirty_fields: Vec<usize>,
@@ -186,6 +189,7 @@ fn device_id(db: &erika_store::Db) -> String {
 
 impl Default for ErikaEngine {
     fn default() -> Self {
+        let _ = bern::logs::install_log_bridge();
         let db = erika_store::Db::open();
         let recents = history::recents(&db);
         // Saved module choices are restored before touching credentials.
@@ -293,6 +297,8 @@ impl Default for ErikaEngine {
             keys: keys::defaults(),
             default_keys: keys::defaults(),
             keys_changed: false,
+            runtime_log_revision: 0,
+            runtime_log_level: runtime_logs::from_bern_level(bern::logs::level()),
         };
         let sync = state_sync::StateSync::new(&state);
         let mut engine = Self {
@@ -325,6 +331,8 @@ impl Default for ErikaEngine {
             preloaded_danmaku: None,
             preload_revision: 0,
             notice_at: None,
+            log_subscription: None,
+            observed_log_seq: bern::logs::latest_seq(),
             remote_sessions: std::collections::BTreeMap::new(),
             dirty_sessions: std::collections::BTreeSet::new(),
             extra_dirty_fields: Vec::new(),
@@ -896,6 +904,20 @@ mod commands_inner {
         fn set_shortcut(&mut self, action: KeyAction, keys: String) -> Result<(), CommandError>;
         fn reset_shortcut(&mut self, action: KeyAction) -> Result<(), CommandError>;
         fn reset_shortcuts(&mut self) -> Result<(), CommandError>;
+        fn set_runtime_log_level(&mut self, level: RuntimeLogLevel) -> Result<(), CommandError>;
+        fn clear_runtime_logs(&mut self) -> Result<(), CommandError>;
+        fn copy_runtime_logs(
+            &mut self,
+            level: RuntimeLogLevel,
+            keyword: String,
+        ) -> Result<(), CommandError>;
+        fn copy_runtime_log_line(&mut self, line: String) -> Result<(), CommandError>;
+        fn export_runtime_logs(
+            &mut self,
+            target: String,
+            level: RuntimeLogLevel,
+            keyword: String,
+        ) -> Result<(), CommandError>;
     }
 }
 
@@ -2100,6 +2122,40 @@ impl erika::Commands for ErikaEngine {
     }
     fn reset_shortcuts(&mut self) -> Result<(), CommandError> {
         self.with_current_session(|this| commands_inner::ErikaCommandsInner::reset_shortcuts(this))
+    }
+    fn set_runtime_log_level(&mut self, level: RuntimeLogLevel) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_runtime_log_level(this, level)
+        })
+    }
+    fn clear_runtime_logs(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::clear_runtime_logs(this)
+        })
+    }
+    fn copy_runtime_logs(
+        &mut self,
+        level: RuntimeLogLevel,
+        keyword: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::copy_runtime_logs(this, level, keyword)
+        })
+    }
+    fn copy_runtime_log_line(&mut self, line: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::copy_runtime_log_line(this, line)
+        })
+    }
+    fn export_runtime_logs(
+        &mut self,
+        target: String,
+        level: RuntimeLogLevel,
+        keyword: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::export_runtime_logs(this, target, level, keyword)
+        })
     }
 }
 
@@ -3647,6 +3703,7 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
             SettingsPage::Player => self.refresh_gpu_adapters(),
             #[cfg(feature = "bern-agent")]
             SettingsPage::Remote => self.sync_lan_peers_state(),
+            SettingsPage::Logs => self.sync_runtime_logs_on_visit(),
             _ => {}
         }
         self.ensure_settings_plugins_for(page);
@@ -3686,6 +3743,35 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
         self.reset_all_shortcuts();
         Ok(())
     }
+
+    fn set_runtime_log_level(&mut self, level: RuntimeLogLevel) -> Result<(), CommandError> {
+        self.set_runtime_log_level_command(level)
+    }
+
+    fn clear_runtime_logs(&mut self) -> Result<(), CommandError> {
+        self.clear_runtime_logs_command()
+    }
+
+    fn copy_runtime_logs(
+        &mut self,
+        level: RuntimeLogLevel,
+        keyword: String,
+    ) -> Result<(), CommandError> {
+        self.copy_runtime_logs_command(level, keyword)
+    }
+
+    fn copy_runtime_log_line(&mut self, line: String) -> Result<(), CommandError> {
+        self.copy_runtime_log_line_command(line)
+    }
+
+    fn export_runtime_logs(
+        &mut self,
+        target: String,
+        level: RuntimeLogLevel,
+        keyword: String,
+    ) -> Result<(), CommandError> {
+        self.export_runtime_logs_command(target, level, keyword)
+    }
 }
 
 impl ErikaEngine {
@@ -3712,6 +3798,7 @@ impl erika::Engine for ErikaEngine {
     /// Work done on other threads comes back; once as the app starts, the
     /// account's token is renewed when it is old.
     fn wake(&mut self) {
+        self.runtime_logs_wake();
         #[cfg(feature = "bern-agent")]
         {
             self.chat_wake();
