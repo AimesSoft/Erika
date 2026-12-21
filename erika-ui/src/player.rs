@@ -1049,7 +1049,8 @@ pub fn player_mpv_timeline(
 }
 
 /// Centered Canvas speed-scale dial shown above the raised mpv-style timeline:
-/// drag horizontally or scroll wheel to adjust (`0.25×`–`4.0×`), tap to reset to `1.0×`.
+/// click or drag horizontally along the tick scale (or scroll wheel) to adjust
+/// (`0.25×`–`4.0×`), and click the top speed label to reset to `1.0×`.
 #[component]
 pub fn player_mpv_rate_dial(
     app: erika::Client,
@@ -1065,40 +1066,42 @@ pub fn player_mpv_rate_dial(
             }
             WheelUp => app.step_dial_rate(0.1)
             WheelDown => app.step_dial_rate(-0.1)
-            Swipe(
-                id: mpv_rate_swipe,
-                label: tr! { "zh-Hans" => "调节播放速度", "en" => "Adjust playback speed" },
-                value: draft.mpv_rate_drag,
-                min: 0.25,
-                max: 4.0,
-                axis: horizontal,
-                distance: 200,
-                continuous: true,
-                active: draft.mpv_rate_active
-            ) {
+            Column(gap: 0, padding_x: 10, padding_y: 3, width: 136, height: 40, align: center) {
                 Button(
                     id: mpv_rate_reset,
                     label: tr! { "zh-Hans" => "重置为 1.0 倍速", "en" => "Reset speed to 1.0×" },
                     variant: mpv_rate_reset
                 ) {
-                    Column(gap: 2, padding_x: 10, padding_y: 3, width: 136, height: 40, align: center) {
-                        Stack(variant: player_text) {
-                            Text(content: app.player.rate_label, style: caption, lines: 1)
-                        }
+                    Stack(variant: player_text) {
+                        Text(content: app.player.rate_label, style: caption, lines: 1)
+                    }
+                } => app.reset_speed()
+                Swipe(
+                    id: mpv_rate_swipe,
+                    label: tr! { "zh-Hans" => "调节播放速度", "en" => "Adjust playback speed" },
+                    value: draft.mpv_rate_drag,
+                    min: 0.25,
+                    max: 4.0,
+                    axis: horizontal,
+                    track: true,
+                    continuous: true,
+                    active: draft.mpv_rate_active
+                ) {
+                    Stack(width: 116, height: 18, align: center) {
                         Stack(width: 116, height: 14, align: bottom) {
                             Canvas(width: 116, height: 14, label: tr! { "zh-Hans" => "倍速刻度", "en" => "Speed scale" }) {
-                                Shape(kind: rect, x: 8, y: 2, width: 1, height: 9, fill: text.primary, opacity: 0.5)
-                                Shape(kind: rect, x: 18, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
-                                Shape(kind: rect, x: 28, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
-                                Shape(kind: rect, x: 38, y: 3, width: 1, height: 8, fill: text.primary, opacity: 0.55)
-                                Shape(kind: rect, x: 48, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
-                                Shape(kind: rect, x: 58, y: 1, width: 1.5, height: 10, fill: text.primary, opacity: 0.85)
-                                Shape(kind: rect, x: 68, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
-                                Shape(kind: rect, x: 78, y: 3, width: 1, height: 8, fill: text.primary, opacity: 0.55)
-                                Shape(kind: rect, x: 88, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
-                                Shape(kind: rect, x: 98, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
-                                Shape(kind: rect, x: 108, y: 2, width: 1, height: 9, fill: text.primary, opacity: 0.5)
-                                Shape(kind: rounded, x: 54, y: 11, width: 9, height: 3, corner: 1.5, fill: text.primary, opacity: 0.95)
+                                Shape(kind: rect, x: 1, y: 2, width: 1, height: 9, fill: text.primary, opacity: 0.5)
+                                Shape(kind: rect, x: 12.3, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 23.6, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 34.9, y: 3, width: 1, height: 8, fill: text.primary, opacity: 0.55)
+                                Shape(kind: rect, x: 46.2, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 57.25, y: 1, width: 1.5, height: 10, fill: text.primary, opacity: 0.85)
+                                Shape(kind: rect, x: 68.8, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 80.1, y: 3, width: 1, height: 8, fill: text.primary, opacity: 0.55)
+                                Shape(kind: rect, x: 91.4, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 102.7, y: 4, width: 1, height: 6, fill: text.primary, opacity: 0.45)
+                                Shape(kind: rect, x: 114, y: 2, width: 1, height: 9, fill: text.primary, opacity: 0.5)
+                                Shape(kind: rounded, x: 53.5, y: 11, width: 9, height: 3, corner: 1.5, fill: text.primary, opacity: 0.95)
                             }
                             Rail(axis: horizontal) {
                                 Canvas(at: app.player.rate_dial_position, width: 2.5, height: 12) {
@@ -1107,8 +1110,8 @@ pub fn player_mpv_rate_dial(
                             }
                         }
                     }
-                } => app.reset_speed()
-            } => app.set_dial_rate(draft.mpv_rate_drag)
+                } => app.set_dial_rate(draft.mpv_rate_drag)
+            }
         }
     }
 }
