@@ -15,7 +15,7 @@
 解码、超分、字幕与弹幕合成全部交给自研内核 <a href="https://github.com/AimesSoft/liberika">liberika</a>，界面由 <a href="https://github.com/AimesSoft/Bern">Bern</a> 编译成每个平台自己的原生控件。</p>
 
 <p>
-<img alt="Version 0.2.2" src="https://img.shields.io/badge/Erika-v0.2.2-213A6B?style=for-the-badge">
+<img alt="Version 0.2.3" src="https://img.shields.io/badge/Erika-v0.2.3-213A6B?style=for-the-badge">
 <img alt="Rust 1.100.1" src="https://img.shields.io/badge/Rust-1.100.1-CE422B?style=for-the-badge&logo=rust&logoColor=white">
 <a href="https://github.com/AimesSoft/liberika"><img alt="Powered by liberika" src="https://img.shields.io/badge/Powered%20by-liberika-213A6B?style=for-the-badge"></a>
 <a href="https://github.com/AimesSoft/Bern"><img alt="Built with Bern 0.7" src="https://img.shields.io/badge/Built%20with-Bern%200.7-222222?style=for-the-badge"></a>
@@ -310,7 +310,7 @@ bern doctor                       # 检查本机各平台构建依赖缺口
 
 ## 现状
 
-Erika 当前处于活跃开发期（`v0.2.2`）：
+Erika 当前处于活跃开发期（`v0.2.3`）：
 
 - **实机验证**：macOS、Windows 11、Linux（Ubuntu 25.04 GNOME Wayland 的 GTK 4 与 Qt 6 后端、SteamOS / Steam Deck）、Chrome / 现代浏览器；iOS、iPadOS、Apple TV 与 Android 均已跑通真实内核播放。
 - **尚未补齐**：网络媒体源模块（`sources`）仍为占位骨架，计划通过外部插件来源契约提供；音频延迟、画面比例强制拉伸与画中画待内核支持后接入；部分桌面/移动包尚无商业代码签名。
