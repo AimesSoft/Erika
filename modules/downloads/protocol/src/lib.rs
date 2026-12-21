@@ -92,7 +92,7 @@ pub mod downloads {
     pub enum AddProblem {
         #[label(tr! { "zh-Hans" => "请输入 magnet 链接，或选择种子文件", "en" => "Enter a magnet link, or choose a torrent file" })]
         Empty,
-        #[label(tr! { "zh-Hans" => "链接格式不是有效的 magnet 地址", "en" => "That isn't a magnet link" })]
+        #[label(tr! { "zh-Hans" => "链接格式不是有效的 magnet 或种子地址", "en" => "That isn't a valid magnet or torrent link" })]
         NotMagnet,
         #[label(tr! { "zh-Hans" => "解析失败：{detail}", "en" => "Couldn't read it: {detail}" })]
         Unreadable {
@@ -198,7 +198,8 @@ pub mod downloads {
         fn set_tab(&mut self, tab: DownloadTab) -> Result<(), CommandError>;
         fn open_add(&mut self) -> Result<(), CommandError>;
         fn close_add(&mut self) -> Result<(), CommandError>;
-        /// Read a magnet link's torrent to list its files.
+        /// Read a magnet link or `.torrent` URL to list its files.
+        #[errors("downloads_unavailable", "invalid_link")]
         fn read_link(&mut self, link: String) -> Result<(), CommandError>;
         /// Read a .torrent file.
         fn read_file(&mut self, file: MediaSource) -> Result<(), CommandError>;
@@ -208,6 +209,7 @@ pub mod downloads {
         fn forget_place(&mut self, id: i64) -> Result<(), CommandError>;
         fn set_own_folder(&mut self, on: bool) -> Result<(), CommandError>;
         /// Add the torrent read, or read `link` and add it.
+        #[errors("downloads_unavailable", "invalid_link")]
         fn add(&mut self, link: String) -> Result<(), CommandError>;
         #[errors("unknown_task")]
         fn toggle(&mut self, id: i64) -> Result<(), CommandError>;

@@ -64,6 +64,9 @@ pub struct DownloadsEngine {
     files: HashMap<usize, Vec<TaskFile>>,
     /// The torrent read in the sheet and where it came from.
     preview: Option<(String, Preview)>,
+    /// The last valid link passed to `read_link`, so confirming `add("")` while
+    /// preview is still loading (or timed out) can still enqueue that link.
+    last_link: Option<String>,
     reading: u64,
     place: PathBuf,
     places: Vec<PathBuf>,
@@ -374,6 +377,7 @@ impl Default for DownloadsEngine {
             tasks: cached_tasks,
             files: cached_files,
             preview: None,
+            last_link: None,
             reading: 0,
             place,
             places,
@@ -834,6 +838,7 @@ impl downloads::Commands for DownloadsEngine {
         self.state.adding.problem = None;
         self.reading += 1;
         self.preview = None;
+        self.last_link = None;
         self.refresh();
         Ok(())
     }
@@ -842,23 +847,43 @@ impl downloads::Commands for DownloadsEngine {
         let link = link.trim().to_string();
         if !self.state.available {
             self.state.adding.problem = Some(AddProblem::Unavailable);
-        } else if link.is_empty() {
-            self.state.adding.problem = Some(AddProblem::Empty);
-        } else if !erika_torrent::is_magnet(&link) {
-            self.state.adding.problem = Some(AddProblem::NotMagnet);
-        } else {
-            let from = link.clone();
-            let paths = (!self.started).then(Self::session_paths).flatten();
-            if paths.is_some() {
-                self.starting = true;
-            }
-            self.read(from, move || {
-                if let Some((session, fallback)) = paths {
-                    erika_torrent::start(&session, &fallback)?;
-                }
-                erika_torrent::preview_link(&link)
-            });
+            self.refresh();
+            self.dirty.sync(&self.state);
+            return Err(CommandError::new(
+                "downloads_unavailable",
+                "downloads are not available here",
+            ));
         }
+        if link.is_empty() {
+            self.state.adding.problem = Some(AddProblem::Empty);
+            self.refresh();
+            self.dirty.sync(&self.state);
+            return Err(CommandError::new(
+                "invalid_link",
+                "magnet or torrent link must not be empty",
+            ));
+        }
+        if !erika_torrent::is_supported_link(&link) {
+            self.state.adding.problem = Some(AddProblem::NotMagnet);
+            self.refresh();
+            self.dirty.sync(&self.state);
+            return Err(CommandError::new(
+                "invalid_link",
+                "link must be a magnet:? or http(s):// torrent URL",
+            ));
+        }
+        self.last_link = Some(link.clone());
+        let from = link.clone();
+        let paths = (!self.started).then(Self::session_paths).flatten();
+        if paths.is_some() {
+            self.starting = true;
+        }
+        self.read(from, move || {
+            if let Some((session, fallback)) = paths {
+                erika_torrent::start(&session, &fallback)?;
+            }
+            erika_torrent::preview_link(&link)
+        });
         self.refresh();
         self.dirty.sync(&self.state);
         Ok(())
@@ -921,28 +946,46 @@ impl downloads::Commands for DownloadsEngine {
     }
 
     fn add(&mut self, link: String) -> Result<(), CommandError> {
-        let link = link.trim().to_string();
+        let mut link = link.trim().to_string();
         if !self.state.available {
             self.state.adding.problem = Some(AddProblem::Unavailable);
             self.refresh();
-            return Ok(());
+            self.dirty.sync(&self.state);
+            return Err(CommandError::new(
+                "downloads_unavailable",
+                "downloads are not available here",
+            ));
         }
         let read = self
             .preview
             .take()
             .filter(|(from, _)| link.is_empty() || *from == link)
             .map(|(_, preview)| preview);
+        if read.is_none()
+            && link.is_empty()
+            && let Some(previous) = self.last_link.clone()
+        {
+            link = previous;
+        }
         let name = match &read {
             Some(preview) => preview.name.clone(),
             None if link.is_empty() => {
                 self.state.adding.problem = Some(AddProblem::Empty);
                 self.refresh();
-                return Ok(());
+                self.dirty.sync(&self.state);
+                return Err(CommandError::new(
+                    "invalid_link",
+                    "magnet or torrent link must not be empty",
+                ));
             }
-            None if !erika_torrent::is_magnet(&link) => {
+            None if !erika_torrent::is_supported_link(&link) => {
                 self.state.adding.problem = Some(AddProblem::NotMagnet);
                 self.refresh();
-                return Ok(());
+                self.dirty.sync(&self.state);
+                return Err(CommandError::new(
+                    "invalid_link",
+                    "link must be a magnet:? or http(s):// torrent URL",
+                ));
             }
             None => magnet_name(&link),
         };
@@ -952,7 +995,10 @@ impl downloads::Commands for DownloadsEngine {
         self.next_pending += 1;
         self.pending.push(Pending { key, name });
         self.state.adding.open = false;
+        self.state.adding.reading = false;
         self.state.adding.problem = None;
+        self.reading += 1;
+        self.last_link = None;
         self.state.tab = DownloadTab::Active;
         let paths = (!self.started).then(Self::session_paths).flatten();
         if paths.is_some() {
@@ -964,14 +1010,11 @@ impl downloads::Commands for DownloadsEngine {
             {
                 return Done::Added(key, Err(error));
             }
-            let preview = match read {
-                Some(preview) => Ok(preview),
-                None => erika_torrent::preview_link(&link),
+            let result = match read {
+                Some(preview) => erika_torrent::add(&preview, &place, own_folder),
+                None => erika_torrent::add_link(&link, &place, own_folder),
             };
-            Done::Added(
-                key,
-                preview.and_then(|preview| erika_torrent::add(&preview, &place, own_folder)),
-            )
+            Done::Added(key, result)
         });
         self.refresh();
         self.dirty.sync(&self.state);
@@ -1104,6 +1147,7 @@ impl downloads::Commands for DownloadsEngine {
     }
 
     fn tick(&mut self) -> Result<(), CommandError> {
+        self.take_done();
         self.read_tasks();
         self.refresh();
         Ok(())
@@ -1204,7 +1248,20 @@ mod tests {
         engine.open_add().unwrap();
         assert!(engine.state.adding.open);
         assert_eq!(engine.state.adding.problem, Some(AddProblem::Unavailable));
-        engine.add("magnet:?xt=urn:btih:abc".into()).unwrap();
+        assert_eq!(
+            engine
+                .add("magnet:?xt=urn:btih:abc".into())
+                .unwrap_err()
+                .code,
+            "downloads_unavailable"
+        );
+        assert_eq!(
+            engine
+                .read_link("magnet:?xt=urn:btih:abc".into())
+                .unwrap_err()
+                .code,
+            "downloads_unavailable"
+        );
         assert!(engine.state.active.is_empty());
         assert_eq!(engine.toggle(1).unwrap_err().code, "unknown_task");
         engine.close_add().unwrap();
@@ -1345,5 +1402,59 @@ mod tests {
                 title: "Show 0".into()
             })
         );
+    }
+
+    #[test]
+    fn invalid_links_return_explicit_errors_and_add_clears_stale_reading_state() {
+        let mut engine = DownloadsEngine::default();
+        engine.state.available = true;
+        engine.open_add().unwrap();
+
+        assert_eq!(
+            engine.read_link("   ".into()).unwrap_err().code,
+            "invalid_link"
+        );
+        assert_eq!(engine.state.adding.problem, Some(AddProblem::Empty));
+
+        assert_eq!(
+            engine.read_link("not-a-magnet".into()).unwrap_err().code,
+            "invalid_link"
+        );
+        assert_eq!(engine.state.adding.problem, Some(AddProblem::NotMagnet));
+
+        assert_eq!(engine.add("".into()).unwrap_err().code, "invalid_link");
+        assert_eq!(engine.state.adding.problem, Some(AddProblem::Empty));
+
+        assert_eq!(
+            engine
+                .add("ftp://example.com/a.torrent".into())
+                .unwrap_err()
+                .code,
+            "invalid_link"
+        );
+        assert_eq!(engine.state.adding.problem, Some(AddProblem::NotMagnet));
+
+        // Simulate an in-flight preview (`reading: true`) for a magnet link, then
+        // confirm with empty `add("")` (e.g. after `clears: draft.link` or CLI confirm).
+        // `add` must reuse `last_link`, clear `adding.reading`, and ignore stale `Done::Read`.
+        engine.state.adding.reading = true;
+        engine.reading = 4;
+        engine.last_link =
+            Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into());
+        let old_reading = engine.reading;
+        // `add` runs synchronously under `#[cfg(test)]` via `in_background`, pushing `Done::Added`.
+        engine.add("".into()).unwrap();
+        assert!(!engine.state.adding.open);
+        assert!(!engine.state.adding.reading);
+        assert!(engine.reading > old_reading);
+        assert!(engine.last_link.is_none());
+
+        // Drain via `tick()` (not only `wake()`) so completed background results never stall.
+        engine.tick().unwrap();
+        assert!(engine.pending.is_empty());
+        assert!(matches!(
+            engine.state.notice,
+            Some(DownloadNotice::Failed { .. })
+        ));
     }
 }

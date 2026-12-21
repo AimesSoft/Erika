@@ -121,10 +121,21 @@ pub fn is_magnet(link: &str) -> bool {
     link.trim().to_ascii_lowercase().starts_with("magnet:?")
 }
 
+/// Whether `link` is an HTTP(S) torrent URL.
+pub fn is_torrent_url(link: &str) -> bool {
+    let lower = link.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Whether `link` can be read or added as a torrent (magnet link or HTTP(S) `.torrent` URL).
+pub fn is_supported_link(link: &str) -> bool {
+    is_magnet(link) || is_torrent_url(link)
+}
+
 #[cfg(not(any(target_arch = "wasm32", target_os = "tvos")))]
 pub use engine::{
-    add, delete, files, forget, has_persisted_tasks, is_started, pause, persisted_torrents,
-    preview_file, preview_link, resume, start, stream_url, tasks,
+    add, add_link, delete, files, forget, has_persisted_tasks, is_started, pause,
+    persisted_torrents, preview_file, preview_link, resume, start, stream_url, tasks,
 };
 
 /// Whether downloads run here.
@@ -159,6 +170,9 @@ mod unavailable {
         none()
     }
     pub fn add(_preview: &Preview, _folder: &Path, _own_folder: bool) -> Result<usize> {
+        none()
+    }
+    pub fn add_link(_link: &str, _folder: &Path, _own_folder: bool) -> Result<usize> {
         none()
     }
     pub fn tasks() -> Vec<Task> {

@@ -35,4 +35,10 @@ impl DhtBuilder {
     }
 }
 
-pub static DHT_BOOTSTRAP: &[&str] = &["dht.transmissionbt.com:6881", "dht.libtorrent.org:25401"];
+pub static DHT_BOOTSTRAP: &[&str] = &[
+    "dht.transmissionbt.com:6881",
+    "dht.libtorrent.org:25401",
+    "router.bittorrent.com:6881",
+    "router.utorrent.com:6881",
+    "dht.aelitis.com:6881",
+];

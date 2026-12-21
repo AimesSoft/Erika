@@ -3,15 +3,47 @@
 //! socket for its saved port), the default folder only a fallback since
 //! every task names its own.
 
-use crate::{Preview, Result, Task, TaskFile, TaskState, folder_name};
+use crate::{Preview, Result, Task, TaskFile, TaskState, folder_name, is_magnet, is_torrent_url};
 use librqbit::ByteBufT;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ListOnlyResponse, Magnet, Session,
     SessionOptions, SessionPersistenceConfig,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
+
+/// Fallback open public trackers merged into non-private torrents by librqbit,
+/// covering both UDP and HTTP(S) so bare magnet links and UDP-restricted
+/// networks can still discover peers without relying solely on DHT.
+const DEFAULT_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+    "http://t.nyaatracker.com/announce",
+    "http://tracker.mywaifu.best:6969/announce",
+    "http://open.acgnxtracker.com:80/announce",
+];
+
+/// Maximum time to wait for interactive torrent preview metadata lookup.
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum time to wait for metadata lookup when adding a magnet/URL directly.
+const ADD_METADATA_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn default_trackers() -> HashSet<url::Url> {
+    DEFAULT_TRACKERS
+        .iter()
+        .filter_map(|raw| url::Url::parse(raw).ok())
+        .collect()
+}
 
 pub(crate) struct Engine {
     pub(crate) runtime: Runtime,
@@ -144,6 +176,7 @@ pub fn start(session: &Path, folder: &Path) -> Result<()> {
                     config_filename: Some(session.join("dht.json")),
                     ..Default::default()
                 }),
+                trackers: default_trackers(),
                 ..Default::default()
             },
         )
@@ -158,21 +191,29 @@ pub fn start(session: &Path, folder: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read a torrent without adding it: librqbit's `list_only`.
-fn list_only(add: AddTorrent<'static>) -> Result<ListOnlyResponse> {
+/// Read a torrent without adding it: librqbit's `list_only`, with an optional
+/// timeout so unreachable magnet links never hang a thread indefinitely.
+fn list_only(add: AddTorrent<'static>, timeout: Option<Duration>) -> Result<ListOnlyResponse> {
     let session = session()?;
     engine().runtime.block_on(async {
-        match session
-            .add_torrent(
-                add,
-                Some(AddTorrentOptions {
-                    list_only: true,
-                    overwrite: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-        {
+        let fut = session.add_torrent(
+            add,
+            Some(AddTorrentOptions {
+                list_only: true,
+                overwrite: true,
+                ..Default::default()
+            }),
+        );
+        let outcome = match timeout {
+            Some(limit) => tokio::time::timeout(limit, fut).await.map_err(|_| {
+                format!(
+                    "timed out reading torrent metadata after {}s",
+                    limit.as_secs()
+                )
+            })?,
+            None => fut.await,
+        };
+        match outcome {
             Ok(AddTorrentResponse::ListOnly(response)) => Ok(response),
             Ok(_) => Err("the torrent was added instead of read".to_string()),
             Err(error) => Err(format!("read the torrent: {error:#}")),
@@ -239,17 +280,36 @@ fn preview(
     })
 }
 
-/// Read the torrent of a magnet link from the swarm.
-pub fn preview_link(link: &str) -> Result<Preview> {
+/// Read the torrent of a magnet link or HTTP(S) `.torrent` URL with a bounded timeout.
+fn read_link_with_timeout(link: &str, timeout: Duration) -> Result<Preview> {
     let link = link.trim();
-    let magnet = Magnet::parse(link).map_err(|error| format!("not a magnet link: {error:#}"))?;
-    let fallback = magnet
-        .name
-        .as_deref()
-        .and_then(folder_name)
-        .or_else(|| magnet.as_id20().map(|id| id.as_string()));
-    let metadata = list_only(AddTorrent::from_url(link.to_string()))?;
-    preview(metadata, magnet.trackers.clone(), fallback)
+    if is_magnet(link) {
+        let magnet =
+            Magnet::parse(link).map_err(|error| format!("not a magnet link: {error:#}"))?;
+        let fallback = magnet
+            .name
+            .as_deref()
+            .and_then(folder_name)
+            .or_else(|| magnet.as_id20().map(|id| id.as_string()));
+        let metadata = list_only(AddTorrent::from_url(link.to_string()), Some(timeout))?;
+        return preview(metadata, magnet.trackers.clone(), fallback);
+    }
+    if is_torrent_url(link) {
+        let fallback = url::Url::parse(link).ok().and_then(|parsed| {
+            parsed
+                .path_segments()
+                .and_then(|mut segments| segments.next_back())
+                .and_then(folder_name)
+        });
+        let metadata = list_only(AddTorrent::from_url(link.to_string()), Some(timeout))?;
+        return preview(metadata, Vec::new(), fallback);
+    }
+    Err("unsupported link: expected a magnet:? or http(s):// torrent URL".to_string())
+}
+
+/// Read the torrent of a magnet link or HTTP(S) `.torrent` URL for preview.
+pub fn preview_link(link: &str) -> Result<Preview> {
+    read_link_with_timeout(link, PREVIEW_TIMEOUT)
 }
 
 /// Read a .torrent file.
@@ -262,7 +322,13 @@ pub fn preview_file(path: &Path) -> Result<Preview> {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .and_then(folder_name);
-    preview(list_only(add)?, Vec::new(), fallback)
+    preview(list_only(add, None)?, Vec::new(), fallback)
+}
+
+/// Resolve and add a magnet link or HTTP(S) `.torrent` URL into `folder`.
+pub fn add_link(link: &str, folder: &Path, own_folder: bool) -> Result<usize> {
+    let preview = read_link_with_timeout(link, ADD_METADATA_TIMEOUT)?;
+    add(&preview, folder, own_folder)
 }
 
 /// Download what `preview` read into `folder`, or into a folder of its own
@@ -440,4 +506,21 @@ pub fn stream_url(id: usize, file: usize, name: &str) -> Result<String> {
     Ok(format!(
         "http://127.0.0.1:{port}/torrent/{id}/stream/{file}/{name}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_trackers_parse_cleanly() {
+        let trackers = default_trackers();
+        assert_eq!(trackers.len(), DEFAULT_TRACKERS.len());
+        assert!(trackers.iter().any(|u| u.scheme() == "udp"));
+        assert!(
+            trackers
+                .iter()
+                .any(|u| u.scheme() == "http" || u.scheme() == "https")
+        );
+    }
 }

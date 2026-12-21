@@ -30,6 +30,13 @@ fn files_know_their_names_and_whether_they_play() {
     );
     assert!(is_magnet(" magnet:?xt=urn:btih:abc"));
     assert!(!is_magnet("https://x"));
+    assert!(is_torrent_url("https://example.com/a.torrent"));
+    assert!(is_torrent_url("http://example.com/a.torrent"));
+    assert!(!is_torrent_url("ftp://example.com/a.torrent"));
+    assert!(is_supported_link("magnet:?xt=urn:btih:abc"));
+    assert!(is_supported_link("https://example.com/a.torrent"));
+    assert!(!is_supported_link(""));
+    assert!(!is_supported_link("not-a-link"));
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "tvos")))]

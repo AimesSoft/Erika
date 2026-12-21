@@ -89,9 +89,7 @@ fn parse_resource_items(
                 continue;
             }
             let raw_id = text_of(item, "id").trim().to_string();
-            let id = if raw_id.is_empty()
-                || out.iter().any(|existing| existing.id == raw_id)
-            {
+            let id = if raw_id.is_empty() || out.iter().any(|existing| existing.id == raw_id) {
                 format!("{plugin_id}:{index}:{}", out.len())
             } else {
                 raw_id
@@ -197,7 +195,11 @@ impl ErikaEngine {
                 });
             }
         }
-        self.plugins.extensions.entry(id.into()).or_default().agent_tools = tools;
+        self.plugins
+            .extensions
+            .entry(id.into())
+            .or_default()
+            .agent_tools = tools;
         self.apply_extensions();
     }
 
@@ -307,7 +309,9 @@ impl ErikaEngine {
         }
         let changed = self.state.resource_search.source != source;
         self.state.resource_search.source = source.clone();
-        if changed && self.state.resource_search.open && !self.state.resource_search.query.is_empty()
+        if changed
+            && self.state.resource_search.open
+            && !self.state.resource_search.query.is_empty()
         {
             let query = self.state.resource_search.query.clone();
             return self.search_resources_command(query, source);
@@ -537,6 +541,9 @@ impl ErikaEngine {
         }
         #[cfg(feature = "bern-module-downloads")]
         {
+            if !self.state.features.downloads {
+                return Err(CommandError::new("module_disabled", "下载模块已停用"));
+            }
             erika_downloads_protocol::downloads::calls::open_add();
             erika_downloads_protocol::downloads::calls::read_link(magnet);
             Ok(())
@@ -562,6 +569,9 @@ impl ErikaEngine {
         }
         #[cfg(feature = "bern-module-downloads")]
         {
+            if !self.state.features.downloads {
+                return Err(CommandError::new("module_disabled", "下载模块已停用"));
+            }
             erika_downloads_protocol::downloads::calls::add(magnet);
             Ok(())
         }
@@ -609,7 +619,11 @@ impl ErikaEngine {
                     let params_preview: String = params.chars().take(240).collect();
                     lines.push(format!(
                         "- plugin_id=\"{}\", tool=\"{}\" ({}): {} | parameters={}",
-                        plugin.pack.id, plugin.pack.name, tool.name, tool.description, params_preview
+                        plugin.pack.id,
+                        plugin.pack.name,
+                        tool.name,
+                        tool.description,
+                        params_preview
                     ));
                 }
             }
@@ -673,7 +687,10 @@ impl ErikaEngine {
         } else {
             serde_json::from_str::<Value>(&args_json)
                 .map_err(|err| {
-                    CommandError::new("invalid_arguments", format!("args_json 不是合法 JSON：{err}"))
+                    CommandError::new(
+                        "invalid_arguments",
+                        format!("args_json 不是合法 JSON：{err}"),
+                    )
                 })?
                 .to_string()
         };
