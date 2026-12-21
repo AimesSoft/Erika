@@ -5,9 +5,6 @@
 #[cfg(liberika_kernel)]
 mod liberika;
 
-#[cfg(liberika_kernel)]
-mod router;
-
 mod web;
 
 use erika_protocol::erika::{
@@ -378,11 +375,11 @@ pub fn start() -> Option<Arc<dyn Kernel>> {
     }
     #[cfg(liberika_kernel)]
     {
-        let native = liberika::Liberika::install();
-        if bern::web_ui::page().is_some() {
-            return Some(router::Router::install(native, web::Web::install()));
-        }
-        Some(native)
+        // Primary native session always owns liberika directly. Each remote
+        // WebUI session creates its own isolated browser kernel via
+        // `start_web()`, so browser playback never hijacks or stops local
+        // desktop playback.
+        Some(liberika::Liberika::install())
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -392,6 +389,11 @@ pub fn start() -> Option<Arc<dyn Kernel>> {
     {
         None
     }
+}
+
+/// Start an isolated browser playback kernel for one connected WebUI session.
+pub fn start_web() -> Arc<dyn Kernel> {
+    web::Web::install()
 }
 
 #[derive(Debug)]

@@ -287,32 +287,32 @@ impl CachedPluginMeta {
                 .get("density")
                 .and_then(Value::as_str)
                 .and_then(overlays::color_named);
-            extensions.resource_search = ext
-                .get("resource_search")
-                .and_then(Value::as_object)
-                .map(|p| {
-                    let title = p
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let sources = p
-                        .get("sources")
-                        .and_then(Value::as_array)
-                        .map(|list| {
-                            list.iter()
-                                .filter_map(|s| {
-                                    let id = text_of(s, "id");
-                                    (!id.is_empty()).then(|| ResourceSearchSource {
-                                        name: text_of(s, "name"),
-                                        id,
+            extensions.resource_search =
+                ext.get("resource_search")
+                    .and_then(Value::as_object)
+                    .map(|p| {
+                        let title = p
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let sources = p
+                            .get("sources")
+                            .and_then(Value::as_array)
+                            .map(|list| {
+                                list.iter()
+                                    .filter_map(|s| {
+                                        let id = text_of(s, "id");
+                                        (!id.is_empty()).then(|| ResourceSearchSource {
+                                            name: text_of(s, "name"),
+                                            id,
+                                        })
                                     })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    extensions::ResourceSearchProvider { title, sources }
-                });
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        extensions::ResourceSearchProvider { title, sources }
+                    });
             extensions.agent_tools = ext
                 .get("agent_tools")
                 .and_then(Value::as_array)
@@ -323,10 +323,9 @@ impl CachedPluginMeta {
                             (!name.is_empty()).then(|| extensions::PluginAgentTool {
                                 name,
                                 description: text_of(t, "description"),
-                                parameters: t
-                                    .get("parameters")
-                                    .cloned()
-                                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                                parameters: t.get("parameters").cloned().unwrap_or_else(
+                                    || json!({ "type": "object", "properties": {} }),
+                                ),
                             })
                         })
                         .collect()
@@ -340,7 +339,8 @@ impl CachedPluginMeta {
                         .filter_map(|e| {
                             let id = text_of(e, "id");
                             let name = text_of(e, "name");
-                            (!id.is_empty() && !name.is_empty()).then(|| DanmakuEngineEntry { id, name })
+                            (!id.is_empty() && !name.is_empty())
+                                .then(|| DanmakuEngineEntry { id, name })
                         })
                         .collect()
                 })
@@ -903,10 +903,7 @@ impl Plugins {
             }
         }
         if out.len() < unique.len() {
-            let mut rest: Vec<String> = unique
-                .into_iter()
-                .filter(|id| !out.contains(id))
-                .collect();
+            let mut rest: Vec<String> = unique.into_iter().filter(|id| !out.contains(id)).collect();
             rest.sort_by_key(|id| order_key(id));
             out.extend(rest);
         }
@@ -960,8 +957,7 @@ impl Plugins {
         self.installed
             .iter()
             .filter(|plugin| {
-                self.enabled(&plugin.pack.id)
-                    && (plugin.loaded || !plugin.block_words.is_empty())
+                self.enabled(&plugin.pack.id) && (plugin.loaded || !plugin.block_words.is_empty())
             })
             .flat_map(|plugin| plugin.block_words.iter().cloned())
             .chain(self.filters.iter().cloned())
@@ -1071,7 +1067,11 @@ fn normalized_media_key(raw: &str) -> String {
         .replace('\\', "/")
 }
 
-fn relative_suffix_for(url: &str, base_dir_url: Option<&str>, folder_url: Option<&str>) -> Option<String> {
+fn relative_suffix_for(
+    url: &str,
+    base_dir_url: Option<&str>,
+    folder_url: Option<&str>,
+) -> Option<String> {
     if let Some(rel) = url.strip_prefix(EPK_BASE_PREFIX) {
         return Some(normalized_media_key(rel));
     }
@@ -1225,7 +1225,9 @@ impl PluginDocSource {
             if let Some(rel) = &rel_suffix {
                 seen.insert(rel.clone());
             }
-            let resolved = self.resolve_url(&raw_url).unwrap_or_else(|| raw_url.clone());
+            let resolved = self
+                .resolve_url(&raw_url)
+                .unwrap_or_else(|| raw_url.clone());
             seen.insert(resolved.clone());
             *image = MediaSource::new(resolved);
             if block.text == raw_url || looks_like_url(&block.text) {
@@ -1234,8 +1236,7 @@ impl PluginDocSource {
                     .iter()
                     .find(|item| {
                         let key = normalized_media_key(&item.src);
-                        item.src == raw_url
-                            || rel_suffix.as_deref() == Some(key.as_str())
+                        item.src == raw_url || rel_suffix.as_deref() == Some(key.as_str())
                     })
                     .map(|item| item.caption.trim().to_string())
                     .filter(|caption| !caption.is_empty());
@@ -1372,7 +1373,14 @@ mod market_readme_tests {
             .collect();
         assert_eq!(image_blocks.len(), 2);
         assert_eq!(image_blocks[1].text, "主展示");
-        assert!(image_blocks[1].image.as_ref().unwrap().url.ends_with("hero.gif"));
+        assert!(
+            image_blocks[1]
+                .image
+                .as_ref()
+                .unwrap()
+                .url
+                .ends_with("hero.gif")
+        );
     }
 }
 
@@ -1671,20 +1679,32 @@ impl ErikaEngine {
                 }
                 #[cfg(liberika_kernel)]
                 Done::Opening(_, Err(_)) => eprintln!("erika: opening profile unavailable"),
-                Done::Resolved(tag, answer) => self.resolver_fetched(tag, answer),
+                Done::Resolved(tag, answer) => {
+                    let sid = self
+                        .plugins
+                        .resolution
+                        .as_ref()
+                        .and_then(|r| r.session_id.clone());
+                    self.with_session(sid.as_deref(), |engine| {
+                        engine.resolver_fetched(tag, answer);
+                    });
+                }
                 Done::ResolvedDanmaku {
                     revision,
                     name,
                     result,
                 } => self.resolved_danmaku_fetched(revision, name, result),
                 Done::ResolveTimeout(tag) => {
-                    if self
+                    let sid = self
                         .plugins
                         .resolution
                         .as_ref()
-                        .is_some_and(|r| r.tag == tag)
-                    {
-                        self.check_resolution();
+                        .filter(|r| r.tag == tag)
+                        .map(|r| r.session_id.clone());
+                    if let Some(sid) = sid {
+                        self.with_session(sid.as_deref(), |engine| {
+                            engine.check_resolution();
+                        });
                     }
                 }
                 Done::SourceMetadata(work, report) => self.source_metadata_finished(work, report),
@@ -1743,7 +1763,9 @@ impl ErikaEngine {
                 plugin.entries = meta.entries;
                 plugin.block_words = meta.block_words;
             }
-            self.plugins.extensions.insert(id.to_string(), meta.extensions);
+            self.plugins
+                .extensions
+                .insert(id.to_string(), meta.extensions);
         } else {
             let hints = plugin.hints.clone();
             let mut ext = Extensions::default();
@@ -1755,8 +1777,7 @@ impl ErikaEngine {
             }
         }
         let should_boot = self.plugins.find(id).is_some_and(|p| {
-            p.is_eager_host(has_valid_cache)
-                || (self.state.video && p.is_playback_plugin())
+            p.is_eager_host(has_valid_cache) || (self.state.video && p.is_playback_plugin())
         });
         if should_boot
             && !self.plugins.runtimes.contains_key(id)
@@ -1776,12 +1797,7 @@ impl ErikaEngine {
         if plugin.pack.main.is_empty() || !plugin.loaded {
             return;
         }
-        let mut cached_extensions = self
-            .plugins
-            .extensions
-            .get(id)
-            .cloned()
-            .unwrap_or_default();
+        let mut cached_extensions = self.plugins.extensions.get(id).cloned().unwrap_or_default();
         cached_extensions.hud_layout = None;
         cached_extensions.window_drag = false;
         let meta = CachedPluginMeta {
@@ -1853,7 +1869,11 @@ impl ErikaEngine {
             .iter()
             .filter(|id| {
                 self.plugins.find(id).is_some_and(|p| p.is_playback_only())
-                    && !self.plugins.pending_actions.iter().any(|(pid, _)| pid == *id)
+                    && !self
+                        .plugins
+                        .pending_actions
+                        .iter()
+                        .any(|(pid, _)| pid == *id)
             })
             .cloned()
             .collect();
@@ -1882,7 +1902,11 @@ impl ErikaEngine {
                         .resolution
                         .as_ref()
                         .is_some_and(|r| r.plugin == id)
-                    && !self.plugins.pending_actions.iter().any(|(pid, _)| pid == id)
+                    && !self
+                        .plugins
+                        .pending_actions
+                        .iter()
+                        .any(|(pid, _)| pid == id)
             })
             .map(|plugin| plugin.pack.id.clone())
             .collect();
@@ -1913,8 +1937,7 @@ impl ErikaEngine {
         if !self.state.features.plugins || !self.plugins.enabled(id) {
             return false;
         }
-        if self.plugins.runtimes.contains_key(id)
-            && self.plugins.find(id).is_some_and(|p| p.loaded)
+        if self.plugins.runtimes.contains_key(id) && self.plugins.find(id).is_some_and(|p| p.loaded)
         {
             return true;
         }
@@ -1927,9 +1950,7 @@ impl ErikaEngine {
             }
             (plugin.pack.clone(), plugin.dir.clone())
         };
-        if !self.plugins.runtimes.contains_key(id)
-            && !self.plugins.starting_runtimes.contains(id)
-        {
+        if !self.plugins.runtimes.contains_key(id) && !self.plugins.starting_runtimes.contains(id) {
             self.plugins.waiting.retain(|w| w != id);
             let snapshot = self.plugin_snapshot(id);
             match start_runtime_blocking(&pack, &dir, &snapshot) {
@@ -2327,9 +2348,7 @@ impl ErikaEngine {
                     | Purpose::Danmaku(_)
                     | Purpose::DanmakuRender(_)
                     | Purpose::ResourceSearch(_)
-                    | Purpose::Tool(_) => {
-                        self.plugin_hook_answered(id, purpose, None, Some(error))
-                    }
+                    | Purpose::Tool(_) => self.plugin_hook_answered(id, purpose, None, Some(error)),
                     _ => eprintln!("erika: plugin {id}: {error}"),
                 }
                 return;
@@ -2432,21 +2451,20 @@ impl ErikaEngine {
             for entry in queued_actions {
                 self.invoke_action(id, &entry);
             }
-            let queued_suggest = if let Some((tag, name, waiting)) =
-                self.plugins.pending_suggest.as_mut()
-            {
-                if *tag == self.plugins.suggesting && waiting.remove(id) {
-                    let result = Some((*tag, name.clone()));
-                    if waiting.is_empty() {
-                        self.plugins.pending_suggest = None;
+            let queued_suggest =
+                if let Some((tag, name, waiting)) = self.plugins.pending_suggest.as_mut() {
+                    if *tag == self.plugins.suggesting && waiting.remove(id) {
+                        let result = Some((*tag, name.clone()));
+                        if waiting.is_empty() {
+                            self.plugins.pending_suggest = None;
+                        }
+                        result
+                    } else {
+                        None
                     }
-                    result
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
             if let Some((tag, name)) = queued_suggest {
                 let torrent = json!({ "name": name });
                 let snapshot = self.plugin_snapshot(id);
@@ -2600,9 +2618,7 @@ impl ErikaEngine {
             "processStart" if pack.has("system.override") => self.start_process(id, args),
             "processStop" if pack.has("system.override") => self.stop_process(id),
             "netFetch" if pack.has("network") => self.plugin_fetch(id, args),
-            "externalLoad" if pack.has("script.external") => {
-                self.plugin_external_load(id, args)
-            }
+            "externalLoad" if pack.has("script.external") => self.plugin_external_load(id, args),
             #[cfg(feature = "bern-module-anime")]
             "librarySetEpisodeWatched" if pack.has("library.write") => {
                 if let (Some(anime), Some(episode)) = (
@@ -2849,10 +2865,8 @@ impl ErikaEngine {
             }
             Some(spec) => {
                 if let Some(parsed) = parse_danmaku_engine_entry(spec, &pack.name) {
-                    if let Some(existing) = entry
-                        .danmaku_engines
-                        .iter_mut()
-                        .find(|e| e.id == parsed.id)
+                    if let Some(existing) =
+                        entry.danmaku_engines.iter_mut().find(|e| e.id == parsed.id)
                     {
                         existing.name = parsed.name;
                     } else {
@@ -2962,10 +2976,8 @@ impl ErikaEngine {
             ));
         }
         self.state.danmaku_engine = id.clone();
-        self.db.set_setting(
-            "danmaku.engine",
-            (!id.is_empty()).then_some(id.as_str()),
-        );
+        self.db
+            .set_setting("danmaku.engine", (!id.is_empty()).then_some(id.as_str()));
         self.reapply_active_danmaku_engine();
         Ok(())
     }
@@ -3104,8 +3116,9 @@ impl ErikaEngine {
             request.http_read_ahead_bytes = config.http_read_ahead_bytes;
             request.http_back_buffer_bytes = config.http_back_buffer_bytes;
             in_background(&self.plugins.inbox, move || {
-                let profile = liberika::opening::opening_profile_with_request(&request, seconds, 4.0)
-                    .map(|frames| json!(frames));
+                let profile =
+                    liberika::opening::opening_profile_with_request(&request, seconds, 4.0)
+                        .map(|frames| json!(frames));
                 vec![Done::Opening(revision, profile)]
             });
         }
@@ -3340,12 +3353,7 @@ impl ErikaEngine {
         }
     }
 
-    fn plugin_external_executed(
-        &mut self,
-        id: &str,
-        request: u64,
-        result: Result<Value, String>,
-    ) {
+    fn plugin_external_executed(&mut self, id: &str, request: u64, result: Result<Value, String>) {
         let Some(require_id) = self
             .plugins
             .runtimes
@@ -3787,7 +3795,11 @@ impl ErikaEngine {
             let saved_text = self.plugins.saved.text.get(id);
             let saved_switch = self.plugins.saved.switches.get(id);
             let mut by_page: Vec<(SettingsPage, Vec<PluginSettingEntry>)> = Vec::new();
-            for entry in plugin.entries.iter().filter(|entry| !overlays::in_menu(entry)) {
+            for entry in plugin
+                .entries
+                .iter()
+                .filter(|entry| !overlays::in_menu(entry))
+            {
                 let entry_id = text_of(entry, "id");
                 let raw_title = text_of(entry, "title");
                 let label = if raw_title.trim().is_empty() {
@@ -3795,90 +3807,93 @@ impl ErikaEngine {
                 } else {
                     raw_title
                 };
-                if entry_id.is_empty()
-                    || label.is_empty()
-                    || entry.get("colorSetting").is_some()
-                {
+                if entry_id.is_empty() || label.is_empty() || entry.get("colorSetting").is_some() {
                     continue;
                 }
-                let (kind, checked, value, prompt, options) =
-                    if let Some(setting) = entry.get("selectSetting").filter(|v| v.is_object()) {
-                        let options: Vec<PluginSettingOption> = setting
-                            .get("options")
-                            .and_then(Value::as_array)
-                            .map(|list| {
-                                list.iter()
-                                    .filter_map(|item| {
-                                        let opt_val = text_of(item, "value");
-                                        if opt_val.is_empty() {
-                                            return None;
-                                        }
-                                        let opt_label = text_of(item, "label");
-                                        Some(PluginSettingOption {
-                                            label: if opt_label.is_empty() {
-                                                opt_val.clone()
-                                            } else {
-                                                opt_label
-                                            },
-                                            value: opt_val,
-                                        })
+                let (kind, checked, value, prompt, options) = if let Some(setting) =
+                    entry.get("selectSetting").filter(|v| v.is_object())
+                {
+                    let options: Vec<PluginSettingOption> = setting
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|item| {
+                                    let opt_val = text_of(item, "value");
+                                    if opt_val.is_empty() {
+                                        return None;
+                                    }
+                                    let opt_label = text_of(item, "label");
+                                    Some(PluginSettingOption {
+                                        label: if opt_label.is_empty() {
+                                            opt_val.clone()
+                                        } else {
+                                            opt_label
+                                        },
+                                        value: opt_val,
                                     })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let fallback = {
-                            let def = text_of(setting, "default");
-                            if !def.is_empty() {
-                                def
-                            } else {
-                                options.first().map(|o| o.value.clone()).unwrap_or_default()
-                            }
-                        };
-                        let current = saved_text
-                            .and_then(|values| values.get(&entry_id).cloned())
-                            .unwrap_or(fallback);
-                        (PluginSettingKind::Select, false, current, String::new(), options)
-                    } else if let Some(setting) = entry.get("textSetting").filter(|v| v.is_object())
-                    {
-                        let secret = setting
-                            .get("secret")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let current = saved_text
-                            .and_then(|values| values.get(&entry_id).cloned())
-                            .unwrap_or_else(|| text_of(setting, "default"));
-                        let raw_hint = text_of(setting, "hintText");
-                        let prompt = if raw_hint.is_empty() {
-                            text_of(setting, "placeholder")
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let fallback = {
+                        let def = text_of(setting, "default");
+                        if !def.is_empty() {
+                            def
                         } else {
-                            raw_hint
-                        };
-                        let kind = if secret {
-                            PluginSettingKind::Secret
-                        } else {
-                            PluginSettingKind::Text
-                        };
-                        (kind, false, current, prompt, Vec::new())
-                    } else if let Some(enabled) = entry.get("enabled").filter(|v| v.is_boolean()) {
-                        let checked = saved_switch
-                            .and_then(|values| values.get(&entry_id).copied())
-                            .unwrap_or_else(|| enabled.as_bool().unwrap_or(false));
-                        (
-                            PluginSettingKind::Switch,
-                            checked,
-                            String::new(),
-                            String::new(),
-                            Vec::new(),
-                        )
-                    } else {
-                        (
-                            PluginSettingKind::Action,
-                            false,
-                            String::new(),
-                            String::new(),
-                            Vec::new(),
-                        )
+                            options.first().map(|o| o.value.clone()).unwrap_or_default()
+                        }
                     };
+                    let current = saved_text
+                        .and_then(|values| values.get(&entry_id).cloned())
+                        .unwrap_or(fallback);
+                    (
+                        PluginSettingKind::Select,
+                        false,
+                        current,
+                        String::new(),
+                        options,
+                    )
+                } else if let Some(setting) = entry.get("textSetting").filter(|v| v.is_object()) {
+                    let secret = setting
+                        .get("secret")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let current = saved_text
+                        .and_then(|values| values.get(&entry_id).cloned())
+                        .unwrap_or_else(|| text_of(setting, "default"));
+                    let raw_hint = text_of(setting, "hintText");
+                    let prompt = if raw_hint.is_empty() {
+                        text_of(setting, "placeholder")
+                    } else {
+                        raw_hint
+                    };
+                    let kind = if secret {
+                        PluginSettingKind::Secret
+                    } else {
+                        PluginSettingKind::Text
+                    };
+                    (kind, false, current, prompt, Vec::new())
+                } else if let Some(enabled) = entry.get("enabled").filter(|v| v.is_boolean()) {
+                    let checked = saved_switch
+                        .and_then(|values| values.get(&entry_id).copied())
+                        .unwrap_or_else(|| enabled.as_bool().unwrap_or(false));
+                    (
+                        PluginSettingKind::Switch,
+                        checked,
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                    )
+                } else {
+                    (
+                        PluginSettingKind::Action,
+                        false,
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                    )
+                };
                 let page = Self::settings_page_for(entry, &plugin.pack.category);
                 let item = PluginSettingEntry {
                     plugin_id: id.clone(),
@@ -3934,8 +3949,7 @@ impl ErikaEngine {
     }
 
     fn invoke_action(&mut self, id: &str, entry: &str) {
-        if self.plugins.runtimes.contains_key(id)
-            && self.plugins.find(id).is_some_and(|p| p.loaded)
+        if self.plugins.runtimes.contains_key(id) && self.plugins.find(id).is_some_and(|p| p.loaded)
         {
             let snapshot = self.plugin_snapshot(id);
             self.plugins.next_tag += 1;
@@ -4026,10 +4040,7 @@ impl ErikaEngine {
             }
         }
         let id = display_name
-            .or_else(|| {
-                path.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-            })
+            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_default();
         let installed_ids = self.plugins.installed_id_set();
         let known_names = self.plugins.known_plugin_names();
@@ -4332,7 +4343,10 @@ fn stage_plugin_source(url: &str) -> Result<(PathBuf, PathBuf), CommandError> {
     };
     match bern::files::list(url) {
         Ok(top) => {
-            if !top.iter().any(|entry| !entry.folder && entry.name == "pack.json") {
+            if !top
+                .iter()
+                .any(|entry| !entry.folder && entry.name == "pack.json")
+            {
                 return Err(CommandError::new(
                     "invalid_plugin",
                     "文件夹里没有 pack.json",
@@ -4382,7 +4396,9 @@ fn stage_plugin_source(url: &str) -> Result<(PathBuf, PathBuf), CommandError> {
             if !is_epk {
                 return Err(invalid());
             }
-            let file_name = std::path::Path::new(&name).file_name().ok_or_else(invalid)?;
+            let file_name = std::path::Path::new(&name)
+                .file_name()
+                .ok_or_else(invalid)?;
             let bytes = bern::files::read(url)
                 .map_err(|e| CommandError::new("invalid_plugin", e.message))?;
             let stage_dir = make_plugin_stage_dir()?;
@@ -4492,7 +4508,10 @@ mod tests {
                     }
                 };
                 let len = bytes.len() as u64;
-                Ok(bern::files::SourceFile::new(std::io::Cursor::new(bytes), len))
+                Ok(bern::files::SourceFile::new(
+                    std::io::Cursor::new(bytes),
+                    len,
+                ))
             }
             fn list(&self, url: &str) -> Result<Vec<bern::files::Entry>, CommandError> {
                 match url {
@@ -4533,7 +4552,10 @@ mod tests {
         // .epk file URI
         let (epk_path, epk_dir) =
             stage_plugin_source("mock-content-plugin://doc/sample.epk").expect("stage epk");
-        assert_eq!(epk_path.file_name().and_then(|n| n.to_str()), Some("sample.epk"));
+        assert_eq!(
+            epk_path.file_name().and_then(|n| n.to_str()),
+            Some("sample.epk")
+        );
         assert_eq!(std::fs::read(&epk_path).unwrap(), b"PK-stub");
         let _ = std::fs::remove_dir_all(epk_dir);
 
@@ -4548,8 +4570,14 @@ mod tests {
         // plugin folder URI with pack.json + subfolder
         let (dir_path, dir_cleanup) =
             stage_plugin_source("mock-content-plugin://tree/demo").expect("stage folder");
-        assert_eq!(std::fs::read(dir_path.join("pack.json")).unwrap(), br#"{"id":"demo"}"#);
-        assert_eq!(std::fs::read(dir_path.join("sub/main.js")).unwrap(), b"export default {}");
+        assert_eq!(
+            std::fs::read(dir_path.join("pack.json")).unwrap(),
+            br#"{"id":"demo"}"#
+        );
+        assert_eq!(
+            std::fs::read(dir_path.join("sub/main.js")).unwrap(),
+            b"export default {}"
+        );
         let _ = std::fs::remove_dir_all(dir_cleanup);
 
         // folder without pack.json is rejected

@@ -482,24 +482,35 @@ pub mod library {
 
     #[state]
     pub struct State {
+        #[per_session]
         pub shared_prompt: bool,
+        #[per_session]
         pub shared_connecting: bool,
+        #[per_session]
         #[content]
         pub shared_error: String,
         /// Mounting a dandanplay PC client's remote access, or editing the
         /// source `remote_editing` (0 while adding one): its name, address
         /// and whether it keeps an API key, which empty fields keep.
+        #[per_session]
         pub remote_prompt: bool,
+        #[per_session]
         pub remote_connecting: bool,
+        #[per_session]
         #[content]
         pub remote_error: String,
+        #[per_session]
         pub remote_editing: i64,
+        #[per_session]
         #[content]
         pub remote_name: String,
+        #[per_session]
         #[content]
         pub remote_address: String,
+        #[per_session]
         pub remote_has_token: bool,
         /// Counts the connections saved, which clears the fields typed.
+        #[per_session]
         pub remote_saved: i64,
         pub posters: Vec<LibraryPoster>,
         /// Changes when the unfiltered wall of any source (or its name) changes.
@@ -509,7 +520,9 @@ pub mod library {
         /// shows them only when there are some.
         pub recent: Vec<LibraryPoster>,
         pub has_recent: bool,
+        #[per_session]
         pub opened: String,
+        #[per_session]
         pub show: LibraryPoster,
         /// The folders the library scans, and whether there are any, or
         /// several (the wall can then show one of them).
@@ -519,11 +532,17 @@ pub mod library {
         /// The videos in the sources not matched to an episode.
         pub unmatched: Vec<LibraryFile>,
         pub unmatched_count: i64,
+        #[per_session]
         pub browsing: bool,
+        #[per_session]
         pub folder: LibraryFolder,
+        #[per_session]
         pub matching: Matching,
+        #[per_session]
         pub notice: Option<LibraryNotice>,
+        #[per_session]
         pub has_notice: bool,
+        #[per_session]
         pub notice_revision: i64,
         pub catalog_result: Option<CatalogReceipt>,
     }

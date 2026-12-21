@@ -162,6 +162,7 @@ pub mod downloads {
 
     #[state]
     pub struct State {
+        #[per_session]
         pub tab: DownloadTab,
         pub active: Vec<DownloadTask>,
         pub completed: Vec<DownloadTask>,
@@ -171,14 +172,19 @@ pub mod downloads {
         pub running: bool,
         /// Whether downloads run here at all.
         pub available: bool,
+        #[per_session]
         pub adding: AddSheet,
         /// The task to delete with its files once confirmed; 0 when none.
+        #[per_session]
         pub deleting: i64,
+        #[per_session]
         #[content]
         pub deleting_title: String,
         /// Whether finished downloads join the library.
         pub to_library: bool,
+        #[per_session]
         pub notice: Option<DownloadNotice>,
+        #[per_session]
         pub notice_revision: i64,
     }
 

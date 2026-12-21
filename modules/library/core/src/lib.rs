@@ -20,12 +20,12 @@ use bern::{CommandError, media::MediaSource, query::Answer};
 use erika_library_protocol::library::{
     self, FileNote, LibraryCrumb, LibraryDir, LibraryFile, LibraryFilter, LibraryFilterChip,
     LibraryFolder, LibraryLetter, LibraryListing, LibraryNotice, LibraryPoster, LibrarySort,
-    LibrarySourceRow, SourceContent, SourceStatus, State,
+    LibrarySourceRow, SourceContent, SourceStatus, State, field_index,
 };
 use erika_store::{Entry, Source};
 use matching::{Session, Video};
 use scan::{Matched, Scanned};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -34,18 +34,41 @@ const RECENT: usize = 8;
 
 /// What work on other threads came back with.
 enum Done {
-    SharedMount(u64, String, String, Result<Vec<shared::Video>, String>),
+    SharedMount(
+        Option<String>,
+        u64,
+        String,
+        String,
+        Result<Vec<shared::Video>, String>,
+    ),
     SharedRefresh(i64, String, Result<Vec<shared::Video>, String>),
     /// A dandanplay client was read for mounting (or editing source
     /// `editing`) under a name at an address, or for refreshing a source.
-    RemoteMount(u64, i64, String, String, Result<remote::Snapshot, String>),
+    RemoteMount(
+        Option<String>,
+        u64,
+        i64,
+        String,
+        String,
+        Result<remote::Snapshot, String>,
+    ),
     RemoteRefresh(i64, String, Result<remote::Snapshot, String>),
     #[cfg(not(target_arch = "wasm32"))]
     Scan(i64, ScanTicket, Scanned),
     #[cfg(not(target_arch = "wasm32"))]
     Match(i64, String, Matched),
-    Picker(matching::Reply),
+    Picker(Option<String>, matching::Reply),
     Catalog(catalog_api::Reply),
+}
+
+/// Per-session state and browsing/matching/dialog runtime isolated from the primary session.
+struct SessionSlot {
+    state: library::SessionState,
+    at: Option<(i64, Vec<String>)>,
+    session: Option<Session>,
+    notice_at: Option<web_time::Instant>,
+    shared_request: u64,
+    remote_request: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -112,8 +135,8 @@ pub struct LibraryEngine {
     metadata: erika_catalog::Client,
     /// Sources whose folder could not be read at the last scan.
     missing: HashSet<i64>,
-    /// Sources whose scan the user started, which say when it is done.
-    announce: HashSet<i64>,
+    /// Sources whose scan the user started, mapped to the originating session (`None` = primary).
+    announce: HashMap<i64, Option<String>>,
     /// Sources that received another scan request while already scanning or
     /// matching, so they run one follow-up scan as soon as the current pass ends.
     pending_rescan: HashSet<i64>,
@@ -147,6 +170,11 @@ pub struct LibraryEngine {
     poster_index: HashMap<String, usize>,
     listing_cache: Mutex<ListingCache>,
     notice_at: Option<web_time::Instant>,
+    remote_sessions: BTreeMap<String, SessionSlot>,
+    dirty_sessions: BTreeSet<String>,
+    extra_dirty_fields: BTreeSet<usize>,
+    active_session: Option<String>,
+    remote_folders_stale: bool,
 }
 
 /// Run `work` on another thread, handing what it sends to the engine,
@@ -530,7 +558,7 @@ impl LibraryEngine {
             match_runs: HashMap::new(),
             metadata: erika_catalog::Client::built_in("zh-CN").expect("built-in metadata endpoint"),
             missing: HashSet::new(),
-            announce: HashSet::new(),
+            announce: HashMap::new(),
             pending_rescan: HashSet::new(),
             retry_sources: HashSet::new(),
             next_retry_at: HashMap::new(),
@@ -548,10 +576,276 @@ impl LibraryEngine {
             poster_index: HashMap::new(),
             listing_cache: Mutex::new(ListingCache::default()),
             notice_at: None,
+            remote_sessions: BTreeMap::new(),
+            dirty_sessions: BTreeSet::new(),
+            extra_dirty_fields: BTreeSet::new(),
+            active_session: None,
+            remote_folders_stale: false,
         };
         engine.load_recent_only();
         engine.dirty = dirty::DirtyTracker::new(&engine.state);
         engine
+    }
+
+    fn new_session_slot(&self) -> SessionSlot {
+        SessionSlot {
+            state: library::SessionState {
+                shared_prompt: false,
+                shared_connecting: false,
+                shared_error: String::new(),
+                remote_prompt: false,
+                remote_connecting: false,
+                remote_error: String::new(),
+                remote_editing: 0,
+                remote_name: String::new(),
+                remote_address: String::new(),
+                remote_has_token: false,
+                remote_saved: 0,
+                opened: String::new(),
+                show: nothing(),
+                browsing: false,
+                folder: no_folder(),
+                matching: matching::closed(),
+                notice: None,
+                has_notice: false,
+                notice_revision: 0,
+            },
+            at: None,
+            session: None,
+            notice_at: None,
+            shared_request: 0,
+            remote_request: 0,
+        }
+    }
+
+    fn swap_session_slot(&mut self, slot: &mut SessionSlot) {
+        let library::SessionState {
+            shared_prompt,
+            shared_connecting,
+            shared_error,
+            remote_prompt,
+            remote_connecting,
+            remote_error,
+            remote_editing,
+            remote_name,
+            remote_address,
+            remote_has_token,
+            remote_saved,
+            opened,
+            show,
+            browsing,
+            folder,
+            matching,
+            notice,
+            has_notice,
+            notice_revision,
+        } = &mut slot.state;
+        std::mem::swap(&mut self.state.shared_prompt, shared_prompt);
+        std::mem::swap(&mut self.state.shared_connecting, shared_connecting);
+        std::mem::swap(&mut self.state.shared_error, shared_error);
+        std::mem::swap(&mut self.state.remote_prompt, remote_prompt);
+        std::mem::swap(&mut self.state.remote_connecting, remote_connecting);
+        std::mem::swap(&mut self.state.remote_error, remote_error);
+        std::mem::swap(&mut self.state.remote_editing, remote_editing);
+        std::mem::swap(&mut self.state.remote_name, remote_name);
+        std::mem::swap(&mut self.state.remote_address, remote_address);
+        std::mem::swap(&mut self.state.remote_has_token, remote_has_token);
+        std::mem::swap(&mut self.state.remote_saved, remote_saved);
+        std::mem::swap(&mut self.state.opened, opened);
+        std::mem::swap(&mut self.state.show, show);
+        std::mem::swap(&mut self.state.browsing, browsing);
+        std::mem::swap(&mut self.state.folder, folder);
+        std::mem::swap(&mut self.state.matching, matching);
+        std::mem::swap(&mut self.state.notice, notice);
+        std::mem::swap(&mut self.state.has_notice, has_notice);
+        std::mem::swap(&mut self.state.notice_revision, notice_revision);
+        std::mem::swap(&mut self.at, &mut slot.at);
+        std::mem::swap(&mut self.session, &mut slot.session);
+        std::mem::swap(&mut self.notice_at, &mut slot.notice_at);
+        std::mem::swap(&mut self.shared_request, &mut slot.shared_request);
+        std::mem::swap(&mut self.remote_request, &mut slot.remote_request);
+    }
+
+    fn record_session_diff(
+        &mut self,
+        session_id: &str,
+        before: &library::SessionState,
+        after: &library::SessionState,
+    ) {
+        let library::SessionState {
+            shared_prompt,
+            shared_connecting,
+            shared_error,
+            remote_prompt,
+            remote_connecting,
+            remote_error,
+            remote_editing,
+            remote_name,
+            remote_address,
+            remote_has_token,
+            remote_saved,
+            opened,
+            show,
+            browsing,
+            folder,
+            matching,
+            notice,
+            has_notice,
+            notice_revision,
+        } = after;
+        let mut changed = false;
+        macro_rules! diff {
+            ($field:ident, $idx:expr) => {
+                if before.$field != *$field {
+                    self.extra_dirty_fields.insert($idx);
+                    changed = true;
+                }
+            };
+        }
+        diff!(shared_prompt, field_index::SHARED_PROMPT);
+        diff!(shared_connecting, field_index::SHARED_CONNECTING);
+        diff!(shared_error, field_index::SHARED_ERROR);
+        diff!(remote_prompt, field_index::REMOTE_PROMPT);
+        diff!(remote_connecting, field_index::REMOTE_CONNECTING);
+        diff!(remote_error, field_index::REMOTE_ERROR);
+        diff!(remote_editing, field_index::REMOTE_EDITING);
+        diff!(remote_name, field_index::REMOTE_NAME);
+        diff!(remote_address, field_index::REMOTE_ADDRESS);
+        diff!(remote_has_token, field_index::REMOTE_HAS_TOKEN);
+        diff!(remote_saved, field_index::REMOTE_SAVED);
+        diff!(opened, field_index::OPENED);
+        diff!(show, field_index::SHOW);
+        diff!(browsing, field_index::BROWSING);
+        diff!(folder, field_index::FOLDER);
+        diff!(matching, field_index::MATCHING);
+        diff!(notice, field_index::NOTICE);
+        diff!(has_notice, field_index::HAS_NOTICE);
+        diff!(notice_revision, field_index::NOTICE_REVISION);
+        if changed {
+            self.dirty_sessions.insert(session_id.to_string());
+        }
+    }
+
+    fn sync_dirty(&mut self) {
+        if self.active_session.is_none() {
+            self.dirty.sync(&self.state);
+        }
+    }
+
+    pub(crate) fn current_task_session(&self) -> Option<String> {
+        if let Some(sid) = &self.active_session {
+            return Some(sid.clone());
+        }
+        if bern::current_is_primary_session() {
+            None
+        } else {
+            bern::current_session()
+        }
+    }
+
+    fn with_current_session<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        if self.active_session.is_some() || bern::current_is_primary_session() {
+            return body(self);
+        }
+        let session_id = bern::current_session();
+        self.with_session(session_id.as_deref(), body)
+    }
+
+    fn with_session<R>(
+        &mut self,
+        session_id: Option<&str>,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(sid) = session_id else {
+            return body(self);
+        };
+        if self.active_session.as_deref() == Some(sid) {
+            return body(self);
+        }
+        debug_assert!(
+            self.active_session.is_none(),
+            "cannot switch directly between two remote sessions"
+        );
+        let mut slot = self
+            .remote_sessions
+            .remove(sid)
+            .unwrap_or_else(|| self.new_session_slot());
+        let before = slot.state.clone();
+        self.swap_session_slot(&mut slot);
+        let prev_session = self.active_session.replace(sid.to_string());
+        let result = body(self);
+        self.active_session = prev_session;
+        self.swap_session_slot(&mut slot);
+        self.record_session_diff(sid, &before, &slot.state);
+        self.remote_sessions.insert(sid.to_string(), slot);
+        if self.active_session.is_none() {
+            if std::mem::take(&mut self.remote_folders_stale) {
+                self.refresh_other_folders(Some(sid));
+            }
+            self.dirty.sync(&self.state);
+        }
+        result
+    }
+
+    fn notify_for(&mut self, target_session: Option<&str>, notice: LibraryNotice) {
+        if self.active_session.as_deref() == target_session {
+            self.notify(notice);
+            return;
+        }
+        if self.active_session.is_some() {
+            return;
+        }
+        match target_session {
+            None => self.notify(notice),
+            Some(sid) if self.remote_sessions.contains_key(sid) => {
+                self.with_session(Some(sid), |this| this.notify(notice));
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn refresh_remote_folders(
+        &mut self,
+        sources: &[Source],
+        entries: &[Entry],
+        skip: Option<&str>,
+    ) {
+        if self.active_session.is_some() {
+            self.remote_folders_stale = true;
+            return;
+        }
+        let ids: Vec<String> = self
+            .remote_sessions
+            .iter()
+            .filter(|(sid, slot)| slot.at.is_some() && skip != Some(sid.as_str()))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in ids {
+            self.with_session(Some(&sid), |this| this.update_folder(sources, entries));
+        }
+    }
+
+    fn refresh_other_folders(&mut self, skip: Option<&str>) {
+        if self.active_session.is_some() {
+            self.remote_folders_stale = true;
+            return;
+        }
+        let primary_browsing = self.at.is_some();
+        let any_remote = self
+            .remote_sessions
+            .iter()
+            .any(|(sid, slot)| slot.at.is_some() && skip != Some(sid.as_str()));
+        if !primary_browsing && !any_remote {
+            return;
+        }
+        let sources = self.db.sources();
+        let entries = self.db.entries(None);
+        if primary_browsing {
+            self.update_folder(&sources, &entries);
+        }
+        if any_remote {
+            self.refresh_remote_folders(&sources, &entries, skip);
+        }
     }
 
     /// Lightweight cold-start projection: populates only the home page's
@@ -610,6 +904,9 @@ impl LibraryEngine {
     }
 
     fn save_last_source_path(&self) {
+        if self.active_session.is_some() {
+            return;
+        }
         match &self.at {
             Some((source, path)) => {
                 let raw = serde_json::json!({
@@ -626,7 +923,7 @@ impl LibraryEngine {
     }
 
     fn restore_saved_source_path(&mut self) {
-        if self.restored_source_path || !self.sources_only() {
+        if self.active_session.is_some() || self.restored_source_path || !self.sources_only() {
             return;
         }
         self.restored_source_path = true;
@@ -693,10 +990,8 @@ impl LibraryEngine {
                 dandanplay: source.kind == remote::KIND,
                 name: source.name.clone(),
                 content: content_of(&source.content),
-                location: root_of(source).map_or_else(
-                    || source.location.clone(),
-                    |root| root.display(),
-                ),
+                location: root_of(source)
+                    .map_or_else(|| source.location.clone(), |root| root.display()),
                 status: match self.busy.get(&source.id) {
                     Some(Busy::Scanning { done, total }) => SourceStatus::Scanning {
                         done: *done as i64,
@@ -766,6 +1061,11 @@ impl LibraryEngine {
 
         self.update_folder(&sources, &entries);
         self.update_matching();
+        if self.active_session.is_some() {
+            self.remote_folders_stale = true;
+        } else {
+            self.refresh_remote_folders(&sources, &entries, None);
+        }
     }
 
     fn update_matching(&mut self) {
@@ -1131,8 +1431,8 @@ impl LibraryEngine {
                     if failed {
                         self.missing.insert(id);
                         self.pending_rescan.remove(&id);
-                        if self.announce.remove(&id) {
-                            self.notify(LibraryNotice::FolderUnreadable);
+                        if let Some(target) = self.announce.remove(&id) {
+                            self.notify_for(target.as_deref(), LibraryNotice::FolderUnreadable);
                         }
                     } else {
                         self.missing.remove(&id);
@@ -1148,8 +1448,8 @@ impl LibraryEngine {
             self.busy.remove(&id);
             self.pending_rescan.remove(&id);
             self.missing.insert(id);
-            if self.announce.remove(&id) {
-                self.notify(LibraryNotice::FolderUnreadable);
+            if let Some(target) = self.announce.remove(&id) {
+                self.notify_for(target.as_deref(), LibraryNotice::FolderUnreadable);
             }
         }
         changed
@@ -1397,17 +1697,20 @@ impl LibraryEngine {
 
     /// Source `id` is scanned and matched: say so when the user asked.
     fn finish(&mut self, id: i64) {
-        if !self.announce.remove(&id) {
+        let Some(target) = self.announce.remove(&id) else {
             return;
-        }
+        };
         let Some(source) = self.db.sources().into_iter().find(|source| source.id == id) else {
             return;
         };
-        self.notify(LibraryNotice::Scanned {
-            name: source.name,
-            files: source.files,
-            unmatched: source.unmatched,
-        });
+        self.notify_for(
+            target.as_deref(),
+            LibraryNotice::Scanned {
+                name: source.name,
+                files: source.files,
+                unmatched: source.unmatched,
+            },
+        );
     }
 
     /// Take in what the other threads came back with.
@@ -1426,166 +1729,210 @@ impl LibraryEngine {
             }
             any = true;
             for done in done {
-            match done {
-                Done::SharedMount(request, name, address, result) => {
-                    if request != self.shared_request || !self.state.shared_prompt {
-                        continue;
-                    }
-                    self.state.shared_connecting = false;
-                    match result {
-                        Ok(videos) => {
-                            if let Some(id) =
-                                self.db.add_source(shared::KIND, &name, &address, "anime")
-                            {
-                                self.import_shared(id, &videos);
-                                self.missing.remove(&id);
-                                self.state.shared_prompt = false;
-                                self.state.shared_error.clear();
-                                changed = true;
-                            } else {
-                                self.state.shared_error = "无法保存共享媒体来源，请重试".into();
+                match done {
+                    Done::SharedMount(session, request, name, address, result) => {
+                        let apply = |this: &mut Self| -> bool {
+                            if request != this.shared_request || !this.state.shared_prompt {
+                                return false;
                             }
-                        }
-                        Err(error) => self.state.shared_error = error,
-                    }
-                }
-                Done::SharedRefresh(id, address, result) => {
-                    // A removed source's ID may have been reused by a different source.
-                    if !self.db.sources().iter().any(|source| {
-                        source.id == id && source.kind == shared::KIND && source.location == address
-                    }) {
-                        continue;
-                    }
-                    self.busy.remove(&id);
-                    match result {
-                        Ok(videos) => {
-                            self.import_shared(id, &videos);
-                            self.missing.remove(&id);
-                            changed = true;
-                            self.complete_or_rescan(id);
-                        }
-                        Err(_) => {
-                            self.missing.insert(id);
-                            self.pending_rescan.remove(&id);
-                            self.announce.remove(&id);
-                        }
-                    }
-                }
-                Done::RemoteMount(request, editing, name, address, result) => {
-                    if request != self.remote_request || !self.state.remote_prompt {
-                        continue;
-                    }
-                    self.state.remote_connecting = false;
-                    let snapshot = match result {
-                        Ok(snapshot) => snapshot,
-                        Err(error) => {
-                            self.state.remote_error = error;
-                            continue;
-                        }
-                    };
-                    let id = if editing > 0 {
-                        if !self.db.sources().iter().any(|source| source.id == editing) {
-                            self.state.remote_error = "这个来源已经被移除了".into();
-                            continue;
-                        }
-                        self.db.set_source(editing, &name, &address);
-                        Some(editing)
-                    } else {
-                        self.db.add_source(remote::KIND, &name, &address, "anime")
-                    };
-                    let Some(id) = id else {
-                        self.state.remote_error = "无法保存弹弹play共享媒体来源，请重试".into();
-                        continue;
-                    };
-                    self.db.set_setting(
-                        &remote::token_setting(id),
-                        Some(snapshot.token.as_str()).filter(|token| !token.is_empty()),
-                    );
-                    self.import_remote(id, &snapshot);
-                    self.missing.remove(&id);
-                    self.state.remote_prompt = false;
-                    self.state.remote_error.clear();
-                    self.state.remote_editing = 0;
-                    self.state.remote_saved += 1;
-                    self.announce.insert(id);
-                    self.start_matching(id);
-                    changed = true;
-                }
-                Done::RemoteRefresh(id, address, result) => {
-                    // A removed source's ID may have been reused by a different source.
-                    if !self.db.sources().iter().any(|source| {
-                        source.id == id && source.kind == remote::KIND && source.location == address
-                    }) {
-                        continue;
-                    }
-                    self.busy.remove(&id);
-                    match result {
-                        Ok(snapshot) => {
-                            self.import_remote(id, &snapshot);
-                            self.missing.remove(&id);
-                            changed = true;
-                            self.start_matching(id);
-                        }
-                        Err(_) => {
-                            self.missing.insert(id);
-                            self.pending_rescan.remove(&id);
-                            self.announce.remove(&id);
-                        }
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                Done::Scan(id, ticket, event) => {
-                    changed |= self.took_scan(id, &ticket, event);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                Done::Match(id, generation, event) => {
-                    if !self
-                        .match_runs
-                        .get(&id)
-                        .is_some_and(|run| run.id == generation)
-                    {
-                        continue;
-                    }
-                    match event {
-                        Matched::Resolved {
-                            job,
-                            danmaku_revision,
-                            report,
-                        } => {
-                            match self
-                                .db
-                                .catalog_finish_resolution(&job, danmaku_revision, &report)
-                            {
-                                Ok(finished) => {
-                                    changed = true;
-                                    if finished.state == "retry" && finished.next_attempt > 0 {
-                                        self.record_retry_at(id, finished.next_attempt);
+                            this.state.shared_connecting = false;
+                            match result {
+                                Ok(videos) => {
+                                    if let Some(id) =
+                                        this.db.add_source(shared::KIND, &name, &address, "anime")
+                                    {
+                                        this.import_shared(id, &videos);
+                                        this.missing.remove(&id);
+                                        this.state.shared_prompt = false;
+                                        this.state.shared_error.clear();
+                                        true
+                                    } else {
+                                        this.state.shared_error =
+                                            "无法保存共享媒体来源，请重试".into();
+                                        false
                                     }
                                 }
                                 Err(error) => {
-                                    eprintln!("erika: recognition result rejected: {error}")
+                                    this.state.shared_error = error;
+                                    false
                                 }
                             }
-                            if let Some(run) = self.match_runs.get_mut(&id) {
-                                run.done += 1;
-                                self.busy.insert(
-                                    id,
-                                    Busy::Matching {
-                                        done: run.done,
-                                        total: run.total,
-                                    },
-                                );
+                        };
+                        changed |= match session {
+                            None => apply(self),
+                            Some(sid) if self.remote_sessions.contains_key(&sid) => {
+                                self.with_session(Some(&sid), apply)
+                            }
+                            Some(_) => false,
+                        };
+                    }
+                    Done::SharedRefresh(id, address, result) => {
+                        // A removed source's ID may have been reused by a different source.
+                        if !self.db.sources().iter().any(|source| {
+                            source.id == id
+                                && source.kind == shared::KIND
+                                && source.location == address
+                        }) {
+                            continue;
+                        }
+                        self.busy.remove(&id);
+                        match result {
+                            Ok(videos) => {
+                                self.import_shared(id, &videos);
+                                self.missing.remove(&id);
+                                changed = true;
+                                self.complete_or_rescan(id);
+                            }
+                            Err(_) => {
+                                self.missing.insert(id);
+                                self.pending_rescan.remove(&id);
+                                self.announce.remove(&id);
                             }
                         }
-                        Matched::Finished => self.next_matching_batch(id),
+                    }
+                    Done::RemoteMount(session, request, editing, name, address, result) => {
+                        let apply = |this: &mut Self| -> Option<i64> {
+                            if request != this.remote_request || !this.state.remote_prompt {
+                                return None;
+                            }
+                            this.state.remote_connecting = false;
+                            let snapshot = match result {
+                                Ok(snapshot) => snapshot,
+                                Err(error) => {
+                                    this.state.remote_error = error;
+                                    return None;
+                                }
+                            };
+                            let id = if editing > 0 {
+                                if !this.db.sources().iter().any(|source| source.id == editing) {
+                                    this.state.remote_error = "这个来源已经被移除了".into();
+                                    return None;
+                                }
+                                this.db.set_source(editing, &name, &address);
+                                Some(editing)
+                            } else {
+                                this.db.add_source(remote::KIND, &name, &address, "anime")
+                            };
+                            let Some(id) = id else {
+                                this.state.remote_error =
+                                    "无法保存弹弹play共享媒体来源，请重试".into();
+                                return None;
+                            };
+                            this.db.set_setting(
+                                &remote::token_setting(id),
+                                Some(snapshot.token.as_str()).filter(|token| !token.is_empty()),
+                            );
+                            this.import_remote(id, &snapshot);
+                            this.missing.remove(&id);
+                            this.state.remote_prompt = false;
+                            this.state.remote_error.clear();
+                            this.state.remote_editing = 0;
+                            this.state.remote_saved += 1;
+                            Some(id)
+                        };
+                        let mounted_id = match session.as_deref() {
+                            None => apply(self),
+                            Some(sid) if self.remote_sessions.contains_key(sid) => {
+                                self.with_session(Some(sid), apply)
+                            }
+                            Some(_) => None,
+                        };
+                        if let Some(id) = mounted_id {
+                            self.announce.insert(id, session);
+                            self.start_matching(id);
+                            changed = true;
+                        }
+                    }
+                    Done::RemoteRefresh(id, address, result) => {
+                        // A removed source's ID may have been reused by a different source.
+                        if !self.db.sources().iter().any(|source| {
+                            source.id == id
+                                && source.kind == remote::KIND
+                                && source.location == address
+                        }) {
+                            continue;
+                        }
+                        self.busy.remove(&id);
+                        match result {
+                            Ok(snapshot) => {
+                                self.import_remote(id, &snapshot);
+                                self.missing.remove(&id);
+                                changed = true;
+                                self.start_matching(id);
+                            }
+                            Err(_) => {
+                                self.missing.insert(id);
+                                self.pending_rescan.remove(&id);
+                                self.announce.remove(&id);
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Done::Scan(id, ticket, event) => {
+                        changed |= self.took_scan(id, &ticket, event);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Done::Match(id, generation, event) => {
+                        if !self
+                            .match_runs
+                            .get(&id)
+                            .is_some_and(|run| run.id == generation)
+                        {
+                            continue;
+                        }
+                        match event {
+                            Matched::Resolved {
+                                job,
+                                danmaku_revision,
+                                report,
+                            } => {
+                                match self.db.catalog_finish_resolution(
+                                    &job,
+                                    danmaku_revision,
+                                    &report,
+                                ) {
+                                    Ok(finished) => {
+                                        changed = true;
+                                        if finished.state == "retry" && finished.next_attempt > 0 {
+                                            self.record_retry_at(id, finished.next_attempt);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        eprintln!("erika: recognition result rejected: {error}")
+                                    }
+                                }
+                                if let Some(run) = self.match_runs.get_mut(&id) {
+                                    run.done += 1;
+                                    self.busy.insert(
+                                        id,
+                                        Busy::Matching {
+                                            done: run.done,
+                                            total: run.total,
+                                        },
+                                    );
+                                }
+                            }
+                            Matched::Finished => self.next_matching_batch(id),
+                        }
+                    }
+                    Done::Picker(session, reply) => match session {
+                        None => {
+                            self.take_picker(reply);
+                            self.update_matching();
+                        }
+                        Some(sid) if self.remote_sessions.contains_key(&sid) => {
+                            self.with_session(Some(&sid), |this| {
+                                this.take_picker(reply);
+                                this.update_matching();
+                            });
+                        }
+                        Some(_) => {}
+                    },
+                    Done::Catalog(reply) => {
+                        changed |= self.take_api(reply);
                     }
                 }
-                Done::Picker(reply) => self.take_picker(reply),
-                Done::Catalog(reply) => {
-                    changed |= self.take_api(reply);
-                }
             }
-        }
         }
         if !any {
             return false;
@@ -1676,7 +2023,7 @@ impl LibraryEngine {
         ))
     }
 
-    fn with_session(&mut self, change: impl FnOnce(&mut Session)) {
+    fn with_matching_session(&mut self, change: impl FnOnce(&mut Session)) {
         if let Some(session) = self.session.as_mut() {
             change(session);
         }
@@ -2026,23 +2373,27 @@ impl library::Commands for LibraryEngine {
         Ok(())
     }
     fn open(&mut self, id: String) -> Result<(), CommandError> {
-        self.open_poster(id, false)
+        self.with_current_session(|this| this.open_poster(id, false))
     }
 
     fn open_recent(&mut self, id: String) -> Result<(), CommandError> {
-        self.open_poster(id, true)
+        self.with_current_session(|this| this.open_poster(id, true))
     }
 
     fn prefetch(&mut self, id: String) -> Result<(), CommandError> {
-        if let Some(show) = self.resolve_poster(&id) {
-            library::emit::prefetch(show.id);
-        }
-        Ok(())
+        self.with_current_session(|this| {
+            if let Some(show) = this.resolve_poster(&id) {
+                library::emit::prefetch(show.id);
+            }
+            Ok(())
+        })
     }
 
     fn close(&mut self) -> Result<(), CommandError> {
-        self.state.opened.clear();
-        Ok(())
+        self.with_current_session(|this| {
+            this.state.opened.clear();
+            Ok(())
+        })
     }
 
     fn history_changed(&mut self) -> Result<(), CommandError> {
@@ -2052,7 +2403,7 @@ impl library::Commands for LibraryEngine {
         } else {
             self.load_recent_only();
         }
-        self.dirty.sync(&self.state);
+        self.sync_dirty();
         Ok(())
     }
 
@@ -2077,7 +2428,7 @@ impl library::Commands for LibraryEngine {
             }
             self.load_recent_only();
         }
-        self.dirty.sync(&self.state);
+        self.sync_dirty();
         Ok(())
     }
 
@@ -2086,130 +2437,146 @@ impl library::Commands for LibraryEngine {
         folder: MediaSource,
         content: SourceContent,
     ) -> Result<(), CommandError> {
-        if cfg!(target_arch = "wasm32") {
-            self.notify(LibraryNotice::CannotScan);
-            return Ok(());
-        }
-        let (location, name) = if let Some(path) = bern::files::file_path(&folder.url) {
-            if !path.is_dir() {
-                self.notify(LibraryNotice::FolderUnreadable);
+        self.with_current_session(|this| {
+            if cfg!(target_arch = "wasm32") {
+                this.notify(LibraryNotice::CannotScan);
                 return Ok(());
             }
-            let location = MediaSource::file(&path).url;
-            let name = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-            (location, name)
-        } else if is_local_folder_url(&folder.url) {
-            if bern::files::list(&folder.url).is_err() {
-                self.notify(LibraryNotice::FolderUnreadable);
+            let (location, name) = if let Some(path) = bern::files::file_path(&folder.url) {
+                if !path.is_dir() {
+                    this.notify(LibraryNotice::FolderUnreadable);
+                    return Ok(());
+                }
+                let location = MediaSource::file(&path).url;
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                (location, name)
+            } else if is_local_folder_url(&folder.url) {
+                if bern::files::list(&folder.url).is_err() {
+                    this.notify(LibraryNotice::FolderUnreadable);
+                    return Ok(());
+                }
+                let location = folder.url.clone();
+                let name = bern::files::name(&folder.url)
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| content_folder_name(&folder.url))
+                    .unwrap_or_else(|| folder.url.clone());
+                (location, name)
+            } else {
+                this.notify(LibraryNotice::FolderUnreadable);
                 return Ok(());
+            };
+            if let Some(id) = this
+                .db
+                .add_source("folder", &name, &location, content_text(&content))
+            {
+                let session = this.current_task_session();
+                this.announce.insert(id, session);
+                this.retry_sources.insert(id);
+                this.start_scan(id);
             }
-            let location = folder.url.clone();
-            let name = bern::files::name(&folder.url)
-                .filter(|name| !name.is_empty())
-                .or_else(|| content_folder_name(&folder.url))
-                .unwrap_or_else(|| folder.url.clone());
-            (location, name)
-        } else {
-            self.notify(LibraryNotice::FolderUnreadable);
-            return Ok(());
-        };
-        if let Some(id) = self
-            .db
-            .add_source("folder", &name, &location, content_text(&content))
-        {
-            self.announce.insert(id);
-            self.retry_sources.insert(id);
-            self.start_scan(id);
-        }
-        self.load();
-        self.dirty.sync(&self.state);
-        Ok(())
+            this.load();
+            this.sync_dirty();
+            Ok(())
+        })
     }
 
     fn open_shared_mount(&mut self) -> Result<(), CommandError> {
-        self.shared_request += 1;
-        self.state.shared_prompt = true;
-        self.state.shared_connecting = false;
-        self.state.shared_error.clear();
-        Ok(())
+        self.with_current_session(|this| {
+            this.shared_request += 1;
+            this.state.shared_prompt = true;
+            this.state.shared_connecting = false;
+            this.state.shared_error.clear();
+            Ok(())
+        })
     }
 
     fn cancel_shared_mount(&mut self) -> Result<(), CommandError> {
-        self.shared_request += 1;
-        self.state.shared_prompt = false;
-        self.state.shared_connecting = false;
-        self.state.shared_error.clear();
-        Ok(())
+        self.with_current_session(|this| {
+            this.shared_request += 1;
+            this.state.shared_prompt = false;
+            this.state.shared_connecting = false;
+            this.state.shared_error.clear();
+            Ok(())
+        })
     }
 
     fn mount_shared(&mut self, name: String, address: String) -> Result<(), CommandError> {
-        if self.state.shared_connecting {
-            return Ok(());
-        }
-        self.state.shared_prompt = true;
-        self.state.shared_error.clear();
-        let address = match shared::address(&address) {
-            Ok(address) => address,
-            Err(error) => {
-                self.state.shared_error = error;
+        self.with_current_session(|this| {
+            if this.state.shared_connecting {
                 return Ok(());
             }
-        };
-        let name = if name.trim().is_empty() {
-            address.clone()
-        } else {
-            name.trim().to_owned()
-        };
-        self.shared_request += 1;
-        let request = self.shared_request;
-        self.state.shared_connecting = true;
-        in_background(&self.inbox, move |send| {
-            let result = shared::fetch(&address);
-            send(Done::SharedMount(request, name, address, result));
-        });
-        Ok(())
+            this.state.shared_prompt = true;
+            this.state.shared_error.clear();
+            let address = match shared::address(&address) {
+                Ok(address) => address,
+                Err(error) => {
+                    this.state.shared_error = error;
+                    return Ok(());
+                }
+            };
+            let name = if name.trim().is_empty() {
+                address.clone()
+            } else {
+                name.trim().to_owned()
+            };
+            this.shared_request += 1;
+            let request = this.shared_request;
+            let session = this.current_task_session();
+            this.state.shared_connecting = true;
+            in_background(&this.inbox, move |send| {
+                let result = shared::fetch(&address);
+                send(Done::SharedMount(session, request, name, address, result));
+            });
+            Ok(())
+        })
     }
 
     fn open_remote_mount(&mut self) -> Result<(), CommandError> {
-        self.remote_request += 1;
-        self.state.remote_prompt = true;
-        self.state.remote_connecting = false;
-        self.state.remote_error.clear();
-        self.state.remote_editing = 0;
-        self.state.remote_name.clear();
-        self.state.remote_address.clear();
-        self.state.remote_has_token = false;
-        Ok(())
+        self.with_current_session(|this| {
+            this.remote_request += 1;
+            this.state.remote_prompt = true;
+            this.state.remote_connecting = false;
+            this.state.remote_error.clear();
+            this.state.remote_editing = 0;
+            this.state.remote_name.clear();
+            this.state.remote_address.clear();
+            this.state.remote_has_token = false;
+            Ok(())
+        })
     }
 
     fn edit_remote(&mut self, source: i64) -> Result<(), CommandError> {
-        let known = self
-            .db
-            .sources()
-            .into_iter()
-            .find(|known| known.id == source && known.kind == remote::KIND)
-            .ok_or_else(unknown_source)?;
-        self.remote_request += 1;
-        self.state.remote_prompt = true;
-        self.state.remote_connecting = false;
-        self.state.remote_error.clear();
-        self.state.remote_editing = source;
-        self.state.remote_name = known.name;
-        self.state.remote_address = known.location;
-        self.state.remote_has_token = self.db.setting(&remote::token_setting(source)).is_some();
-        Ok(())
+        self.with_current_session(|this| {
+            let known = this
+                .db
+                .sources()
+                .into_iter()
+                .find(|known| known.id == source && known.kind == remote::KIND)
+                .ok_or_else(unknown_source)?;
+            this.remote_request += 1;
+            this.state.remote_prompt = true;
+            this.state.remote_connecting = false;
+            this.state.remote_error.clear();
+            this.state.remote_editing = source;
+            this.state.remote_name = known.name;
+            this.state.remote_address = known.location;
+            this.state.remote_has_token = this.db.setting(&remote::token_setting(source)).is_some();
+            Ok(())
+        })
     }
 
     fn cancel_remote_mount(&mut self) -> Result<(), CommandError> {
-        self.remote_request += 1;
-        self.state.remote_prompt = false;
-        self.state.remote_connecting = false;
-        self.state.remote_error.clear();
-        self.state.remote_editing = 0;
-        Ok(())
+        self.with_current_session(|this| {
+            this.remote_request += 1;
+            this.state.remote_prompt = false;
+            this.state.remote_connecting = false;
+            this.state.remote_error.clear();
+            this.state.remote_editing = 0;
+            Ok(())
+        })
     }
 
     fn mount_remote(
@@ -2218,336 +2585,394 @@ impl library::Commands for LibraryEngine {
         address: String,
         token: String,
     ) -> Result<(), CommandError> {
-        if self.state.remote_connecting {
-            return Ok(());
-        }
-        self.state.remote_prompt = true;
-        self.state.remote_error.clear();
-        let editing = self.state.remote_editing;
-        let known = self
-            .db
-            .sources()
-            .into_iter()
-            .find(|known| editing > 0 && known.id == editing);
-        let address = match (address.trim(), &known) {
-            ("", Some(known)) => known.location.clone(),
-            (address, _) => match erika_dandanplay::remote::address(address) {
-                Ok(address) => address,
-                Err(error) => {
-                    self.state.remote_error = error;
-                    return Ok(());
-                }
-            },
-        };
-        if editing > 0
-            && self.db.sources().iter().any(|other| {
-                other.id != editing && other.kind == remote::KIND && other.location == address
-            })
-        {
-            self.state.remote_error = "这个地址已经挂载过了".into();
-            return Ok(());
-        }
-        let name = match (name.trim(), &known) {
-            ("", Some(known)) => known.name.clone(),
-            ("", None) => address.clone(),
-            (name, _) => name.to_owned(),
-        };
-        let token = match token.trim() {
-            "" if editing > 0 => self
+        self.with_current_session(|this| {
+            if this.state.remote_connecting {
+                return Ok(());
+            }
+            this.state.remote_prompt = true;
+            this.state.remote_error.clear();
+            let editing = this.state.remote_editing;
+            let known = this
                 .db
-                .setting(&remote::token_setting(editing))
-                .unwrap_or_default(),
-            token => token.to_owned(),
-        };
-        self.remote_request += 1;
-        let request = self.remote_request;
-        self.state.remote_connecting = true;
-        in_background(&self.inbox, move |send| {
-            let result = remote::fetch(&address, &token);
-            send(Done::RemoteMount(request, editing, name, address, result));
-        });
-        Ok(())
+                .sources()
+                .into_iter()
+                .find(|known| editing > 0 && known.id == editing);
+            let address = match (address.trim(), &known) {
+                ("", Some(known)) => known.location.clone(),
+                (address, _) => match erika_dandanplay::remote::address(address) {
+                    Ok(address) => address,
+                    Err(error) => {
+                        this.state.remote_error = error;
+                        return Ok(());
+                    }
+                },
+            };
+            if editing > 0
+                && this.db.sources().iter().any(|other| {
+                    other.id != editing && other.kind == remote::KIND && other.location == address
+                })
+            {
+                this.state.remote_error = "这个地址已经挂载过了".into();
+                return Ok(());
+            }
+            let name = match (name.trim(), &known) {
+                ("", Some(known)) => known.name.clone(),
+                ("", None) => address.clone(),
+                (name, _) => name.to_owned(),
+            };
+            let token = match token.trim() {
+                "" if editing > 0 => this
+                    .db
+                    .setting(&remote::token_setting(editing))
+                    .unwrap_or_default(),
+                token => token.to_owned(),
+            };
+            this.remote_request += 1;
+            let request = this.remote_request;
+            let session = this.current_task_session();
+            this.state.remote_connecting = true;
+            in_background(&this.inbox, move |send| {
+                let result = remote::fetch(&address, &token);
+                send(Done::RemoteMount(
+                    session, request, editing, name, address, result,
+                ));
+            });
+            Ok(())
+        })
     }
 
     fn set_content(&mut self, source: i64, content: SourceContent) -> Result<(), CommandError> {
-        let known = self
-            .db
-            .sources()
-            .into_iter()
-            .find(|known| known.id == source)
-            .ok_or_else(unknown_source)?;
-        self.db.set_source_content(source, content_text(&content));
-        self.notify(LibraryNotice::Retyped {
-            name: known.name,
-            content,
-        });
-        self.retry_sources.insert(source);
-        if self.busy.contains_key(&source) {
-            self.pending_rescan.insert(source);
-        } else {
-            self.start_matching(source);
-        }
-        self.load();
-        Ok(())
+        self.with_current_session(|this| {
+            let known = this
+                .db
+                .sources()
+                .into_iter()
+                .find(|known| known.id == source)
+                .ok_or_else(unknown_source)?;
+            this.db.set_source_content(source, content_text(&content));
+            this.notify(LibraryNotice::Retyped {
+                name: known.name,
+                content,
+            });
+            this.retry_sources.insert(source);
+            if this.busy.contains_key(&source) {
+                this.pending_rescan.insert(source);
+            } else {
+                this.start_matching(source);
+            }
+            this.load();
+            Ok(())
+        })
     }
 
     fn rescan(&mut self, source: i64) -> Result<(), CommandError> {
-        self.ensure_full_loaded();
-        if !self.db.sources().iter().any(|known| known.id == source) {
-            return Err(unknown_source());
-        }
-        self.announce.insert(source);
-        self.retry_sources.insert(source);
-        self.start_scan(source);
-        self.load_status();
-        Ok(())
+        self.with_current_session(|this| {
+            this.ensure_full_loaded();
+            if !this.db.sources().iter().any(|known| known.id == source) {
+                return Err(unknown_source());
+            }
+            let session = this.current_task_session();
+            this.announce.insert(source, session);
+            this.retry_sources.insert(source);
+            this.start_scan(source);
+            this.load_status();
+            Ok(())
+        })
     }
 
     fn remove_source(&mut self, source: i64) -> Result<(), CommandError> {
-        let known = self
-            .db
-            .sources()
-            .into_iter()
-            .find(|known| known.id == source)
-            .ok_or_else(unknown_source)?;
-        self.db.remove_source(source);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.scans.remove(&source);
-            self.match_runs.remove(&source);
-        }
-        self.db.set_setting(&remote::token_setting(source), None);
-        if self.saved_source_path().is_some_and(|(id, _)| id == source) {
-            self.db.set_setting(LAST_SOURCE_PATH_SETTING, None);
-        }
-        self.busy.remove(&source);
-        self.pending_rescan.remove(&source);
-        self.retry_sources.remove(&source);
-        self.next_retry_at.remove(&source);
-        self.missing.remove(&source);
-        self.notify(LibraryNotice::Removed { name: known.name });
-        self.load();
-        library::emit::files_changed();
-        Ok(())
+        self.with_current_session(|this| {
+            let known = this
+                .db
+                .sources()
+                .into_iter()
+                .find(|known| known.id == source)
+                .ok_or_else(unknown_source)?;
+            this.db.remove_source(source);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                this.scans.remove(&source);
+                this.match_runs.remove(&source);
+            }
+            this.db.set_setting(&remote::token_setting(source), None);
+            if this.saved_source_path().is_some_and(|(id, _)| id == source) {
+                this.db.set_setting(LAST_SOURCE_PATH_SETTING, None);
+            }
+            this.busy.remove(&source);
+            this.pending_rescan.remove(&source);
+            this.retry_sources.remove(&source);
+            this.next_retry_at.remove(&source);
+            this.missing.remove(&source);
+            this.notify(LibraryNotice::Removed { name: known.name });
+            this.load();
+            library::emit::files_changed();
+            Ok(())
+        })
     }
 
     fn open_source(&mut self, source: i64) -> Result<(), CommandError> {
-        self.ensure_full_loaded();
-        let sources = self.db.sources();
-        if !sources.iter().any(|known| known.id == source) {
-            return Err(unknown_source());
-        }
-        self.at = Some((source, Vec::new()));
-        self.save_last_source_path();
-        self.load_folder(&sources);
-        Ok(())
+        self.with_current_session(|this| {
+            this.ensure_full_loaded();
+            let sources = this.db.sources();
+            if !sources.iter().any(|known| known.id == source) {
+                return Err(unknown_source());
+            }
+            this.at = Some((source, Vec::new()));
+            this.save_last_source_path();
+            this.load_folder(&sources);
+            Ok(())
+        })
     }
 
     fn open_dir(&mut self, name: String) -> Result<(), CommandError> {
-        if let Some((_, path)) = self.at.as_mut() {
-            path.push(name);
-        }
-        self.save_last_source_path();
-        self.load_folder(&self.db.sources());
-        Ok(())
+        self.with_current_session(|this| {
+            if let Some((_, path)) = this.at.as_mut() {
+                path.push(name);
+            }
+            this.save_last_source_path();
+            this.load_folder(&this.db.sources());
+            Ok(())
+        })
     }
 
     fn go_up(&mut self) -> Result<(), CommandError> {
-        match self.at.as_mut() {
-            Some((_, path)) if !path.is_empty() => {
-                path.pop();
+        self.with_current_session(|this| {
+            match this.at.as_mut() {
+                Some((_, path)) if !path.is_empty() => {
+                    path.pop();
+                }
+                _ => this.at = None,
             }
-            _ => self.at = None,
-        }
-        self.save_last_source_path();
-        self.load_folder(&self.db.sources());
-        Ok(())
+            this.save_last_source_path();
+            this.load_folder(&this.db.sources());
+            Ok(())
+        })
     }
 
     fn go_to(&mut self, depth: i64) -> Result<(), CommandError> {
-        if let Some((_, path)) = self.at.as_mut() {
-            path.truncate(depth.max(0) as usize);
-        }
-        self.save_last_source_path();
-        self.load_folder(&self.db.sources());
-        Ok(())
+        self.with_current_session(|this| {
+            if let Some((_, path)) = this.at.as_mut() {
+                path.truncate(depth.max(0) as usize);
+            }
+            this.save_last_source_path();
+            this.load_folder(&this.db.sources());
+            Ok(())
+        })
     }
 
     fn close_source(&mut self) -> Result<(), CommandError> {
-        self.at = None;
-        self.save_last_source_path();
-        self.session = None;
-        self.update_folder(&[], &[]);
-        self.update_matching();
-        Ok(())
+        self.with_current_session(|this| {
+            this.at = None;
+            this.save_last_source_path();
+            this.session = None;
+            this.update_folder(&[], &[]);
+            this.update_matching();
+            Ok(())
+        })
     }
 
     fn play_file(&mut self, key: i64) -> Result<(), CommandError> {
-        // Re-read the address rather than trusting an earlier visible row.
-        // Neither a provider episode nor a canonical binding is required.
-        let entry = self
-            .db
-            .entries(None)
-            .into_iter()
-            .find(|entry| entry.key == key && entry.file.is_some())
-            .ok_or_else(unknown_file)?;
-        let source = self
-            .db
-            .sources()
-            .into_iter()
-            .find(|source| source.id == entry.source)
-            .ok_or_else(unknown_file)?;
-        let parts = root_of(&source)
-            .and_then(|root| self.parts_of(&root, &entry.url))
-            .unwrap_or_default();
-        let title = self.name_of(&entry.url, &parts);
-        library::emit::play_source(MediaSource::new(entry.url), title);
-        Ok(())
+        self.with_current_session(|this| {
+            // Re-read the address rather than trusting an earlier visible row.
+            // Neither a provider episode nor a canonical binding is required.
+            let entry = this
+                .db
+                .entries(None)
+                .into_iter()
+                .find(|entry| entry.key == key && entry.file.is_some())
+                .ok_or_else(unknown_file)?;
+            let source = this
+                .db
+                .sources()
+                .into_iter()
+                .find(|source| source.id == entry.source)
+                .ok_or_else(unknown_file)?;
+            let parts = root_of(&source)
+                .and_then(|root| this.parts_of(&root, &entry.url))
+                .unwrap_or_default();
+            let title = this.name_of(&entry.url, &parts);
+            library::emit::play_source(MediaSource::new(entry.url), title);
+            Ok(())
+        })
     }
 
     fn assign(&mut self, key: i64) -> Result<(), CommandError> {
-        self.ensure_full_loaded();
-        let (video, place) = self.video_of(key).ok_or_else(unknown_file)?;
-        let words = names::search_words(&video.name);
-        let session = Session::one(video, place);
-        self.begin(session, words);
-        self.update_matching();
-        Ok(())
+        self.with_current_session(|this| {
+            this.ensure_full_loaded();
+            let (video, place) = this.video_of(key).ok_or_else(unknown_file)?;
+            let words = names::search_words(&video.name);
+            let session = Session::one(video, place);
+            this.begin(session, words);
+            this.update_matching();
+            Ok(())
+        })
     }
 
     fn unlink(&mut self, key: i64) -> Result<(), CommandError> {
-        self.ensure_full_loaded();
-        let (video, _) = self.video_of(key).ok_or_else(unknown_file)?;
-        self.block_content(&video)?;
-        self.notify(LibraryNotice::Unlinked);
-        library::emit::files_changed();
-        self.load();
-        Ok(())
+        self.with_current_session(|this| {
+            this.ensure_full_loaded();
+            let (video, _) = this.video_of(key).ok_or_else(unknown_file)?;
+            this.block_content(&video)?;
+            this.notify(LibraryNotice::Unlinked);
+            library::emit::files_changed();
+            this.load();
+            Ok(())
+        })
     }
 
     fn match_folder(&mut self) -> Result<(), CommandError> {
-        let keys: Vec<i64> = self
-            .state
-            .folder
-            .files
-            .iter()
-            .map(|file| file.key)
-            .collect();
-        let found: Vec<(Video, String)> =
-            keys.iter().filter_map(|key| self.video_of(*key)).collect();
-        let videos: Vec<Video> = found.into_iter().map(|(video, _)| video).collect();
-        if videos.is_empty() {
-            return Ok(());
-        }
-        let place = self
-            .state
-            .folder
-            .crumbs
-            .iter()
-            .map(|crumb| crumb.name.as_str())
-            .collect::<Vec<_>>()
-            .join(" › ");
-        let words = names::search_words(&self.state.folder.title);
-        let session = Session::folder(videos, place);
-        self.begin(session, words);
-        self.update_matching();
-        Ok(())
+        self.with_current_session(|this| {
+            let keys: Vec<i64> = this
+                .state
+                .folder
+                .files
+                .iter()
+                .map(|file| file.key)
+                .collect();
+            let found: Vec<(Video, String)> =
+                keys.iter().filter_map(|key| this.video_of(*key)).collect();
+            let videos: Vec<Video> = found.into_iter().map(|(video, _)| video).collect();
+            if videos.is_empty() {
+                return Ok(());
+            }
+            let place = this
+                .state
+                .folder
+                .crumbs
+                .iter()
+                .map(|crumb| crumb.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" › ");
+            let words = names::search_words(&this.state.folder.title);
+            let session = Session::folder(videos, place);
+            this.begin(session, words);
+            this.update_matching();
+            Ok(())
+        })
     }
 
     fn match_search(&mut self, text: String) -> Result<(), CommandError> {
-        self.search(text);
-        self.update_matching();
-        Ok(())
+        self.with_current_session(|this| {
+            this.search(text);
+            this.update_matching();
+            Ok(())
+        })
     }
 
     fn match_work(&mut self, id: String) -> Result<(), CommandError> {
-        self.choose_work(id)?;
-        self.update_matching();
-        Ok(())
+        self.with_current_session(|this| {
+            this.choose_work(id)?;
+            this.update_matching();
+            Ok(())
+        })
     }
 
     fn match_season(&mut self, id: String) -> Result<(), CommandError> {
-        self.choose_season(id)?;
-        self.update_matching();
-        Ok(())
+        self.with_current_session(|this| {
+            this.choose_season(id)?;
+            this.update_matching();
+            Ok(())
+        })
     }
 
     fn match_by_order(&mut self, by_order: bool) -> Result<(), CommandError> {
-        self.with_session(|session| session.by_order = by_order);
-        Ok(())
+        self.with_current_session(|this| {
+            this.with_matching_session(|session| session.by_order = by_order);
+            Ok(())
+        })
     }
 
     fn match_start(&mut self, text: String) -> Result<(), CommandError> {
-        if let Some(start) = typed(&text) {
-            self.with_session(|session| session.start = start);
-        }
-        Ok(())
+        self.with_current_session(|this| {
+            if let Some(start) = typed(&text) {
+                this.with_matching_session(|session| session.start = start);
+            }
+            Ok(())
+        })
     }
 
     fn match_align(&mut self, text: String) -> Result<(), CommandError> {
-        if let Some(episode) = typed(&text) {
-            self.with_session(|session| session.align(episode));
-        }
-        Ok(())
+        self.with_current_session(|this| {
+            if let Some(episode) = typed(&text) {
+                this.with_matching_session(|session| session.align(episode));
+            }
+            Ok(())
+        })
     }
 
     fn match_edit(&mut self, key: i64) -> Result<(), CommandError> {
-        self.with_session(|session| {
-            session.editing = if session.editing == Some(key) {
-                None
-            } else {
-                Some(key)
-            }
-        });
-        Ok(())
+        self.with_current_session(|this| {
+            this.with_matching_session(|session| {
+                session.editing = if session.editing == Some(key) {
+                    None
+                } else {
+                    Some(key)
+                }
+            });
+            Ok(())
+        })
     }
 
     fn match_number(&mut self, key: i64, text: String) -> Result<(), CommandError> {
-        self.with_session(|session| session.type_number(key, text));
-        Ok(())
+        self.with_current_session(|this| {
+            this.with_matching_session(|session| session.type_number(key, text));
+            Ok(())
+        })
     }
 
     fn match_toggle(&mut self, key: i64) -> Result<(), CommandError> {
-        self.with_session(|session| session.toggle(key));
-        Ok(())
+        self.with_current_session(|this| {
+            this.with_matching_session(|session| session.toggle(key));
+            Ok(())
+        })
     }
 
     fn match_odd(&mut self, only: bool) -> Result<(), CommandError> {
-        self.with_session(|session| session.odd_only = only);
-        Ok(())
+        self.with_current_session(|this| {
+            this.with_matching_session(|session| session.odd_only = only);
+            Ok(())
+        })
     }
 
     fn match_confirm(&mut self) -> Result<(), CommandError> {
-        self.confirm_content()?;
-        self.load();
-        Ok(())
+        self.with_current_session(|this| {
+            this.confirm_content()?;
+            this.load();
+            Ok(())
+        })
     }
 
     fn match_unlink(&mut self) -> Result<(), CommandError> {
-        if let Some(video) = self
-            .session
-            .as_ref()
-            .filter(|s| s.single)
-            .and_then(|s| s.videos.first())
-        {
-            self.block_content(video)?;
-            self.notify(LibraryNotice::Unlinked);
-            self.session = None;
-            library::emit::files_changed();
-        }
-        self.load();
-        Ok(())
+        self.with_current_session(|this| {
+            if let Some(video) = this
+                .session
+                .as_ref()
+                .filter(|s| s.single)
+                .and_then(|s| s.videos.first())
+            {
+                this.block_content(video)?;
+                this.notify(LibraryNotice::Unlinked);
+                this.session = None;
+                library::emit::files_changed();
+            }
+            this.load();
+            Ok(())
+        })
     }
 
     fn match_cancel(&mut self) -> Result<(), CommandError> {
-        self.session = None;
-        self.update_matching();
-        Ok(())
+        self.with_current_session(|this| {
+            this.session = None;
+            this.update_matching();
+            Ok(())
+        })
     }
 
     fn expire_notice(&mut self) -> Result<(), CommandError> {
-        let _ = self.clear_expired_notice();
-        Ok(())
+        self.with_current_session(|this| {
+            let _ = this.clear_expired_notice();
+            Ok(())
+        })
     }
 
     fn visit(&mut self) -> Result<(), CommandError> {
@@ -2582,7 +3007,15 @@ impl library::Queries for LibraryEngine {
                 "Expected a non-negative offset",
             ));
         };
-        if !self.state.browsing && !self.full_loaded {
+        let (browsing, folder_files) = if !bern::current_is_primary_session()
+            && let Some(sid) = bern::current_session()
+            && let Some(slot) = self.remote_sessions.get(&sid)
+        {
+            (slot.state.browsing, &slot.state.folder.files)
+        } else {
+            (self.state.browsing, &self.state.folder.files)
+        };
+        if !browsing && !self.full_loaded {
             let sources = self.db.sources();
             let entries = self.db.entries(None);
             let mut unmatched: Vec<LibraryFile> = Vec::new();
@@ -2630,8 +3063,8 @@ impl library::Queries for LibraryEngine {
             }
             return answer.ok(unmatched.into_iter().skip(offset).take(24).collect());
         }
-        let files = if self.state.browsing {
-            &self.state.folder.files
+        let files = if browsing {
+            folder_files
         } else {
             &self.state.unmatched
         };
@@ -2682,18 +3115,62 @@ impl library::Engine for LibraryEngine {
         &self.state
     }
 
+    fn session_state(&self, session_id: &str) -> Option<&library::SessionState> {
+        self.remote_sessions.get(session_id).map(|slot| &slot.state)
+    }
+
+    fn session_opened(&mut self, session_id: &str) {
+        if !bern::current_is_primary_session() && !self.remote_sessions.contains_key(session_id) {
+            let slot = self.new_session_slot();
+            self.remote_sessions.insert(session_id.to_string(), slot);
+        }
+    }
+
+    fn session_closed(&mut self, session_id: &str) {
+        self.remote_sessions.remove(session_id);
+        self.dirty_sessions.remove(session_id);
+    }
+
+    fn take_dirty_sessions(&mut self) -> Option<Vec<String>> {
+        Some(
+            std::mem::take(&mut self.dirty_sessions)
+                .into_iter()
+                .collect(),
+        )
+    }
+
     fn take_dirty_fields(&mut self) -> Option<Vec<usize>> {
-        Some(self.dirty.take(&self.state))
+        let mut fields = self.dirty.take(&self.state);
+        if !self.extra_dirty_fields.is_empty() {
+            for idx in std::mem::take(&mut self.extra_dirty_fields) {
+                if !fields.contains(&idx) {
+                    fields.push(idx);
+                }
+            }
+        }
+        Some(fields)
     }
 
     fn quiet(&self) -> bool {
-        self.quiet
+        self.quiet && self.dirty_sessions.is_empty() && self.extra_dirty_fields.is_empty()
     }
 
     /// Scans and requests come back; initial full load and source scans are
     /// deferred until the user visits the Library page (`visit`).
     fn wake(&mut self) {
-        let notice_cleared = self.clear_expired_notice();
+        let mut notice_cleared = self.clear_expired_notice();
+        let expired_sessions: Vec<String> = self
+            .remote_sessions
+            .iter()
+            .filter(|(_, slot)| {
+                slot.notice_at
+                    .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(3))
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in expired_sessions {
+            notice_cleared |= self.with_session(Some(&sid), |this| this.clear_expired_notice());
+        }
         let had_done = self.take_done();
         let started_retries = self.run_due_retries();
         self.quiet = !notice_cleared && !had_done && !started_retries;

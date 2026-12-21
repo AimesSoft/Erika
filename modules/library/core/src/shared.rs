@@ -519,6 +519,7 @@ mod tests {
         let request = engine.shared_request;
         engine.cancel_shared_mount().unwrap();
         engine.inbox.lock().unwrap().push(Done::SharedMount(
+            None,
             request,
             "Cancelled".into(),
             "http://localhost:1180".into(),

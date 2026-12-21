@@ -26,6 +26,7 @@ fn context() -> CallContext {
     CallContext {
         entry: Entry::Test,
         request_id: "single-account-smoke".into(),
+        session_id: None,
     }
 }
 

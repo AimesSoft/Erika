@@ -67,6 +67,7 @@ struct Job {
     intent: Intent,
     view: u64,
     review: u64,
+    session_id: Option<String>,
     claim: Option<AccountClaim>,
     mark: Option<MediaMark>,
     /// Exact episode links and local revisions at the start of this read.
@@ -167,7 +168,7 @@ impl Remote {
     }
 }
 pub(crate) struct Synced {
-    id: u64,
+    pub(crate) id: u64,
     written: bool,
     result: Result<Remote, String>,
 }
@@ -219,9 +220,9 @@ pub(crate) struct Syncs {
     observed: HashMap<(MediaId, Provider), Observation>,
     observed_generation: u64,
     pub opened: Option<MediaId>,
-    opened_targets: Vec<MediaId>,
-    view: u64,
-    review: u64,
+    pub(crate) opened_targets: Vec<MediaId>,
+    pub(crate) view: u64,
+    pub(crate) review: u64,
     watch_attempted: HashSet<(String, u64)>,
     subject_attempted: HashSet<(String, u64)>,
     watch_timer: bool,
@@ -244,6 +245,12 @@ impl Syncs {
     pub fn busy(&self, media: &MediaId) -> bool {
         self.running.as_ref().is_some_and(|j| &j.media == media)
             || self.waiting.iter().any(|j| &j.media == media)
+    }
+    pub(crate) fn running_session_for(&self, id: u64) -> Option<String> {
+        self.running
+            .as_ref()
+            .filter(|j| j.id == id)
+            .and_then(|j| j.session_id.clone())
     }
     pub(crate) fn has_observed(&self) -> bool {
         !self.observed.is_empty()
@@ -367,9 +374,7 @@ pub(super) fn read_subject(
     let Ok(Some(node)) = db.catalog_node(media) else {
         return Ok(None);
     };
-    if node.kind == Kind::Season
-        && node.season_number.is_some_and(|n| n > 0)
-        && node.root != *media
+    if node.kind == Kind::Season && node.season_number.is_some_and(|n| n > 0) && node.root != *media
     {
         let regular_seasons = db
             .catalog_children(&node.root)
@@ -639,7 +644,10 @@ impl AnimeEngine {
         }
         Ok(targets)
     }
-    fn read_subject_targets(&self, media: &MediaId) -> Result<Vec<(Session, ProviderLink)>, String> {
+    fn read_subject_targets(
+        &self,
+        media: &MediaId,
+    ) -> Result<Vec<(Session, ProviderLink)>, String> {
         let mut targets = Vec::new();
         for provider in [Provider::Bangumi, Provider::Dandanplay] {
             if let Some(session) = self.account_session(provider)
@@ -757,6 +765,7 @@ impl AnimeEngine {
             intent,
             view: self.syncs.view,
             review: self.syncs.review,
+            session_id: self.current_task_session(),
             claim: None,
             mark,
             episodes,
@@ -828,7 +837,9 @@ impl AnimeEngine {
                 || self.syncs.versions.get(&job.key()) == Some(&job.id))
     }
     fn job_visible(&self, job: &Job) -> bool {
-        job.view == self.syncs.view && self.account_media().is_ok_and(|id| id == job.media)
+        job.session_id.as_deref() == self.active_session.as_deref()
+            && job.view == self.syncs.view
+            && self.account_media().is_ok_and(|id| id == job.media)
     }
     fn dispatch_account(&mut self, job: Job, remote: Option<Remote>) {
         self.syncs.running = Some(job.clone());
@@ -999,9 +1010,7 @@ impl AnimeEngine {
         if !self.job_visible(job) {
             return;
         }
-        if matches!(job.intent, Intent::Read)
-            && !job.subject.confirmed
-            && !error.contains("登录")
+        if matches!(job.intent, Intent::Read) && !job.subject.confirmed && !error.contains("登录")
         {
             return;
         }
@@ -1330,6 +1339,7 @@ impl AnimeEngine {
                         intent: Intent::Read,
                         view: self.syncs.view,
                         review: self.syncs.review,
+                        session_id: self.current_task_session(),
                         claim: None,
                         mark: mark.clone(),
                         episodes,

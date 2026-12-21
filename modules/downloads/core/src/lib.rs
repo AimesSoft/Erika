@@ -12,11 +12,11 @@ mod dirty;
 use bern::{CommandError, media::MediaSource};
 use erika_downloads_protocol::downloads::{
     self, AddProblem, AddSheet, DataSize, DownloadNotice, DownloadTab, DownloadTask, DownloadVideo,
-    PreviewFile, SavePlace, State,
+    PreviewFile, SavePlace, State, field_index,
 };
 use erika_torrent::{Preview, Task, TaskFile, TaskState};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The settings kept: the folders downloaded into (newest first, one a
@@ -38,10 +38,18 @@ const PREVIEW_FILES: usize = 30;
 /// What work on other threads came back with.
 enum Done {
     Started(erika_torrent::Result<()>),
-    /// A torrent read for the sheet: which reading, from what, and it.
-    Read(u64, String, erika_torrent::Result<Preview>),
-    /// A task added, for the pending row it replaces.
-    Added(u64, erika_torrent::Result<usize>),
+    /// A torrent read for the sheet: originating session, which reading, from what, and it.
+    Read(Option<String>, u64, String, erika_torrent::Result<Preview>),
+    /// A task added, for the originating session and the pending row it replaces.
+    Added(Option<String>, u64, erika_torrent::Result<usize>),
+}
+
+/// Per-session state and sheet preview runtime isolated from the primary session.
+struct SessionSlot {
+    state: downloads::SessionState,
+    preview: Option<(String, Preview)>,
+    last_link: Option<String>,
+    reading: u64,
 }
 
 /// A task being read and added, shown until librqbit has it.
@@ -90,6 +98,11 @@ pub struct DownloadsEngine {
     /// `(info_hash, delete_files)`.
     pending_removals: Vec<(String, bool)>,
     seen: bool,
+    remote_sessions: BTreeMap<String, SessionSlot>,
+    dirty_sessions: BTreeSet<String>,
+    extra_dirty_fields: BTreeSet<usize>,
+    active_session: Option<String>,
+    places_stale: bool,
 }
 
 fn escape_field(text: &str) -> String {
@@ -391,6 +404,11 @@ impl Default for DownloadsEngine {
             startup_unknown: false,
             pending_removals: Vec::new(),
             seen: false,
+            remote_sessions: BTreeMap::new(),
+            dirty_sessions: BTreeSet::new(),
+            extra_dirty_fields: BTreeSet::new(),
+            active_session: None,
+            places_stale: false,
         };
         engine.refresh();
         engine.dirty = dirty::DirtyTracker::new(&engine.state);
@@ -399,6 +417,200 @@ impl Default for DownloadsEngine {
 }
 
 impl DownloadsEngine {
+    fn fill_sheet_places(sheet: &mut AddSheet, place: &Path, places: &[PathBuf], own_folder: bool) {
+        sheet.place = place.display().to_string();
+        sheet.places = places
+            .iter()
+            .enumerate()
+            .map(|(id, p)| SavePlace {
+                id: id as i64,
+                name: p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
+                path: p.display().to_string(),
+                chosen: p == place,
+            })
+            .collect();
+        sheet.has_places = places.len() > 1 || places.first().is_some_and(|p| p != place);
+        sheet.own_folder = own_folder;
+    }
+
+    fn new_session_slot(&self) -> SessionSlot {
+        let mut adding = AddSheet {
+            open: false,
+            reading: false,
+            read: false,
+            name: String::new(),
+            size: DataSize::Unknown,
+            file_count: 0,
+            files: Vec::new(),
+            more_files: 0,
+            folder_name: String::new(),
+            place: String::new(),
+            places: Vec::new(),
+            has_places: false,
+            own_folder: self.own_folder,
+            problem: None,
+        };
+        Self::fill_sheet_places(&mut adding, &self.place, &self.places, self.own_folder);
+        SessionSlot {
+            state: downloads::SessionState {
+                tab: DownloadTab::Active,
+                adding,
+                deleting: 0,
+                deleting_title: String::new(),
+                notice: None,
+                notice_revision: 0,
+            },
+            preview: None,
+            last_link: None,
+            reading: 0,
+        }
+    }
+
+    fn swap_session_slot(&mut self, slot: &mut SessionSlot) {
+        let downloads::SessionState {
+            tab,
+            adding,
+            deleting,
+            deleting_title,
+            notice,
+            notice_revision,
+        } = &mut slot.state;
+        std::mem::swap(&mut self.state.tab, tab);
+        std::mem::swap(&mut self.state.adding, adding);
+        std::mem::swap(&mut self.state.deleting, deleting);
+        std::mem::swap(&mut self.state.deleting_title, deleting_title);
+        std::mem::swap(&mut self.state.notice, notice);
+        std::mem::swap(&mut self.state.notice_revision, notice_revision);
+        std::mem::swap(&mut self.preview, &mut slot.preview);
+        std::mem::swap(&mut self.last_link, &mut slot.last_link);
+        std::mem::swap(&mut self.reading, &mut slot.reading);
+    }
+
+    fn record_session_diff(
+        &mut self,
+        session_id: &str,
+        before: &downloads::SessionState,
+        after: &downloads::SessionState,
+    ) {
+        let downloads::SessionState {
+            tab,
+            adding,
+            deleting,
+            deleting_title,
+            notice,
+            notice_revision,
+        } = after;
+        let mut changed = false;
+        macro_rules! diff {
+            ($field:ident, $idx:expr) => {
+                if before.$field != *$field {
+                    self.extra_dirty_fields.insert($idx);
+                    changed = true;
+                }
+            };
+        }
+        diff!(tab, field_index::TAB);
+        diff!(adding, field_index::ADDING);
+        diff!(deleting, field_index::DELETING);
+        diff!(deleting_title, field_index::DELETING_TITLE);
+        diff!(notice, field_index::NOTICE);
+        diff!(notice_revision, field_index::NOTICE_REVISION);
+        if changed {
+            self.dirty_sessions.insert(session_id.to_string());
+        }
+    }
+
+    fn sync_dirty(&mut self) {
+        if self.active_session.is_none() {
+            self.dirty.sync(&self.state);
+        }
+    }
+
+    fn current_task_session(&self) -> Option<String> {
+        if let Some(sid) = &self.active_session {
+            return Some(sid.clone());
+        }
+        if bern::current_is_primary_session() {
+            None
+        } else {
+            bern::current_session()
+        }
+    }
+
+    fn with_current_session<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        if self.active_session.is_some() || bern::current_is_primary_session() {
+            return body(self);
+        }
+        let session_id = bern::current_session();
+        self.with_session(session_id.as_deref(), body)
+    }
+
+    fn with_session<R>(
+        &mut self,
+        session_id: Option<&str>,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(sid) = session_id else {
+            return body(self);
+        };
+        if self.active_session.as_deref() == Some(sid) {
+            return body(self);
+        }
+        debug_assert!(
+            self.active_session.is_none(),
+            "cannot switch directly between two remote sessions"
+        );
+        let mut slot = self
+            .remote_sessions
+            .remove(sid)
+            .unwrap_or_else(|| self.new_session_slot());
+        let before = slot.state.clone();
+        self.swap_session_slot(&mut slot);
+        let prev_session = self.active_session.replace(sid.to_string());
+        let result = body(self);
+        self.active_session = prev_session;
+        self.swap_session_slot(&mut slot);
+        self.record_session_diff(sid, &before, &slot.state);
+        self.remote_sessions.insert(sid.to_string(), slot);
+        if self.active_session.is_none() {
+            if std::mem::take(&mut self.places_stale) {
+                self.sync_all_session_places(Some(sid));
+            }
+            self.dirty.sync(&self.state);
+        }
+        result
+    }
+
+    fn sync_all_session_places(&mut self, skip_remote: Option<&str>) {
+        if self.active_session.is_some() {
+            self.places_stale = true;
+            return;
+        }
+        Self::fill_sheet_places(
+            &mut self.state.adding,
+            &self.place,
+            &self.places,
+            self.own_folder,
+        );
+        let place = self.place.clone();
+        let places = self.places.clone();
+        let own_folder = self.own_folder;
+        for (sid, slot) in &mut self.remote_sessions {
+            if skip_remote == Some(sid.as_str()) {
+                continue;
+            }
+            let before = slot.state.adding.clone();
+            Self::fill_sheet_places(&mut slot.state.adding, &place, &places, own_folder);
+            if slot.state.adding != before {
+                self.dirty_sessions.insert(sid.clone());
+                self.extra_dirty_fields.insert(field_index::ADDING);
+            }
+        }
+    }
+
     fn notify(&mut self, notice: DownloadNotice) {
         self.state.notice = Some(notice);
         self.state.notice_revision += 1;
@@ -656,34 +868,19 @@ impl DownloadsEngine {
                 first.first = true;
             }
         }
+        let any_reading = self.state.adding.reading
+            || self
+                .remote_sessions
+                .values()
+                .any(|slot| slot.state.adding.reading);
         self.state.active_count = active.len() as i64;
         self.state.completed_count = completed.len() as i64;
-        self.state.running = active.iter().any(|task| task.running) || self.state.adding.reading;
+        self.state.running = active.iter().any(|task| task.running) || any_reading;
         self.state.active = active;
         self.state.completed = completed;
 
         let sheet = &mut self.state.adding;
-        sheet.place = self.place.display().to_string();
-        sheet.places = self
-            .places
-            .iter()
-            .enumerate()
-            .map(|(id, place)| SavePlace {
-                id: id as i64,
-                name: place.file_name().map_or_else(
-                    || place.display().to_string(),
-                    |name| name.to_string_lossy().into_owned(),
-                ),
-                path: place.display().to_string(),
-                chosen: *place == self.place,
-            })
-            .collect();
-        sheet.has_places = self.places.len() > 1
-            || self
-                .places
-                .first()
-                .is_some_and(|place| *place != self.place);
-        sheet.own_folder = self.own_folder;
+        Self::fill_sheet_places(sheet, &self.place, &self.places, self.own_folder);
         match &self.preview {
             Some((_, preview)) => {
                 sheet.read = true;
@@ -761,38 +958,53 @@ impl DownloadsEngine {
                     self.starting = false;
                     self.state.available = false;
                 }
-                Done::Read(reading, from, result) if reading == self.reading => {
+                Done::Read(session, reading, from, result) => {
                     if !self.started && erika_torrent::is_started() {
                         self.started = true;
                     } else if !self.started {
                         self.starting = false;
                     }
-                    self.state.adding.reading = false;
-                    match result {
-                        Ok(preview) => {
-                            downloads::emit::read(preview.name.clone());
-                            self.preview = Some((from, preview));
+                    let apply = |this: &mut Self| {
+                        if reading != this.reading {
+                            return;
                         }
-                        Err(detail) => {
-                            self.state.adding.problem = Some(AddProblem::Unreadable { detail })
+                        this.state.adding.reading = false;
+                        match result {
+                            Ok(preview) => {
+                                downloads::emit::read(preview.name.clone());
+                                this.preview = Some((from, preview));
+                            }
+                            Err(detail) => {
+                                this.state.adding.problem = Some(AddProblem::Unreadable { detail })
+                            }
                         }
+                        this.refresh();
+                    };
+                    match session {
+                        None => apply(self),
+                        Some(sid) if self.remote_sessions.contains_key(&sid) => {
+                            self.with_session(Some(&sid), apply);
+                        }
+                        Some(_) => {}
                     }
                 }
-                Done::Read(..) => {
-                    if !self.started && erika_torrent::is_started() {
-                        self.started = true;
-                    }
-                }
-                Done::Added(key, result) => {
+                Done::Added(session, key, result) => {
                     if !self.started && erika_torrent::is_started() {
                         self.started = true;
                     } else if !self.started {
                         self.starting = false;
                     }
                     self.pending.retain(|pending| pending.key != key);
-                    match result {
-                        Ok(_) => self.notify(DownloadNotice::Added),
-                        Err(detail) => self.notify(DownloadNotice::Failed { detail }),
+                    let notice = match result {
+                        Ok(_) => DownloadNotice::Added,
+                        Err(detail) => DownloadNotice::Failed { detail },
+                    };
+                    match session {
+                        None => self.notify(notice),
+                        Some(sid) if self.remote_sessions.contains_key(&sid) => {
+                            self.with_session(Some(&sid), |this| this.notify(notice));
+                        }
+                        Some(_) => {}
                     }
                     self.read_tasks();
                 }
@@ -810,340 +1022,393 @@ impl DownloadsEngine {
     ) {
         self.reading += 1;
         let reading = self.reading;
+        let session = self.current_task_session();
         self.preview = None;
         self.state.adding.problem = None;
         self.state.adding.reading = true;
-        in_background(&self.inbox, move || Done::Read(reading, from, work()));
+        in_background(&self.inbox, move || {
+            Done::Read(session, reading, from, work())
+        });
     }
 }
 
 impl downloads::Commands for DownloadsEngine {
     fn set_tab(&mut self, tab: DownloadTab) -> Result<(), CommandError> {
-        self.state.tab = tab;
-        Ok(())
+        self.with_current_session(|this| {
+            this.state.tab = tab;
+            Ok(())
+        })
     }
 
     fn open_add(&mut self) -> Result<(), CommandError> {
-        self.state.adding.open = true;
-        self.state.adding.problem = (!self.state.available).then_some(AddProblem::Unavailable);
+        self.with_current_session(|this| {
+            this.state.adding.open = true;
+            this.state.adding.problem = (!this.state.available).then_some(AddProblem::Unavailable);
+            this.refresh();
+            this.sync_dirty();
+        });
         self.ensure_started();
-        self.refresh();
-        self.dirty.sync(&self.state);
         Ok(())
     }
 
     fn close_add(&mut self) -> Result<(), CommandError> {
-        self.state.adding.open = false;
-        self.state.adding.reading = false;
-        self.state.adding.problem = None;
-        self.reading += 1;
-        self.preview = None;
-        self.last_link = None;
-        self.refresh();
-        Ok(())
+        self.with_current_session(|this| {
+            this.state.adding.open = false;
+            this.state.adding.reading = false;
+            this.state.adding.problem = None;
+            this.reading += 1;
+            this.preview = None;
+            this.last_link = None;
+            this.refresh();
+            Ok(())
+        })
     }
 
     fn read_link(&mut self, link: String) -> Result<(), CommandError> {
-        let link = link.trim().to_string();
-        if !self.state.available {
-            self.state.adding.problem = Some(AddProblem::Unavailable);
-            self.refresh();
-            self.dirty.sync(&self.state);
-            return Err(CommandError::new(
-                "downloads_unavailable",
-                "downloads are not available here",
-            ));
-        }
-        if link.is_empty() {
-            self.state.adding.problem = Some(AddProblem::Empty);
-            self.refresh();
-            self.dirty.sync(&self.state);
-            return Err(CommandError::new(
-                "invalid_link",
-                "magnet or torrent link must not be empty",
-            ));
-        }
-        if !erika_torrent::is_supported_link(&link) {
-            self.state.adding.problem = Some(AddProblem::NotMagnet);
-            self.refresh();
-            self.dirty.sync(&self.state);
-            return Err(CommandError::new(
-                "invalid_link",
-                "link must be a magnet:? or http(s):// torrent URL",
-            ));
-        }
-        self.last_link = Some(link.clone());
-        let from = link.clone();
-        let paths = (!self.started).then(Self::session_paths).flatten();
-        if paths.is_some() {
-            self.starting = true;
-        }
-        self.read(from, move || {
-            if let Some((session, fallback)) = paths {
-                erika_torrent::start(&session, &fallback)?;
+        self.with_current_session(|this| {
+            let link = link.trim().to_string();
+            if !this.state.available {
+                this.state.adding.problem = Some(AddProblem::Unavailable);
+                this.refresh();
+                this.sync_dirty();
+                return Err(CommandError::new(
+                    "downloads_unavailable",
+                    "downloads are not available here",
+                ));
             }
-            erika_torrent::preview_link(&link)
-        });
-        self.refresh();
-        self.dirty.sync(&self.state);
-        Ok(())
-    }
-
-    fn read_file(&mut self, file: MediaSource) -> Result<(), CommandError> {
-        match bern::files::file_path(&file.url).filter(|_| self.state.available) {
-            Some(path) => {
-                let paths = (!self.started).then(Self::session_paths).flatten();
-                if paths.is_some() {
-                    self.starting = true;
-                }
-                self.read(file.url.clone(), move || {
-                    if let Some((session, fallback)) = paths {
-                        erika_torrent::start(&session, &fallback)?;
-                    }
-                    erika_torrent::preview_file(&path)
-                });
-            }
-            None if !self.state.available => {
-                self.state.adding.problem = Some(AddProblem::Unavailable)
-            }
-            None => self.state.adding.problem = Some(AddProblem::Unreadable { detail: file.url }),
-        }
-        self.refresh();
-        Ok(())
-    }
-
-    fn choose_place(&mut self, folder: MediaSource) -> Result<(), CommandError> {
-        if let Some(path) = bern::files::file_path(&folder.url) {
-            self.choose(path);
-        }
-        self.refresh();
-        Ok(())
-    }
-
-    fn use_place(&mut self, id: i64) -> Result<(), CommandError> {
-        if let Some(place) = self.places.get(id as usize).cloned() {
-            self.choose(place);
-        }
-        self.refresh();
-        Ok(())
-    }
-
-    fn forget_place(&mut self, id: i64) -> Result<(), CommandError> {
-        if (id as usize) < self.places.len() {
-            self.places.remove(id as usize);
-            self.save_places();
-        }
-        self.refresh();
-        Ok(())
-    }
-
-    fn set_own_folder(&mut self, on: bool) -> Result<(), CommandError> {
-        self.own_folder = on;
-        self.db
-            .set_setting(OWN_FOLDER, Some(if on { "1" } else { "0" }));
-        self.refresh();
-        Ok(())
-    }
-
-    fn add(&mut self, link: String) -> Result<(), CommandError> {
-        let mut link = link.trim().to_string();
-        if !self.state.available {
-            self.state.adding.problem = Some(AddProblem::Unavailable);
-            self.refresh();
-            self.dirty.sync(&self.state);
-            return Err(CommandError::new(
-                "downloads_unavailable",
-                "downloads are not available here",
-            ));
-        }
-        let read = self
-            .preview
-            .take()
-            .filter(|(from, _)| link.is_empty() || *from == link)
-            .map(|(_, preview)| preview);
-        if read.is_none()
-            && link.is_empty()
-            && let Some(previous) = self.last_link.clone()
-        {
-            link = previous;
-        }
-        let name = match &read {
-            Some(preview) => preview.name.clone(),
-            None if link.is_empty() => {
-                self.state.adding.problem = Some(AddProblem::Empty);
-                self.refresh();
-                self.dirty.sync(&self.state);
+            if link.is_empty() {
+                this.state.adding.problem = Some(AddProblem::Empty);
+                this.refresh();
+                this.sync_dirty();
                 return Err(CommandError::new(
                     "invalid_link",
                     "magnet or torrent link must not be empty",
                 ));
             }
-            None if !erika_torrent::is_supported_link(&link) => {
-                self.state.adding.problem = Some(AddProblem::NotMagnet);
-                self.refresh();
-                self.dirty.sync(&self.state);
+            if !erika_torrent::is_supported_link(&link) {
+                this.state.adding.problem = Some(AddProblem::NotMagnet);
+                this.refresh();
+                this.sync_dirty();
                 return Err(CommandError::new(
                     "invalid_link",
                     "link must be a magnet:? or http(s):// torrent URL",
                 ));
             }
-            None => magnet_name(&link),
-        };
-        let (place, own_folder) = (self.place.clone(), self.own_folder);
-        self.choose(place.clone());
-        let key = self.next_pending;
-        self.next_pending += 1;
-        self.pending.push(Pending { key, name });
-        self.state.adding.open = false;
-        self.state.adding.reading = false;
-        self.state.adding.problem = None;
-        self.reading += 1;
-        self.last_link = None;
-        self.state.tab = DownloadTab::Active;
-        let paths = (!self.started).then(Self::session_paths).flatten();
-        if paths.is_some() {
-            self.starting = true;
-        }
-        in_background(&self.inbox, move || {
-            if let Some((session, fallback)) = paths
-                && let Err(error) = erika_torrent::start(&session, &fallback)
-            {
-                return Done::Added(key, Err(error));
+            this.last_link = Some(link.clone());
+            let from = link.clone();
+            let paths = (!this.started).then(Self::session_paths).flatten();
+            if paths.is_some() {
+                this.starting = true;
             }
-            let result = match read {
-                Some(preview) => erika_torrent::add(&preview, &place, own_folder),
-                None => erika_torrent::add_link(&link, &place, own_folder),
+            this.read(from, move || {
+                if let Some((session, fallback)) = paths {
+                    erika_torrent::start(&session, &fallback)?;
+                }
+                erika_torrent::preview_link(&link)
+            });
+            this.refresh();
+            this.sync_dirty();
+            Ok(())
+        })
+    }
+
+    fn read_file(&mut self, file: MediaSource) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            match bern::files::file_path(&file.url).filter(|_| this.state.available) {
+                Some(path) => {
+                    let paths = (!this.started).then(Self::session_paths).flatten();
+                    if paths.is_some() {
+                        this.starting = true;
+                    }
+                    this.read(file.url.clone(), move || {
+                        if let Some((session, fallback)) = paths {
+                            erika_torrent::start(&session, &fallback)?;
+                        }
+                        erika_torrent::preview_file(&path)
+                    });
+                }
+                None if !this.state.available => {
+                    this.state.adding.problem = Some(AddProblem::Unavailable)
+                }
+                None => {
+                    this.state.adding.problem = Some(AddProblem::Unreadable { detail: file.url })
+                }
+            }
+            this.refresh();
+            Ok(())
+        })
+    }
+
+    fn choose_place(&mut self, folder: MediaSource) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            if let Some(path) = bern::files::file_path(&folder.url) {
+                this.choose(path);
+                this.sync_all_session_places(None);
+            }
+            this.refresh();
+            Ok(())
+        })
+    }
+
+    fn use_place(&mut self, id: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            if let Some(place) = this.places.get(id as usize).cloned() {
+                this.choose(place);
+                this.sync_all_session_places(None);
+            }
+            this.refresh();
+            Ok(())
+        })
+    }
+
+    fn forget_place(&mut self, id: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            if (id as usize) < this.places.len() {
+                this.places.remove(id as usize);
+                this.save_places();
+                this.sync_all_session_places(None);
+            }
+            this.refresh();
+            Ok(())
+        })
+    }
+
+    fn set_own_folder(&mut self, on: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            this.own_folder = on;
+            this.db
+                .set_setting(OWN_FOLDER, Some(if on { "1" } else { "0" }));
+            this.sync_all_session_places(None);
+            this.refresh();
+            Ok(())
+        })
+    }
+
+    fn add(&mut self, link: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            let mut link = link.trim().to_string();
+            if !this.state.available {
+                this.state.adding.problem = Some(AddProblem::Unavailable);
+                this.refresh();
+                this.sync_dirty();
+                return Err(CommandError::new(
+                    "downloads_unavailable",
+                    "downloads are not available here",
+                ));
+            }
+            let read = this
+                .preview
+                .take()
+                .filter(|(from, _)| link.is_empty() || *from == link)
+                .map(|(_, preview)| preview);
+            if read.is_none()
+                && link.is_empty()
+                && let Some(previous) = this.last_link.clone()
+            {
+                link = previous;
+            }
+            let name = match &read {
+                Some(preview) => preview.name.clone(),
+                None if link.is_empty() => {
+                    this.state.adding.problem = Some(AddProblem::Empty);
+                    this.refresh();
+                    this.sync_dirty();
+                    return Err(CommandError::new(
+                        "invalid_link",
+                        "magnet or torrent link must not be empty",
+                    ));
+                }
+                None if !erika_torrent::is_supported_link(&link) => {
+                    this.state.adding.problem = Some(AddProblem::NotMagnet);
+                    this.refresh();
+                    this.sync_dirty();
+                    return Err(CommandError::new(
+                        "invalid_link",
+                        "link must be a magnet:? or http(s):// torrent URL",
+                    ));
+                }
+                None => magnet_name(&link),
             };
-            Done::Added(key, result)
-        });
-        self.refresh();
-        self.dirty.sync(&self.state);
-        Ok(())
+            let (place, own_folder) = (this.place.clone(), this.own_folder);
+            this.choose(place.clone());
+            this.sync_all_session_places(None);
+            let key = this.next_pending;
+            this.next_pending += 1;
+            this.pending.push(Pending { key, name });
+            this.state.adding.open = false;
+            this.state.adding.reading = false;
+            this.state.adding.problem = None;
+            this.reading += 1;
+            this.last_link = None;
+            this.state.tab = DownloadTab::Active;
+            let session = this.current_task_session();
+            let paths = (!this.started).then(Self::session_paths).flatten();
+            if paths.is_some() {
+                this.starting = true;
+            }
+            in_background(&this.inbox, move || {
+                if let Some((session_dir, fallback)) = paths
+                    && let Err(error) = erika_torrent::start(&session_dir, &fallback)
+                {
+                    return Done::Added(session, key, Err(error));
+                }
+                let result = match read {
+                    Some(preview) => erika_torrent::add(&preview, &place, own_folder),
+                    None => erika_torrent::add_link(&link, &place, own_folder),
+                };
+                Done::Added(session, key, result)
+            });
+            this.refresh();
+            this.sync_dirty();
+            Ok(())
+        })
     }
 
     fn toggle(&mut self, id: i64) -> Result<(), CommandError> {
-        let task = self.task(id).cloned().ok_or_else(unknown_task)?;
-        let result = match task.state {
-            TaskState::Paused | TaskState::Error => {
-                erika_torrent::resume(task.id).map(|()| DownloadNotice::Resumed)
-            }
-            _ => erika_torrent::pause(task.id).map(|()| DownloadNotice::Paused),
-        };
-        self.notify(result.unwrap_or_else(|detail| DownloadNotice::Failed { detail }));
-        self.read_tasks();
-        self.refresh();
-        Ok(())
+        self.with_current_session(|this| {
+            let task = this.task(id).cloned().ok_or_else(unknown_task)?;
+            let result = match task.state {
+                TaskState::Paused | TaskState::Error => {
+                    erika_torrent::resume(task.id).map(|()| DownloadNotice::Resumed)
+                }
+                _ => erika_torrent::pause(task.id).map(|()| DownloadNotice::Paused),
+            };
+            this.notify(result.unwrap_or_else(|detail| DownloadNotice::Failed { detail }));
+            this.read_tasks();
+            this.refresh();
+            Ok(())
+        })
     }
 
     fn play(&mut self, id: i64, video: i64) -> Result<(), CommandError> {
-        let task = self.task(id).cloned().ok_or_else(unknown_task)?;
-        let Some(file) = self
-            .files
-            .get(&task.id)
-            .and_then(|files| {
-                files
-                    .iter()
-                    .find(|file| file.index as i64 == video && file.is_video())
-            })
-            .cloned()
-        else {
-            self.notify(DownloadNotice::NothingToPlay);
-            return Ok(());
-        };
-        let path = task.folder.join(&file.path);
-        if task.finished {
-            downloads::emit::play(file.name().to_string(), MediaSource::file(&path), false);
-            return Ok(());
-        }
-        match erika_torrent::stream_url(task.id, file.index, file.name()) {
-            Ok(url) => downloads::emit::play(file.name().to_string(), MediaSource::new(url), true),
-            Err(detail) => self.notify(DownloadNotice::Failed { detail }),
-        }
-        Ok(())
+        self.with_current_session(|this| {
+            let task = this.task(id).cloned().ok_or_else(unknown_task)?;
+            let Some(file) = this
+                .files
+                .get(&task.id)
+                .and_then(|files| {
+                    files
+                        .iter()
+                        .find(|file| file.index as i64 == video && file.is_video())
+                })
+                .cloned()
+            else {
+                this.notify(DownloadNotice::NothingToPlay);
+                return Ok(());
+            };
+            let path = task.folder.join(&file.path);
+            if task.finished {
+                downloads::emit::play(file.name().to_string(), MediaSource::file(&path), false);
+                return Ok(());
+            }
+            match erika_torrent::stream_url(task.id, file.index, file.name()) {
+                Ok(url) => {
+                    downloads::emit::play(file.name().to_string(), MediaSource::new(url), true)
+                }
+                Err(detail) => this.notify(DownloadNotice::Failed { detail }),
+            }
+            Ok(())
+        })
     }
 
     fn remove(&mut self, id: i64) -> Result<(), CommandError> {
-        let task = self.task(id).cloned().ok_or_else(unknown_task)?;
-        if !self.started {
-            self.tasks.retain(|t| t.id != task.id);
-            self.files.remove(&task.id);
-            self.startup_hashes.remove(&task.info_hash);
-            if self.finished.remove(&task.info_hash) {
-                self.save_finished();
+        let need_start = self.with_current_session(|this| -> Result<bool, CommandError> {
+            let task = this.task(id).cloned().ok_or_else(unknown_task)?;
+            if !this.started {
+                this.tasks.retain(|t| t.id != task.id);
+                this.files.remove(&task.id);
+                this.startup_hashes.remove(&task.info_hash);
+                if this.finished.remove(&task.info_hash) {
+                    this.save_finished();
+                }
+                this.save_active_paths();
+                this.save_completed_cache();
+                this.pending_removals.push((task.info_hash, false));
+                this.notify(DownloadNotice::Removed);
+                this.refresh();
+                return Ok(true);
             }
-            self.save_active_paths();
-            self.save_completed_cache();
-            self.pending_removals.push((task.info_hash, false));
+            this.notify(
+                erika_torrent::forget(task.id)
+                    .map(|()| DownloadNotice::Removed)
+                    .unwrap_or_else(|detail| DownloadNotice::Failed { detail }),
+            );
+            this.startup_hashes.remove(&task.info_hash);
+            if this.finished.remove(&task.info_hash) {
+                this.save_finished();
+            }
+            this.read_tasks();
+            this.refresh();
+            Ok(false)
+        })?;
+        if need_start {
             self.ensure_started();
-            self.notify(DownloadNotice::Removed);
-            self.refresh();
-            return Ok(());
         }
-        self.notify(
-            erika_torrent::forget(task.id)
-                .map(|()| DownloadNotice::Removed)
-                .unwrap_or_else(|detail| DownloadNotice::Failed { detail }),
-        );
-        self.startup_hashes.remove(&task.info_hash);
-        if self.finished.remove(&task.info_hash) {
-            self.save_finished();
-        }
-        self.read_tasks();
-        self.refresh();
         Ok(())
     }
 
     fn ask_delete(&mut self, id: i64) -> Result<(), CommandError> {
-        let task = self.task(id).cloned().ok_or_else(unknown_task)?;
-        self.state.deleting = id;
-        self.state.deleting_title = task.name;
-        Ok(())
+        self.with_current_session(|this| {
+            let task = this.task(id).cloned().ok_or_else(unknown_task)?;
+            this.state.deleting = id;
+            this.state.deleting_title = task.name;
+            Ok(())
+        })
     }
 
     fn cancel_delete(&mut self) -> Result<(), CommandError> {
-        self.state.deleting = 0;
-        Ok(())
+        self.with_current_session(|this| {
+            this.state.deleting = 0;
+            Ok(())
+        })
     }
 
     fn delete(&mut self) -> Result<(), CommandError> {
-        if let Some(task) = self.task(self.state.deleting).cloned() {
-            if !self.started {
-                self.tasks.retain(|t| t.id != task.id);
-                self.files.remove(&task.id);
-                self.startup_hashes.remove(&task.info_hash);
-                if self.finished.remove(&task.info_hash) {
-                    self.save_finished();
+        let need_start = self.with_current_session(|this| {
+            if let Some(task) = this.task(this.state.deleting).cloned() {
+                if !this.started {
+                    this.tasks.retain(|t| t.id != task.id);
+                    this.files.remove(&task.id);
+                    this.startup_hashes.remove(&task.info_hash);
+                    if this.finished.remove(&task.info_hash) {
+                        this.save_finished();
+                    }
+                    this.save_active_paths();
+                    this.save_completed_cache();
+                    this.pending_removals.push((task.info_hash, true));
+                    this.notify(DownloadNotice::Deleted);
+                    this.state.deleting = 0;
+                    this.refresh();
+                    return true;
                 }
-                self.save_active_paths();
-                self.save_completed_cache();
-                self.pending_removals.push((task.info_hash, true));
-                self.ensure_started();
-                self.notify(DownloadNotice::Deleted);
-                self.state.deleting = 0;
-                self.refresh();
-                return Ok(());
+                this.notify(
+                    erika_torrent::delete(task.id)
+                        .map(|()| DownloadNotice::Deleted)
+                        .unwrap_or_else(|detail| DownloadNotice::Failed { detail }),
+                );
+                this.startup_hashes.remove(&task.info_hash);
+                if this.finished.remove(&task.info_hash) {
+                    this.save_finished();
+                }
             }
-            self.notify(
-                erika_torrent::delete(task.id)
-                    .map(|()| DownloadNotice::Deleted)
-                    .unwrap_or_else(|detail| DownloadNotice::Failed { detail }),
-            );
-            self.startup_hashes.remove(&task.info_hash);
-            if self.finished.remove(&task.info_hash) {
-                self.save_finished();
-            }
+            this.state.deleting = 0;
+            this.read_tasks();
+            this.refresh();
+            false
+        });
+        if need_start {
+            self.ensure_started();
         }
-        self.state.deleting = 0;
-        self.read_tasks();
-        self.refresh();
         Ok(())
     }
 
     fn set_to_library(&mut self, on: bool) -> Result<(), CommandError> {
-        self.state.to_library = on;
-        self.db
-            .set_setting(TO_LIBRARY, Some(if on { "1" } else { "0" }));
-        Ok(())
+        self.with_current_session(|this| {
+            this.state.to_library = on;
+            this.db
+                .set_setting(TO_LIBRARY, Some(if on { "1" } else { "0" }));
+            Ok(())
+        })
     }
 
     fn tick(&mut self) -> Result<(), CommandError> {
@@ -1159,12 +1424,44 @@ impl downloads::Engine for DownloadsEngine {
         &self.state
     }
 
+    fn session_state(&self, session_id: &str) -> Option<&downloads::SessionState> {
+        self.remote_sessions.get(session_id).map(|slot| &slot.state)
+    }
+
+    fn session_opened(&mut self, session_id: &str) {
+        if !bern::current_is_primary_session() && !self.remote_sessions.contains_key(session_id) {
+            let slot = self.new_session_slot();
+            self.remote_sessions.insert(session_id.to_string(), slot);
+        }
+    }
+
+    fn session_closed(&mut self, session_id: &str) {
+        self.remote_sessions.remove(session_id);
+        self.dirty_sessions.remove(session_id);
+    }
+
+    fn take_dirty_sessions(&mut self) -> Option<Vec<String>> {
+        Some(
+            std::mem::take(&mut self.dirty_sessions)
+                .into_iter()
+                .collect(),
+        )
+    }
+
     fn take_dirty_fields(&mut self) -> Option<Vec<usize>> {
-        Some(self.dirty.take(&self.state))
+        let mut fields = self.dirty.take(&self.state);
+        if !self.extra_dirty_fields.is_empty() {
+            for idx in std::mem::take(&mut self.extra_dirty_fields) {
+                if !fields.contains(&idx) {
+                    fields.push(idx);
+                }
+            }
+        }
+        Some(fields)
     }
 
     fn quiet(&self) -> bool {
-        self.quiet
+        self.quiet && self.dirty_sessions.is_empty() && self.extra_dirty_fields.is_empty()
     }
 
     /// Work comes back; on startup, only start the torrent session immediately

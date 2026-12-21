@@ -30,6 +30,7 @@ use local::{Applied, Device, Scope, SystemVault, Vault};
 #[cfg(not(target_arch = "wasm32"))]
 use repository::Base;
 use repository::{Keys, Outcome};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use value::Value;
 
@@ -230,13 +231,28 @@ fn parts(state: &format::State, accounts: i64, extensions: i64) -> Vec<SyncPart>
 
 /// What work on another thread came back with.
 enum Done {
-    Synced(Result<(Outcome, Applied), String>),
-    Tested(Result<(), String>),
-    Exported(Result<String, String>),
-    Imported(Result<Imported, String>),
+    Synced {
+        session: Option<String>,
+        result: Result<(Outcome, Applied), String>,
+    },
+    Tested {
+        session: Option<String>,
+        result: Result<(), String>,
+    },
+    Exported {
+        session: Option<String>,
+        result: Result<String, String>,
+    },
+    Imported {
+        session: Option<String>,
+        result: Result<Imported, String>,
+    },
     Parts(Result<Vec<SyncPart>, String>),
     /// The passphrase was saved, or could not be.
-    Passphrase(Result<bool, String>),
+    Passphrase {
+        session: Option<String>,
+        result: Result<bool, String>,
+    },
 }
 
 /// Run `work` on another thread; what it returns waits in `inbox` and the
@@ -378,6 +394,10 @@ fn test_place(_place: Place) -> Result<(), String> {
     Err("网页版不能连接 WebDAV".into())
 }
 
+struct SessionSlot {
+    state: sync::SessionState,
+}
+
 pub struct SyncEngine {
     state: State,
     db: Db,
@@ -392,6 +412,9 @@ pub struct SyncEngine {
     parts_loading: bool,
     /// True once `parts` has been requested (sync settings page visited).
     parts_loaded: bool,
+    remote_sessions: BTreeMap<String, SessionSlot>,
+    dirty_sessions: BTreeSet<String>,
+    active_session: Option<String>,
 }
 
 impl Default for SyncEngine {
@@ -423,6 +446,9 @@ impl Default for SyncEngine {
             quiet: false,
             parts_loading: false,
             parts_loaded: false,
+            remote_sessions: BTreeMap::new(),
+            dirty_sessions: BTreeSet::new(),
+            active_session: None,
         };
         engine.load_settings();
         engine
@@ -430,6 +456,97 @@ impl Default for SyncEngine {
 }
 
 impl SyncEngine {
+    fn new_session_slot(&self) -> SessionSlot {
+        SessionSlot {
+            state: sync::SessionState {
+                editing: false,
+                notice: None,
+                notice_revision: 0,
+            },
+        }
+    }
+
+    fn swap_session_slot(&mut self, slot: &mut SessionSlot) {
+        let sync::SessionState {
+            editing,
+            notice,
+            notice_revision,
+        } = &mut slot.state;
+        std::mem::swap(&mut self.state.editing, editing);
+        std::mem::swap(&mut self.state.notice, notice);
+        std::mem::swap(&mut self.state.notice_revision, notice_revision);
+    }
+
+    fn current_task_session(&self) -> Option<String> {
+        if let Some(sid) = &self.active_session {
+            return Some(sid.clone());
+        }
+        if bern::current_is_primary_session() {
+            None
+        } else {
+            bern::current_session()
+        }
+    }
+
+    fn with_current_session<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        if self.active_session.is_some() || bern::current_is_primary_session() {
+            return body(self);
+        }
+        let session_id = bern::current_session();
+        self.with_session(session_id.as_deref(), body)
+    }
+
+    fn with_session<R>(
+        &mut self,
+        session_id: Option<&str>,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(sid) = session_id else {
+            return body(self);
+        };
+        if self.active_session.as_deref() == Some(sid) {
+            return body(self);
+        }
+        debug_assert!(
+            self.active_session.is_none(),
+            "cannot switch directly between two remote sessions"
+        );
+        let mut slot = self
+            .remote_sessions
+            .remove(sid)
+            .unwrap_or_else(|| self.new_session_slot());
+        let before = slot.state.clone();
+        self.swap_session_slot(&mut slot);
+        let prev_session = self.active_session.replace(sid.to_string());
+        let result = body(self);
+        self.active_session = prev_session;
+        self.swap_session_slot(&mut slot);
+        if slot.state != before {
+            self.dirty_sessions.insert(sid.to_string());
+        }
+        self.remote_sessions.insert(sid.to_string(), slot);
+        result
+    }
+
+    fn notify_session(&mut self, session: Option<&str>, result: SyncResult) {
+        match session {
+            None => {
+                self.state.notice = Some(result);
+                self.state.notice_revision += 1;
+            }
+            Some(sid) if self.active_session.as_deref() == Some(sid) => {
+                self.state.notice = Some(result);
+                self.state.notice_revision += 1;
+            }
+            Some(sid) if self.remote_sessions.contains_key(sid) => {
+                self.with_session(Some(sid), |this| {
+                    this.state.notice = Some(result);
+                    this.state.notice_revision += 1;
+                });
+            }
+            Some(_) => {}
+        }
+    }
     fn load_settings(&mut self) {
         let setting = |key| self.db.setting(key).filter(|value| !value.is_empty());
         self.state.url = setting(URL).unwrap_or_default();
@@ -467,7 +584,7 @@ impl SyncEngine {
         self.quiet = false;
     }
 
-    fn finish(&mut self, result: SyncResult, warnings: Vec<SyncWarning>) {
+    fn finish(&mut self, session: Option<&str>, result: SyncResult, warnings: Vec<SyncWarning>) {
         self.state.busy = false;
         self.state.phase = SyncPhase::Idle;
         self.state.result = result.clone();
@@ -479,19 +596,22 @@ impl SyncEngine {
                 warning,
             })
             .collect();
-        if !self.quiet || matches!(result, SyncResult::Failed { .. }) {
-            self.state.notice = Some(result);
-            self.state.notice_revision += 1;
-        }
+        let should_notify = !self.quiet || matches!(result, SyncResult::Failed { .. });
         self.quiet = false;
+        if should_notify {
+            self.notify_session(session, result);
+        }
     }
 
-    fn start_sync(&mut self, quiet: bool) {
+    fn start_sync(&mut self, quiet: bool, session: Option<String>) {
         let Some(place) = self.place() else { return };
         self.begin(SyncPhase::Syncing);
         self.quiet = quiet;
         let keys = Arc::clone(&self.keys);
-        in_background(&self.inbox, move || Done::Synced(sync_with(place, &keys)));
+        in_background(&self.inbox, move || Done::Synced {
+            session,
+            result: sync_with(place, &keys),
+        });
     }
 
     fn start_parts(&mut self) {
@@ -558,7 +678,10 @@ impl SyncEngine {
         );
         for done in done {
             match done {
-                Done::Synced(Ok((outcome, applied))) => {
+                Done::Synced {
+                    session,
+                    result: Ok((outcome, applied)),
+                } => {
                     let mut warnings = Vec::new();
                     if outcome.no_passphrase {
                         warnings.push(SyncWarning::NoPassphrase);
@@ -578,26 +701,35 @@ impl SyncEngine {
                             restored: outcome.restored as i64,
                         }
                     };
-                    self.finish(result, warnings);
+                    self.finish(session.as_deref(), result, warnings);
                 }
-                Done::Synced(Err(detail)) => {
+                Done::Synced {
+                    session,
+                    result: Err(detail),
+                } => {
                     // Try again sooner than a whole interval, not at once.
                     self.next_auto = erika_store::now() + 5 * 60;
-                    self.finish(SyncResult::Failed { detail }, Vec::new());
+                    self.finish(
+                        session.as_deref(),
+                        SyncResult::Failed { detail },
+                        Vec::new(),
+                    );
                 }
-                Done::Tested(result) => self.finish(
+                Done::Tested { session, result } => self.finish(
+                    session.as_deref(),
                     match result {
                         Ok(()) => SyncResult::Connected,
                         Err(detail) => SyncResult::Failed { detail },
                     },
                     Vec::new(),
                 ),
-                Done::Exported(result) => {
+                Done::Exported { session, result } => {
                     let warnings = match &result {
                         Ok(_) if !self.state.has_passphrase => vec![SyncWarning::NoPassphrase],
                         _ => Vec::new(),
                     };
                     self.finish(
+                        session.as_deref(),
                         match result {
                             Ok(path) => SyncResult::Exported { path },
                             Err(detail) => SyncResult::Failed { detail },
@@ -605,7 +737,10 @@ impl SyncEngine {
                         warnings,
                     );
                 }
-                Done::Imported(Ok(imported)) => {
+                Done::Imported {
+                    session,
+                    result: Ok(imported),
+                } => {
                     let mut warnings = Vec::new();
                     if imported.no_passphrase {
                         warnings.push(SyncWarning::NoPassphrase);
@@ -615,15 +750,21 @@ impl SyncEngine {
                     }
                     warnings.extend(self.announce(&imported.applied));
                     self.finish(
+                        session.as_deref(),
                         SyncResult::Imported {
                             changes: imported.applied.changes as i64,
                         },
                         warnings,
                     );
                 }
-                Done::Imported(Err(detail)) => {
-                    self.finish(SyncResult::Failed { detail }, Vec::new())
-                }
+                Done::Imported {
+                    session,
+                    result: Err(detail),
+                } => self.finish(
+                    session.as_deref(),
+                    SyncResult::Failed { detail },
+                    Vec::new(),
+                ),
                 Done::Parts(Ok(parts)) => {
                     self.parts_loading = false;
                     self.parts_loaded = true;
@@ -633,7 +774,7 @@ impl SyncEngine {
                     self.parts_loading = false;
                     self.state.result = SyncResult::Failed { detail };
                 }
-                Done::Passphrase(result) => {
+                Done::Passphrase { session, result } => {
                     self.state.busy = false;
                     self.state.phase = SyncPhase::Idle;
                     match result {
@@ -641,7 +782,11 @@ impl SyncEngine {
                             self.state.has_passphrase = set;
                             self.db.set_setting(HAS_PASSPHRASE, set.then_some("1"));
                         }
-                        Err(detail) => self.finish(SyncResult::Failed { detail }, Vec::new()),
+                        Err(detail) => self.finish(
+                            session.as_deref(),
+                            SyncResult::Failed { detail },
+                            Vec::new(),
+                        ),
                     }
                 }
             }
@@ -657,171 +802,207 @@ impl sync::Commands for SyncEngine {
         password: String,
         path: String,
     ) -> Result<(), CommandError> {
-        self.require_idle()?;
-        let url = match url.trim().trim_end_matches('/') {
-            "" => self.state.url.clone(),
-            url => url.to_string(),
-        };
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(CommandError::new(
-                "invalid_url",
-                "WebDAV 地址需要以 http:// 或 https:// 开头",
-            ));
-        }
-        let user = match user.trim() {
-            "" => self.state.user.clone(),
-            user => user.to_string(),
-        };
-        let path = match path.trim().trim_end_matches('/') {
-            "" if self.state.configured => self.state.path.clone(),
-            "" => DEFAULT_PATH.to_string(),
-            path if path.starts_with('/') => path.to_string(),
-            path => format!("/{path}"),
-        };
-        if !password.is_empty() {
-            bern::secrets::write(local::WEBDAV_PASSWORD, &password)?;
-        }
-        self.db.set_setting(URL, Some(&url));
-        self.db.set_setting(USER, Some(&user));
-        self.db.set_setting(PATH, Some(&path));
-        self.load_settings();
-        self.state.editing = false;
-        self.state.result = SyncResult::Never;
-        self.state.notes.clear();
-        Ok(())
+        self.with_current_session(|this| {
+            this.require_idle()?;
+            let url = match url.trim().trim_end_matches('/') {
+                "" => this.state.url.clone(),
+                url => url.to_string(),
+            };
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(CommandError::new(
+                    "invalid_url",
+                    "WebDAV 地址需要以 http:// 或 https:// 开头",
+                ));
+            }
+            let user = match user.trim() {
+                "" => this.state.user.clone(),
+                user => user.to_string(),
+            };
+            let path = match path.trim().trim_end_matches('/') {
+                "" if this.state.configured => this.state.path.clone(),
+                "" => DEFAULT_PATH.to_string(),
+                path if path.starts_with('/') => path.to_string(),
+                path => format!("/{path}"),
+            };
+            if !password.is_empty() {
+                bern::secrets::write(local::WEBDAV_PASSWORD, &password)?;
+            }
+            this.db.set_setting(URL, Some(&url));
+            this.db.set_setting(USER, Some(&user));
+            this.db.set_setting(PATH, Some(&path));
+            this.load_settings();
+            this.state.editing = false;
+            this.state.result = SyncResult::Never;
+            this.state.notes.clear();
+            Ok(())
+        })
     }
 
     fn edit_webdav(&mut self, editing: bool) -> Result<(), CommandError> {
-        self.state.editing = editing;
-        Ok(())
+        self.with_current_session(|this| {
+            this.state.editing = editing;
+            Ok(())
+        })
     }
 
     fn clear_webdav(&mut self) -> Result<(), CommandError> {
-        self.require_idle()?;
-        for key in [URL, USER, PATH, AUTO, LAST_SYNC] {
-            self.db.set_setting(key, None);
-        }
-        bern::secrets::delete(local::WEBDAV_PASSWORD)?;
-        if let Some(dir) = bern::storage::data_dir() {
-            let _ = std::fs::remove_file(dir.join(BASE_FILE));
-        }
-        self.load_settings();
-        self.state.editing = false;
-        self.state.result = SyncResult::Never;
-        self.state.notes.clear();
-        Ok(())
+        self.with_current_session(|this| {
+            this.require_idle()?;
+            for key in [URL, USER, PATH, AUTO, LAST_SYNC] {
+                this.db.set_setting(key, None);
+            }
+            bern::secrets::delete(local::WEBDAV_PASSWORD)?;
+            if let Some(dir) = bern::storage::data_dir() {
+                let _ = std::fs::remove_file(dir.join(BASE_FILE));
+            }
+            this.load_settings();
+            this.state.editing = false;
+            this.state.result = SyncResult::Never;
+            this.state.notes.clear();
+            Ok(())
+        })
     }
 
     fn test_webdav(&mut self) -> Result<(), CommandError> {
-        self.require_idle()?;
-        let place = self
-            .place()
-            .ok_or_else(|| CommandError::new("not_configured", "请先填写 WebDAV 服务器"))?;
-        self.begin(SyncPhase::Testing);
-        in_background(&self.inbox, move || Done::Tested(test_place(place)));
-        Ok(())
+        self.with_current_session(|this| {
+            this.require_idle()?;
+            let place = this
+                .place()
+                .ok_or_else(|| CommandError::new("not_configured", "请先填写 WebDAV 服务器"))?;
+            let session = this.current_task_session();
+            this.begin(SyncPhase::Testing);
+            in_background(&this.inbox, move || Done::Tested {
+                session,
+                result: test_place(place),
+            });
+            Ok(())
+        })
     }
 
     fn sync_now(&mut self) -> Result<(), CommandError> {
-        self.require_idle()?;
-        if !self.state.configured {
-            return Err(CommandError::new(
-                "not_configured",
-                "请先填写 WebDAV 服务器",
-            ));
-        }
-        self.start_sync(false);
-        Ok(())
+        self.with_current_session(|this| {
+            this.require_idle()?;
+            if !this.state.configured {
+                return Err(CommandError::new(
+                    "not_configured",
+                    "请先填写 WebDAV 服务器",
+                ));
+            }
+            let session = this.current_task_session();
+            this.start_sync(false, session);
+            Ok(())
+        })
     }
 
     fn set_auto(&mut self, on: bool) -> Result<(), CommandError> {
-        self.db.set_setting(AUTO, Some(if on { "1" } else { "0" }));
-        self.state.auto = on;
-        self.next_auto = erika_store::now();
-        Ok(())
+        self.with_current_session(|this| {
+            this.db.set_setting(AUTO, Some(if on { "1" } else { "0" }));
+            this.state.auto = on;
+            this.next_auto = erika_store::now();
+            Ok(())
+        })
     }
 
     fn set_interval(&mut self, interval: SyncInterval) -> Result<(), CommandError> {
-        self.db
-            .set_setting(INTERVAL, Some(&format!("{interval:?}")));
-        self.state.interval = interval;
-        Ok(())
+        self.with_current_session(|this| {
+            this.db
+                .set_setting(INTERVAL, Some(&format!("{interval:?}")));
+            this.state.interval = interval;
+            Ok(())
+        })
     }
 
     fn set_passphrase(&mut self, passphrase: String) -> Result<(), CommandError> {
-        self.require_idle()?;
-        if !passphrase.is_empty() && passphrase.chars().count() < 6 {
-            return Err(CommandError::new(
-                "passphrase_short",
-                "同步口令至少 6 个字符",
-            ));
-        }
-        self.begin(SyncPhase::Deriving);
-        let keys = Arc::clone(&self.keys);
-        in_background(&self.inbox, move || {
-            let saved = if passphrase.is_empty() {
-                bern::secrets::delete(local::PASSPHRASE).map(|()| false)
-            } else {
-                bern::secrets::write(local::PASSPHRASE, &passphrase).map(|()| true)
-            };
-            // Keys of the old passphrase go.
-            drop(device_keys(&keys));
-            Done::Passphrase(saved.map_err(|error| format!("无法保存同步口令：{}", error.message)))
-        });
-        Ok(())
+        self.with_current_session(|this| {
+            this.require_idle()?;
+            if !passphrase.is_empty() && passphrase.chars().count() < 6 {
+                return Err(CommandError::new(
+                    "passphrase_short",
+                    "同步口令至少 6 个字符",
+                ));
+            }
+            let session = this.current_task_session();
+            this.begin(SyncPhase::Deriving);
+            let keys = Arc::clone(&this.keys);
+            in_background(&this.inbox, move || {
+                let saved = if passphrase.is_empty() {
+                    bern::secrets::delete(local::PASSPHRASE).map(|()| false)
+                } else {
+                    bern::secrets::write(local::PASSPHRASE, &passphrase).map(|()| true)
+                };
+                // Keys of the old passphrase go.
+                drop(device_keys(&keys));
+                Done::Passphrase {
+                    session,
+                    result: saved.map_err(|error| format!("无法保存同步口令：{}", error.message)),
+                }
+            });
+            Ok(())
+        })
     }
 
     fn export_to(&mut self, folder: MediaSource) -> Result<(), CommandError> {
-        self.require_idle()?;
-        let folder = bern::files::file_path(&folder.url)
-            .ok_or_else(|| CommandError::new("invalid_folder", "请选择本机上的文件夹"))?;
-        self.begin(SyncPhase::Exporting);
-        let keys = Arc::clone(&self.keys);
-        in_background(&self.inbox, move || {
-            let db = Db::open();
-            let device = db.setting("device.id").unwrap_or_default();
-            let bytes = export(
-                &db,
-                &Store::host(),
-                &SystemVault,
-                &mut device_keys(&keys),
-                &device,
-            );
-            let path = folder.join(export_name(bern::date::now()));
-            Done::Exported(bytes.and_then(|bytes| {
-                std::fs::write(&path, bytes)
-                    .map(|()| path.display().to_string())
-                    .map_err(|error| format!("无法写入 {}：{error}", path.display()))
-            }))
-        });
-        Ok(())
+        self.with_current_session(|this| {
+            this.require_idle()?;
+            let folder = bern::files::file_path(&folder.url)
+                .ok_or_else(|| CommandError::new("invalid_folder", "请选择本机上的文件夹"))?;
+            let session = this.current_task_session();
+            this.begin(SyncPhase::Exporting);
+            let keys = Arc::clone(&this.keys);
+            in_background(&this.inbox, move || {
+                let db = Db::open();
+                let device = db.setting("device.id").unwrap_or_default();
+                let bytes = export(
+                    &db,
+                    &Store::host(),
+                    &SystemVault,
+                    &mut device_keys(&keys),
+                    &device,
+                );
+                let path = folder.join(export_name(bern::date::now()));
+                Done::Exported {
+                    session,
+                    result: bytes.and_then(|bytes| {
+                        std::fs::write(&path, bytes)
+                            .map(|()| path.display().to_string())
+                            .map_err(|error| format!("无法写入 {}：{error}", path.display()))
+                    }),
+                }
+            });
+            Ok(())
+        })
     }
 
     fn import_from(&mut self, file: MediaSource) -> Result<(), CommandError> {
-        self.require_idle()?;
-        let mut source = bern::files::open(&file.url)?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut source, &mut bytes)
-            .map_err(|error| CommandError::new("unreadable_file", error.to_string()))?;
-        self.begin(SyncPhase::Importing);
-        let keys = Arc::clone(&self.keys);
-        in_background(&self.inbox, move || {
-            let db = Db::open();
-            let result = import(
-                &bytes,
-                &db,
-                &Store::host(),
-                &SystemVault,
-                &mut device_keys(&keys),
-            );
-            Done::Imported(result)
-        });
-        Ok(())
+        self.with_current_session(|this| {
+            this.require_idle()?;
+            let mut source = bern::files::open(&file.url)?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut source, &mut bytes)
+                .map_err(|error| CommandError::new("unreadable_file", error.to_string()))?;
+            let session = this.current_task_session();
+            this.begin(SyncPhase::Importing);
+            let keys = Arc::clone(&this.keys);
+            in_background(&this.inbox, move || {
+                let db = Db::open();
+                let result = import(
+                    &bytes,
+                    &db,
+                    &Store::host(),
+                    &SystemVault,
+                    &mut device_keys(&keys),
+                );
+                Done::Imported { session, result }
+            });
+            Ok(())
+        })
     }
 
     fn refresh_parts(&mut self) -> Result<(), CommandError> {
-        self.start_parts();
-        Ok(())
+        self.with_current_session(|this| {
+            this.start_parts();
+            Ok(())
+        })
     }
 
     fn tick(&mut self) -> Result<(), CommandError> {
@@ -830,7 +1011,7 @@ impl sync::Commands for SyncEngine {
             && !self.state.busy
             && erika_store::now() >= self.next_auto
         {
-            self.start_sync(true);
+            self.start_sync(true, None);
         }
         Ok(())
     }
@@ -839,6 +1020,30 @@ impl sync::Commands for SyncEngine {
 impl sync::Engine for SyncEngine {
     fn state(&self) -> &State {
         &self.state
+    }
+
+    fn session_state(&self, session_id: &str) -> Option<&sync::SessionState> {
+        self.remote_sessions.get(session_id).map(|slot| &slot.state)
+    }
+
+    fn session_opened(&mut self, session_id: &str) {
+        if !bern::current_is_primary_session() && !self.remote_sessions.contains_key(session_id) {
+            let slot = self.new_session_slot();
+            self.remote_sessions.insert(session_id.to_string(), slot);
+        }
+    }
+
+    fn session_closed(&mut self, session_id: &str) {
+        self.remote_sessions.remove(session_id);
+        self.dirty_sessions.remove(session_id);
+    }
+
+    fn take_dirty_sessions(&mut self) -> Option<Vec<String>> {
+        Some(
+            std::mem::take(&mut self.dirty_sessions)
+                .into_iter()
+                .collect(),
+        )
     }
 
     /// Work done on other threads comes back; category counts are computed

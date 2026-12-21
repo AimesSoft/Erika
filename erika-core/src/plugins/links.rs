@@ -45,6 +45,7 @@ pub(crate) struct Resolution {
     taken: bool,
     source: Option<SourceIntent>,
     entry: Option<bern::Entry>,
+    pub(super) session_id: Option<String>,
 }
 
 impl ErikaEngine {
@@ -61,9 +62,10 @@ impl ErikaEngine {
                 .ok_or_else(|| erika_store::catalog::Error::conflict("来源条目已移除"))?;
             if self.state.features.plugins
                 && self.plugins.enabled(&entry.owner)
-                && self.plugins.find(&entry.owner).is_some_and(|p| {
-                    p.pack.has("library.sources") && p.pack.has("url.resolve")
-                })
+                && self
+                    .plugins
+                    .find(&entry.owner)
+                    .is_some_and(|p| p.pack.has("library.sources") && p.pack.has("url.resolve"))
                 && !self.plugins.runtimes.contains_key(&entry.owner)
             {
                 self.ensure_runtime_sync(&entry.owner);
@@ -105,6 +107,7 @@ impl ErikaEngine {
             taken: true,
             source: Some(intent),
             entry,
+            session_id: self.current_remote_session_id(),
         });
         self.state.link_resolving = true;
         self.ask_resolver(self.round_input(Value::Null));
@@ -236,6 +239,7 @@ impl ErikaEngine {
             taken: false,
             source: None,
             entry: bern::current_entry(),
+            session_id: self.current_remote_session_id(),
         });
         self.state.link_resolving = true;
         self.ask_resolver(json!({ "url": url }));
@@ -555,10 +559,7 @@ impl ErikaEngine {
         };
         let danmaku_xml = text_of(value, "danmakuXml");
         let danmaku_url = text_of(value, "danmakuUrl").trim().to_string();
-        let danmaku_headers = value
-            .get("danmakuHeaders")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let danmaku_headers = value.get("danmakuHeaders").cloned().unwrap_or(Value::Null);
         let entry = self.plugins.resolution.as_ref().and_then(|r| r.entry);
         if let Some(source) = self
             .plugins
@@ -588,13 +589,7 @@ impl ErikaEngine {
         }
     }
 
-    fn attach_resolved_danmaku(
-        &mut self,
-        name: String,
-        xml: String,
-        url: String,
-        headers: Value,
-    ) {
+    fn attach_resolved_danmaku(&mut self, name: String, xml: String, url: String, headers: Value) {
         if !self.state.video {
             return;
         }
@@ -606,12 +601,10 @@ impl ErikaEngine {
             let track_name = name;
             let pending = http::start_danmaku(
                 http::Request::danmaku(&url, &headers),
-                completion(&self.plugins.inbox, move |result| {
-                    Done::ResolvedDanmaku {
-                        revision,
-                        name: track_name,
-                        result,
-                    }
+                completion(&self.plugins.inbox, move |result| Done::ResolvedDanmaku {
+                    revision,
+                    name: track_name,
+                    result,
                 }),
             );
             self.plugins.pending_danmaku_fetch = Some(pending);

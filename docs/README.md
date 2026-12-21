@@ -173,7 +173,7 @@ cargo run --manifest-path "$ERIKA_LIBERIKA_ROOT/Cargo.toml" -p xtask -- \
 - **接口**：`modules/remote/core/src/share.rs` 按 NipaPlay 的 `web_server_service`、`local_media_share_*` 实现 `/api/info`、`/api/media/local/share/*`、`/api/media/local/manage/*`（文件夹、浏览、串流、字幕、扫描状态）、`/api/history`、`/api/image_proxy` 与 `/api/remote/control/*`。字段名、整数类型、`streamPath` 的形状和 `shareId`（路径的 sha1）都照 NipaPlay，客户端靠这些派生地址；`animeId`、`episodeId` 是弹弹play 的编号，所以识别服务器的负数编号不进共享。`app` 字段必须是字面量 `NipaPlay`。没有实现只给 NipaPlay 自己的 Flutter 网页用的接口（弹幕代理、账号、搜索、`web_proxy`），Erika 用自己的 WebUI。
 - **发现**：`discovery.rs` 在 UDP 32123 上回答 `nipaplay_discover`。同机开着 NipaPlay 时端口被占，只能手动输入地址。
 - **遥控**：HTTP 线程经 `Host` 运行 `remote.authorize` 与 `erika.remote_control`；第一次由 `remote_prompt` 弹窗问用户，信任的设备存在设置 `remote.trusted`。
-- **播放**：`kernel/router.rs` 按命令入口分：页面发起的视频（`Entry::Web`）由那个页面解码，其余由 liberika 播放。引擎只有一份播放状态，所以窗口和页面看到的是同一个播放，也能互相控制。页面播放本机文件时走 `/api/media/local/manage/stream`，放行范围是媒体库的文件夹和播放过的视频。
+- **播放与多会话隔离**：基于 Bern 的 `#[per_session]` 会话态与按连接隔离的 `MediaHub::session`，每个 WebUI 浏览器连接在引擎中维护独立的 `RemoteSession` 视图/播放上下文与独立的 `Web::install()` 浏览器内核，原生桌面主会话始终直连 `Liberika::install()`。WebUI 播放视频、切换详情页、弹窗与设置导航均只影响当前浏览器连接，不再联动桌面端播放或干扰其他 WebUI 连接；只有显式调用 `/api/remote/control/*` 才会定向遥控宿主主播放器。页面播放本机文件时仍走 `/api/media/local/manage/stream`，放行范围是媒体库的文件夹和播放过的视频。
 - **安全**：和 NipaPlay 一样没有密码，所以默认关闭。没有照抄 NipaPlay 的三处：`/manage/folders` 不返回密码、没有开放的 `web_proxy`、`bytes=-N` 按标准取末尾。
 
 ## 模块与设计稿的对照

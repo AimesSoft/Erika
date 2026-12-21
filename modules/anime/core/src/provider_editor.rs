@@ -26,7 +26,10 @@ fn cached_mapping_title(db: &erika_store::Db, link: &ProviderLink) -> String {
         return String::new();
     }
     let id = &link.reference.id;
-    for key in [format!("bangumi.title_cn.{id}"), format!("bangumi.title_ja.{id}")] {
+    for key in [
+        format!("bangumi.title_cn.{id}"),
+        format!("bangumi.title_ja.{id}"),
+    ] {
         if let Some(value) = db.setting(&key) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
@@ -211,14 +214,18 @@ impl AnimeEngine {
         }
         self.state.mapping_searching = true;
         let keyword = keyword.to_string();
+        let session = self.current_task_session();
         let deliver = crate::receiver(&self.inbox);
         erika_catalog::client::spawn(async move {
             let result = erika_dandanplay::bangumi::search_subjects(&keyword).await;
-            deliver(Done::MappingSearch(SearchFinished {
-                generation,
-                target,
-                result,
-            }));
+            deliver(Done::MappingSearch(
+                session,
+                SearchFinished {
+                    generation,
+                    target,
+                    result,
+                },
+            ));
         });
         Ok(())
     }
@@ -512,7 +519,12 @@ mod search_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            (link.reference.id.as_str(), link.relation, link.confirmed, link.manual),
+            (
+                link.reference.id.as_str(),
+                link.relation,
+                link.confirmed,
+                link.manual
+            ),
             ("23161", Relation::Exact, true, true)
         );
         assert_eq!(e.state.mapping_rows.len(), 1);

@@ -1018,7 +1018,9 @@ fn watch_history_lists_bound_and_unbound_and_supports_play_open_and_remove() {
         300.0,
         1440.0,
     );
-    engine.db.remember(unbound_url, "网络片段", None, 90.0, 300.0);
+    engine
+        .db
+        .remember(unbound_url, "网络片段", None, 90.0, 300.0);
 
     engine.history_changed().unwrap();
     assert!(engine.state.has_stage);
@@ -1051,7 +1053,10 @@ fn watch_history_lists_bound_and_unbound_and_supports_play_open_and_remove() {
     engine.play_history(unbound_url.into()).unwrap();
     assert!(!engine.state.watch_history_open);
     assert_eq!(
-        engine.play_history("file:///missing.mkv".into()).unwrap_err().code,
+        engine
+            .play_history("file:///missing.mkv".into())
+            .unwrap_err()
+            .code,
         "no_such_history"
     );
 
@@ -1064,13 +1069,22 @@ fn watch_history_lists_bound_and_unbound_and_supports_play_open_and_remove() {
     // remove_history deletes only the single URL.
     engine.remove_history(unbound_url.into()).unwrap();
     assert_eq!(engine.state.watch_history_count, 2);
-    assert!(!engine.state.watch_history.iter().any(|i| i.url == unbound_url));
+    assert!(
+        !engine
+            .state
+            .watch_history
+            .iter()
+            .any(|i| i.url == unbound_url)
+    );
     assert!(engine.state.has_stage);
 
     // remove_watching rejects invalid IDs and removes all recent rows for the work
     // without touching library watched marks or bindings.
     assert_eq!(
-        engine.remove_watching("not-a-uuid".into()).unwrap_err().code,
+        engine
+            .remove_watching("not-a-uuid".into())
+            .unwrap_err()
+            .code,
         "unknown_show"
     );
     engine.remove_watching(work.node.id.0.clone()).unwrap();
@@ -1296,9 +1310,7 @@ fn normalize_backdrop_url_downgrades_legacy_tmdb_sizes_to_w780() {
         "https://image.tmdb.org/t/p/w780/bg.jpg"
     );
     assert_eq!(
-        content::normalize_backdrop_url(
-            "http://43.142.85.190/erika/img/tmdb/w1920/bg.jpg".into()
-        ),
+        content::normalize_backdrop_url("http://43.142.85.190/erika/img/tmdb/w1920/bg.jpg".into()),
         "http://43.142.85.190/erika/img/tmdb/w780/bg.jpg"
     );
     assert_eq!(
@@ -1467,4 +1479,91 @@ fn cold_start_defers_watch_history_and_tracks_season_cache_freshness() {
     engine.startup_refresh_pending = true;
     engine.visit_calendar().unwrap();
     assert!(!engine.startup_refresh_pending);
+}
+
+#[test]
+fn web_session_detail_navigation_is_isolated_from_primary() {
+    use bern::{CallContext, Entry, Host, Invocation, Value};
+
+    let engine = engine();
+    let (work, _, _) = series(&engine, 2);
+    let show_id = work.node.id.0.clone();
+
+    let host = Host::start_local(anime::Adapter(engine));
+    let primary_id = format!("{}-ui", host.engine_id());
+    let web_id = format!("{}-web", host.engine_id());
+    host.set_primary_session(primary_id.clone());
+    host.open_session(primary_id.clone());
+    host.open_session(web_id.clone());
+
+    let open_cmd = host
+        .resolve("anime.open")
+        .or_else(|| host.resolve("open"))
+        .expect("anime open command");
+    let select_day_cmd = host
+        .resolve("anime.select_day")
+        .or_else(|| host.resolve("select_day"))
+        .expect("anime select_day command");
+    let opened_field = host
+        .descriptor()
+        .state
+        .iter()
+        .position(|f| f.name == "opened")
+        .expect("opened field");
+    let day_field = host
+        .descriptor()
+        .state
+        .iter()
+        .position(|f| f.name == "selected_day")
+        .expect("selected_day field");
+
+    let primary_before = host.snapshot_for(Some(&primary_id)).1;
+    assert_eq!(primary_before[opened_field], Value::Text(String::new()));
+    let initial_day = primary_before[day_field].clone();
+    let target_day = match initial_day {
+        Value::Int(1) => 2,
+        _ => 1,
+    };
+
+    let reply = host.dispatch_blocking(
+        Invocation {
+            command: open_cmd,
+            params: vec![Value::Text(show_id.clone())],
+        },
+        CallContext::new(Entry::Web, "web-open").with_session(&web_id),
+    );
+    assert!(reply.result.is_ok(), "web open failed: {:?}", reply.result);
+
+    let reply = host.dispatch_blocking(
+        Invocation {
+            command: select_day_cmd,
+            params: vec![Value::Int(target_day)],
+        },
+        CallContext::new(Entry::Web, "web-day").with_session(&web_id),
+    );
+    assert!(
+        reply.result.is_ok(),
+        "web select_day failed: {:?}",
+        reply.result
+    );
+
+    let primary_after = host.snapshot_for(Some(&primary_id)).1;
+    let web_after = host.snapshot_for(Some(&web_id)).1;
+    assert_eq!(
+        primary_after[opened_field],
+        Value::Text(String::new()),
+        "primary session must not navigate when WebUI opens a show"
+    );
+    assert_eq!(
+        primary_after[day_field], initial_day,
+        "primary session calendar day must not change when WebUI selects a day"
+    );
+    assert_eq!(web_after[opened_field], Value::Text(show_id));
+    assert_eq!(web_after[day_field], Value::Int(target_day));
+
+    host.close_session(&web_id);
+    assert_eq!(
+        host.snapshot_for(Some(&primary_id)).1[opened_field],
+        Value::Text(String::new())
+    );
 }

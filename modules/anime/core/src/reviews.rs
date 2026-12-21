@@ -612,6 +612,7 @@ impl AnimeEngine {
         self.state.comments_loading = true;
         let generation = self.reviews.generation;
         let id = self.state.opened.clone();
+        let session = self.current_task_session();
         let inbox = self.inbox.clone();
         let wake = bern::wake::waker();
         erika_catalog::client::spawn(async move {
@@ -632,16 +633,19 @@ impl AnimeEngine {
             inbox
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .push(Done::Reviews(Finished {
-                    generation,
-                    id,
-                    target,
-                    bridged: None,
-                    bridged_dandanplay,
-                    subject: Some(subject),
-                    result,
-                    subject_info,
-                }));
+                .push(Done::Reviews(
+                    session,
+                    Finished {
+                        generation,
+                        id,
+                        target,
+                        bridged: None,
+                        bridged_dandanplay,
+                        subject: Some(subject),
+                        result,
+                        subject_info,
+                    },
+                ));
             if let Some(wake) = wake {
                 wake.wake();
             }
@@ -660,6 +664,7 @@ impl AnimeEngine {
         self.state.comments_loading = true;
         let generation = self.reviews.generation;
         let id = self.state.opened.clone();
+        let session = self.current_task_session();
         let inbox = self.inbox.clone();
         let wake = bern::wake::waker();
         erika_catalog::client::spawn(async move {
@@ -675,19 +680,22 @@ impl AnimeEngine {
                 inbox
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .push(Done::Reviews(Finished {
-                        generation,
-                        id,
-                        target: Some(target),
-                        bridged: None,
-                        bridged_dandanplay: None,
-                        subject: None,
-                        result: Ok(Vec::new()),
-                        subject_info: Err(erika_dandanplay::Error {
-                            message: String::new(),
-                            sign_in: false,
-                        }),
-                    }));
+                    .push(Done::Reviews(
+                        session,
+                        Finished {
+                            generation,
+                            id,
+                            target: Some(target),
+                            bridged: None,
+                            bridged_dandanplay: None,
+                            subject: None,
+                            result: Ok(Vec::new()),
+                            subject_info: Err(erika_dandanplay::Error {
+                                message: String::new(),
+                                sign_in: false,
+                            }),
+                        },
+                    ));
                 if let Some(wake) = wake {
                     wake.wake();
                 }
@@ -699,16 +707,19 @@ impl AnimeEngine {
             inbox
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .push(Done::Reviews(Finished {
-                    generation,
-                    id,
-                    target: Some(target),
-                    bridged: Some(bridge),
-                    bridged_dandanplay: None,
-                    subject: Some(subject),
-                    result,
-                    subject_info,
-                }));
+                .push(Done::Reviews(
+                    session,
+                    Finished {
+                        generation,
+                        id,
+                        target: Some(target),
+                        bridged: Some(bridge),
+                        bridged_dandanplay: None,
+                        subject: Some(subject),
+                        result,
+                        subject_info,
+                    },
+                ));
             if let Some(wake) = wake {
                 wake.wake();
             }
@@ -875,12 +886,8 @@ impl AnimeEngine {
             .unwrap_or_else(|| work_node.date.clone());
         let season_number = season_node.as_ref().and_then(|s| s.season_number);
         let regular_seasons = self.state.seasons.iter().filter(|s| s.number > 0).count();
-        let existing_ddp = self.existing_bridge_dandanplay(
-            &target,
-            &work_node.id,
-            regular_seasons,
-            season_number,
-        );
+        let existing_ddp =
+            self.existing_bridge_dandanplay(&target, &work_node.id, regular_seasons, season_number);
         if premiere_date.is_empty() && existing_ddp.is_none() {
             return;
         }
@@ -981,7 +988,9 @@ impl AnimeEngine {
             .map(|s| s.date.clone())
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| work_node.date.clone());
-        self.reviews.attempted_dandanplay_bridge.insert(target.clone());
+        self.reviews
+            .attempted_dandanplay_bridge
+            .insert(target.clone());
         self.reviews.in_flight_dandanplay_bridge = Some(target.clone());
         let titles = bridge_titles(&work_node, season_node.as_ref());
         Some((target, work_ref, titles, premiere_date))
@@ -1406,11 +1415,26 @@ mod tests {
             bridge_titles(&work.node, Some(&work.seasons[1])),
             vec!["物語シリーズ", "物语系列"]
         );
-        for generic in ["第 1 季", "第一季", "第2期", "Season 2", "S01", "Specials", "特别篇", "OVA"] {
-            assert!(is_generic_season_title(generic), "expected generic: {generic}");
+        for generic in [
+            "第 1 季",
+            "第一季",
+            "第2期",
+            "Season 2",
+            "S01",
+            "Specials",
+            "特别篇",
+            "OVA",
+        ] {
+            assert!(
+                is_generic_season_title(generic),
+                "expected generic: {generic}"
+            );
         }
         for specific in ["化物语", "伪物语", "游郭篇", "第08MS小队"] {
-            assert!(!is_generic_season_title(specific), "expected specific: {specific}");
+            assert!(
+                !is_generic_season_title(specific),
+                "expected specific: {specific}"
+            );
         }
     }
 

@@ -34,7 +34,7 @@ pub(super) struct Runtime {
     attempted: HashSet<(u64, i64)>,
     waiting: VecDeque<(u64, i64, String)>,
     running: HashSet<(u64, i64)>,
-    selection: u64,
+    pub(super) selection: u64,
     retry_armed: bool,
     bundling: bool,
     bundle_generation: Option<u64>,
@@ -165,9 +165,7 @@ pub(super) fn calendar_season_on_db(
     children
         .iter()
         .filter(|n| {
-            n.kind == Kind::Season
-                && n.season_number.is_some_and(|s| s > 0)
-                && !n.date.is_empty()
+            n.kind == Kind::Season && n.season_number.is_some_and(|s| s > 0) && !n.date.is_empty()
         })
         .max_by(|a, b| {
             a.date
@@ -232,8 +230,7 @@ pub(super) fn is_detail_fresh_on_db(
         let Ok(children) = db.catalog_children(work_id) else {
             return false;
         };
-        let seasons: Vec<&MediaNode> =
-            children.iter().filter(|n| n.kind == Kind::Season).collect();
+        let seasons: Vec<&MediaNode> = children.iter().filter(|n| n.kind == Kind::Season).collect();
         let season_exists = match season {
             Some(num) => seasons.iter().any(|s| s.season_number == Some(num)),
             None => !seasons.is_empty() || children.iter().any(|n| n.kind.playable()),
@@ -319,8 +316,14 @@ fn nodes(work: &tmdb::Work, season: Option<&tmdb::Season>) -> Vec<MediaNode> {
     nodes
 }
 fn deliver_metadata(inbox: &Arc<Mutex<Vec<Done>>>) -> impl FnOnce(Finished) + Send + 'static {
+    deliver_metadata_for(inbox, None)
+}
+fn deliver_metadata_for(
+    inbox: &Arc<Mutex<Vec<Done>>>,
+    session: Option<String>,
+) -> impl FnOnce(Finished) + Send + 'static {
     let deliver = receiver(inbox);
-    move |result| deliver(Done::Metadata(result))
+    move |result| deliver(Done::Metadata(session, result))
 }
 
 impl AnimeEngine {
@@ -612,20 +615,17 @@ impl AnimeEngine {
             let seconds = after.unwrap_or(30).clamp(10, 300);
             let inbox = std::sync::Arc::downgrade(&self.inbox);
             let wake = bern::wake::waker();
-            erika_catalog::client::after(
-                std::time::Duration::from_secs(seconds),
-                move || {
-                    if let Some(inbox) = inbox.upgrade() {
-                        inbox
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .push(Done::RetryMetadata);
-                        if let Some(wake) = wake {
-                            wake.wake();
-                        }
+            erika_catalog::client::after(std::time::Duration::from_secs(seconds), move || {
+                if let Some(inbox) = inbox.upgrade() {
+                    inbox
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(Done::RetryMetadata);
+                    if let Some(wake) = wake {
+                        wake.wake();
                     }
-                },
-            );
+                }
+            });
         }
         #[cfg(test)]
         let _ = after;
@@ -818,8 +818,7 @@ impl AnimeEngine {
             .and_then(|(id, _)| self.source_snapshot(*id));
         let (reference, merge_seasons, preloaded_fresh) = if let Some(hint) = hint {
             let reference = if self.source_intro(&opened).is_none() {
-                hint.reference
-                    .filter(|r| r.provider == Provider::Tmdb)
+                hint.reference.filter(|r| r.provider == Provider::Tmdb)
             } else {
                 None
             };
@@ -857,7 +856,7 @@ impl AnimeEngine {
         let from_calendar = calendar.is_some();
         self.state.details_loading = true;
         let client = self.metadata.client();
-        let deliver = deliver_metadata(&self.inbox);
+        let deliver = deliver_metadata_for(&self.inbox, self.current_task_session());
         erika_catalog::client::spawn(async move {
             let mut candidates = Candidates::default();
             let result = async {
@@ -1123,10 +1122,8 @@ impl AnimeEngine {
                         if !all_nodes.is_empty() {
                             self.catalog_written = true;
                         }
-                        let by_ref: HashMap<Option<ProviderRef>, MediaId> = stored
-                            .into_iter()
-                            .map(|n| (n.reference, n.id))
-                            .collect();
+                        let by_ref: HashMap<Option<ProviderRef>, MediaId> =
+                            stored.into_iter().map(|n| (n.reference, n.id)).collect();
                         let mut resolved_items = Vec::with_capacity(valid_items.len());
                         let mut source_updates = Vec::with_capacity(valid_items.len());
                         for item in valid_items {
@@ -1615,9 +1612,7 @@ impl AnimeEngine {
                     continue;
                 };
                 let current = sources.iter().find(|s| s.source == source);
-                if current != previous.as_ref()
-                    && !current.is_some_and(|s| s.media == *media)
-                {
+                if current != previous.as_ref() && !current.is_some_and(|s| s.media == *media) {
                     applied.push(false);
                     continue;
                 }
@@ -1636,7 +1631,10 @@ impl AnimeEngine {
             }
             if !any_changed {
                 let existing = text.map(str::to_string);
-                return Ok((existing.clone(), (existing.unwrap_or_default(), sources, applied)));
+                return Ok((
+                    existing.clone(),
+                    (existing.unwrap_or_default(), sources, applied),
+                ));
             }
             let sources = normalize_sources(sources);
             let serialized = serde_json::to_string(&sources)
@@ -2566,12 +2564,11 @@ mod candidate_tests {
             },
         )
         .unwrap();
-        let cour_s1 = e
-            .db
-            .catalog_by_ref(cour.seasons[0].reference.as_ref().unwrap())
-            .unwrap()[0]
-            .id
-            .clone();
+        let cour_s1 =
+            e.db.catalog_by_ref(cour.seasons[0].reference.as_ref().unwrap())
+                .unwrap()[0]
+                .id
+                .clone();
         let cour_links = e.db.catalog_links(&cour_s1).unwrap();
         assert_eq!(cour_links.len(), 1);
         assert!(
@@ -2601,7 +2598,11 @@ mod candidate_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            (film_link.reference.id.as_str(), film_link.relation, film_link.manual),
+            (
+                film_link.reference.id.as_str(),
+                film_link.relation,
+                film_link.manual
+            ),
             ("777002", Relation::Exact, false)
         );
     }
@@ -2633,7 +2634,11 @@ mod candidate_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            (ddp_link.reference.id.as_str(), ddp_link.relation, ddp_link.manual),
+            (
+                ddp_link.reference.id.as_str(),
+                ddp_link.relation,
+                ddp_link.manual
+            ),
             ("19318", Relation::Exact, true)
         );
         // Re-fetch Bangumi row ID after commit_mapping refreshed mapping_rows.

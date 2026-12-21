@@ -51,16 +51,18 @@ impl Request {
 
 impl LibraryEngine {
     fn request_match(&mut self, request: Request) {
-        let Some(session) = self.session.as_mut() else {
-            return;
+        let (id, generation) = {
+            let Some(session) = self.session.as_mut() else {
+                return;
+            };
+            session.generation += 1;
+            session.error.clear();
+            (session.id.clone(), session.generation)
         };
-        session.generation += 1;
-        session.error.clear();
-        let (id, generation, inbox, wake) = (
-            session.id.clone(),
-            session.generation,
+        let (inbox, wake, task_session) = (
             self.inbox.clone(),
             bern::wake::waker(),
+            self.current_task_session(),
         );
         let client = self.metadata.clone();
         let work = async move {
@@ -68,11 +70,14 @@ impl LibraryEngine {
             inbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(Done::Picker(Reply {
-                    session: id,
-                    generation,
-                    result,
-                }));
+                .push(Done::Picker(
+                    task_session,
+                    Reply {
+                        session: id,
+                        generation,
+                        result,
+                    },
+                ));
             if let Some(wake) = wake {
                 wake.wake();
             }

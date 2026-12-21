@@ -16,6 +16,7 @@ fn call(host: &Host, name: &str, params: Vec<Value>) -> Result<Value, CommandErr
         CallContext {
             entry: Entry::Cli,
             request_id: MediaId::new().0,
+            session_id: None,
         },
         Duration::from_secs(5),
     )

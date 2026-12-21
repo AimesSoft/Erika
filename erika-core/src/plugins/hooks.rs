@@ -224,7 +224,16 @@ impl ErikaEngine {
         }
         match purpose {
             Purpose::Suggest(tag) if tag == self.plugins.suggesting => self.take_suggestions(value),
-            Purpose::Resolve(tag) => self.resolver_answered(id, tag, value, error),
+            Purpose::Resolve(tag) => {
+                let sid = self
+                    .plugins
+                    .resolution
+                    .as_ref()
+                    .and_then(|r| r.session_id.clone());
+                self.with_session(sid.as_deref(), |engine| {
+                    engine.resolver_answered(id, tag, value, error);
+                });
+            }
             Purpose::Danmaku(tag) => self.chain_answered(id, tag),
             Purpose::DanmakuRender(tag) => self.danmaku_render_answered(id, tag, value, error),
             Purpose::ResourceSearch(tag) => self.resource_search_answered(id, tag, value, error),

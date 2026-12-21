@@ -494,88 +494,140 @@ pub mod anime {
         pub aired_count: i64,
         pub later_count: i64,
         pub week: Vec<BroadcastDay>,
+        #[per_session]
         pub selected_day: i64,
         /// False for one frame beat after switching weekdays on desktop so the
         /// accordion header opens before mounting the virtualized show list.
+        #[per_session]
         pub calendar_rows_ready: bool,
+        #[per_session]
         pub opened_from_schedule: bool,
         /// The open work's canonical UUID, empty when closed.
+        #[per_session]
         pub opened: String,
         /// The card identity that opened this details visit, for shared-element poster flights.
+        #[per_session]
         pub hero_id: String,
         /// Opaque lifetime of this details visit; changes even when reopening the same media.
+        #[per_session]
         pub view_generation: String,
+        #[per_session]
         pub show: Show,
         /// False on Beat 1 (`open()`) so the details overlay mounts only its
         /// solid canvas, poster hero flight, and title before Beat 2 (+16 ms)
         /// mounts the detail toolbar and backdrop wash.
+        #[per_session]
         pub detail_wash_ready: bool,
         /// False until Beat 3 (+32 ms) mounts metadata (kind, logo, rating,
         /// tags, summary, fetch status).
+        #[per_session]
         pub detail_body_ready: bool,
         /// False until Beat 4 (+48 ms) mounts the action bar, popovers,
         /// assistant button, sync status, and hover glow.
+        #[per_session]
         pub detail_actions_ready: bool,
         /// False until Beat 5 (+64 ms) mounts the episode strip shell.
+        #[per_session]
         pub detail_film_ready: bool,
+        #[per_session]
         pub details_loading: bool,
+        #[per_session]
         pub details_failed: bool,
+        #[per_session]
         #[content]
         pub details_error: String,
+        #[per_session]
         pub seasons: Vec<SeasonChoice>,
+        #[per_session]
         pub selected_season: String,
+        #[per_session]
         #[content]
         pub selected_season_title: String,
+        #[per_session]
         pub episodes: Vec<Episode>,
+        #[per_session]
         pub episode_list_open: bool,
+        #[per_session]
         pub episode_filter: EpisodeFilter,
+        #[per_session]
         pub episode_sort: EpisodeSort,
+        #[per_session]
         pub has_seasons: bool,
+        #[per_session]
         pub listed_episodes: Vec<Episode>,
+        #[per_session]
         pub has_listed_episodes: bool,
+        #[per_session]
         pub episode_jump_target: String,
+        #[per_session]
         pub episode_jump_seq: i64,
+        #[per_session]
         #[content]
         pub episode_jump_error: String,
         /// Stable scroll targets within the selected season, not episode numbers.
+        #[per_session]
         pub first_episode: String,
+        #[per_session]
         pub last_episode: String,
         /// The episode the main button plays, and what the button says.
+        #[per_session]
         pub next_episode: String,
+        #[per_session]
         pub next: NextAction,
+        #[per_session]
         pub back: BackTo,
+        #[per_session]
         pub comments: Vec<Review>,
+        #[per_session]
         pub comments_loading: bool,
+        #[per_session]
         pub has_comments: bool,
+        #[per_session]
         #[content]
         pub comments_source: String,
+        #[per_session]
         #[content]
         pub comments_error: String,
         /// The user's own score of the open show; whether there is an
         /// account to send it to, and Bangumi's, which takes all ten
         /// steps and the review.
+        #[per_session]
         pub my_score: Score,
+        #[per_session]
         pub can_rate: bool,
+        #[per_session]
         pub fine_scores: bool,
+        #[per_session]
         pub can_review: bool,
+        #[per_session]
         pub sync_targets: SyncTargets,
         /// Whether the open show's marks are being synced, and what the
         /// last sync left to say: a status kept because an account had
         /// one further along, or what failed.
+        #[per_session]
         pub syncing: bool,
+        #[per_session]
         #[content]
         pub sync_note: String,
         /// The dialogs of the score and of the review.
+        #[per_session]
         pub status_open: bool,
+        #[per_session]
         pub comments_open: bool,
+        #[per_session]
         pub rating_open: bool,
+        #[per_session]
         pub review_open: bool,
+        #[per_session]
         pub review_loading: bool,
+        #[per_session]
         pub review_saving: bool,
         /// The review the editor starts from: the one on Bangumi, or what
         /// the user last sent.
+        #[per_session]
         #[content]
         pub review_text: String,
+        #[per_session]
         #[content]
         pub review_error: String,
         /// Whether each episode of the film has its own button to mark it
@@ -585,19 +637,31 @@ pub mod anime {
         /// Pointer-following glow on detail covers and episode stills, enabled
         /// by the `erika.hover_glow` plugin rather than built in.
         pub hover_glow: bool,
+        #[per_session]
         pub can_map: bool,
+        #[per_session]
         pub mapping_open: bool,
+        #[per_session]
         pub mapping_targets: Vec<MappingTarget>,
+        #[per_session]
         pub mapping_target: String,
+        #[per_session]
         pub mapping_movie: bool,
+        #[per_session]
         pub mapping_episode: bool,
+        #[per_session]
         pub mapping_rows: Vec<MappingRow>,
+        #[per_session]
         #[content]
         pub mapping_error: String,
+        #[per_session]
         pub mapping_searching: bool,
+        #[per_session]
         pub mapping_has_results: bool,
+        #[per_session]
         pub mapping_results: Vec<MappingCandidate>,
         /// The detailed watch history sheet and its entries.
+        #[per_session]
         pub watch_history_open: bool,
         pub has_watch_history: bool,
         pub watch_history_count: i64,

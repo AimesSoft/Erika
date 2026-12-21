@@ -130,6 +130,7 @@ pub mod sync {
         pub path: String,
         pub configured: bool,
         /// The WebDAV form is open over the saved folder.
+        #[per_session]
         pub editing: bool,
         /// The sync passphrase is set on this device.
         pub has_passphrase: bool,
@@ -144,7 +145,9 @@ pub mod sync {
         pub last_sync: String,
         /// What an export would hold now.
         pub parts: Vec<SyncPart>,
+        #[per_session]
         pub notice: Option<SyncResult>,
+        #[per_session]
         pub notice_revision: i64,
     }
 

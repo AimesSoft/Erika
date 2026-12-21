@@ -1783,23 +1783,32 @@ pub mod erika {
         pub feature_preview_revision: i64,
         /// The preset the enabled modules are exactly, or `Custom`.
         pub preset: OnboardingPreset,
+        #[per_session]
         pub notice: Option<Notice>,
+        #[per_session]
         pub has_notice: bool,
+        #[per_session]
         pub notice_revision: i64,
         /// Target page requested when jumping into Settings from global search.
+        #[per_session]
         pub settings_page: SettingsPage,
+        #[per_session]
         pub settings_open_revision: i64,
         pub plugins: Vec<Plugin>,
+        #[per_session]
         pub plugin_category: PluginCategory,
+        #[per_session]
         pub plugin_tab: PluginTab,
         pub installed_count: i64,
         /// The market is being read, and why reading it failed.
         pub plugins_loading: bool,
         #[content]
         pub plugins_error: String,
+        #[per_session]
         pub plugin_panel: PluginPanel,
         pub plugin_settings: Vec<PluginSettingSection>,
         pub plugin_settings_saved: i64,
+        #[per_session]
         pub plugin_info: PluginInfo,
         /// A plugin turned the downloader on where Erika hides it.
         pub downloader_unlocked: bool,
@@ -1808,11 +1817,15 @@ pub mod erika {
         /// Enabled plugins wait for the system's JavaScript host to start.
         pub plugins_starting: bool,
         /// A plugin resolving a link asks which of its items to play.
+        #[per_session]
         pub link_choosing: bool,
+        #[per_session]
         #[content]
         pub link_choice_title: String,
+        #[per_session]
         pub link_choices: Vec<LinkChoice>,
         /// A plugin is resolving the link given.
+        #[per_session]
         pub link_resolving: bool,
         /// The rates the speed menu offers.
         pub speeds: Vec<SpeedOption>,
@@ -1824,6 +1837,7 @@ pub mod erika {
         /// A plugin registered resource search for the downloader's add-task modal.
         pub has_resource_search: bool,
         pub resource_search_sources: Vec<ResourceSearchSource>,
+        #[per_session]
         pub resource_search: ResourceSearchState,
         /// An inbound LAN peer assistant request waiting for user approval.
         pub peer_asking: Option<PeerAsking>,
@@ -1839,33 +1853,46 @@ pub mod erika {
         pub external_ai_available: bool,
         /// Whether something is playing. The player layer or the mini
         /// player shows it.
+        #[per_session]
         pub player: PlayerState,
+        #[per_session]
         pub matching: PlayerMatching,
         pub danmaku_settings: DanmakuSettings,
         pub danmaku_engines: Vec<DanmakuEngineOption>,
         pub has_danmaku_engines: bool,
         pub danmaku_engine: String,
+        #[per_session]
         pub playing: bool,
         /// Whether the player fills the window; otherwise it has shrunk into
         /// the mini player at the foot of the sidebar.
+        #[per_session]
         pub expanded: bool,
+        #[per_session]
         pub paused: bool,
         /// What plays: its title, the episode or "local file", and the
         /// picture the frame shows until the kernel draws the video.
+        #[per_session]
         #[content]
         pub title: String,
+        #[per_session]
         pub subtitle: PlayingNote,
+        #[per_session]
         pub still: MediaSource,
         /// liberika plays the media: the frame shows its video (the
         /// `video` player) over the still. Otherwise the player simulates
         /// time over the still, as for the library's sample episodes.
+        #[per_session]
         pub video: bool,
         /// How far it has played, from 0 to 1, and as seconds.
+        #[per_session]
         pub progress: f64,
+        #[per_session]
         pub elapsed: f64,
+        #[per_session]
         pub duration: f64,
         /// Remaining playback time in seconds (`(duration - elapsed).max(0.0)`),
         /// kept at top level alongside `elapsed` so 250 ms ticks do not dirty `player`.
+        #[per_session]
         pub remaining: f64,
         /// What played before, the latest first, at most three: the empty
         /// frame lists them under it (design 10.2).
@@ -1874,7 +1901,9 @@ pub mod erika {
         pub has_recents: bool,
         /// Whether 「打开链接…」 asks for a link, and whether the link given
         /// last was not one it can play.
+        #[per_session]
         pub link_prompt: bool,
+        #[per_session]
         pub link_invalid: bool,
         /// The keys that open a file, as this computer writes them: ⌘O on
         /// a Mac and Ctrl+O elsewhere by default, or those the user chose
@@ -1892,10 +1921,13 @@ pub mod erika {
         pub bangumi: BangumiAccount,
         /// Whether the accounts open from the foot of the sidebar, to
         /// choose which one to sign in to.
+        #[per_session]
         pub account_picker: bool,
         /// Whether 「关于 Erika」 and 「Erika 帮助」 are open over the main
         /// window, as the Mac's menu bar opens them.
+        #[per_session]
         pub about_dialog: bool,
+        #[per_session]
         pub help_dialog: bool,
         /// Every action's keyboard shortcut, and the one it has by
         /// default; whether any is not its default.
@@ -2115,7 +2147,13 @@ pub mod erika {
         /// Close resource search and start downloading the chosen magnet link immediately.
         fn add_searched_resource(&mut self, magnet: String) -> Result<(), CommandError>;
         /// Invoke a tool declared by an enabled plugin via `extend.agentTools`.
-        #[errors("unknown_plugin", "unknown_tool", "invalid_arguments", "plugin_tool_failed", "plugin_tool_timeout")]
+        #[errors(
+            "unknown_plugin",
+            "unknown_tool",
+            "invalid_arguments",
+            "plugin_tool_failed",
+            "plugin_tool_timeout"
+        )]
         fn call_plugin_tool(
             &mut self,
             plugin_id: String,
@@ -2400,7 +2438,10 @@ pub mod erika {
         /// `block_scroll`, `random_colors`, `allow_stacking` or `allow_scroll_overwrite`.
         #[errors("unknown_danmaku_option")]
         fn set_danmaku_switch(&mut self, key: String, value: bool) -> Result<(), CommandError>;
-        fn set_danmaku_shadow_style(&mut self, style: DanmakuShadowStyle) -> Result<(), CommandError>;
+        fn set_danmaku_shadow_style(
+            &mut self,
+            style: DanmakuShadowStyle,
+        ) -> Result<(), CommandError>;
         fn set_danmaku_limits(
             &mut self,
             max_quantity: i64,
@@ -2411,12 +2452,10 @@ pub mod erika {
         fn clear_danmaku_font(&mut self) -> Result<(), CommandError>;
         fn add_danmaku_block_word(&mut self, word: String) -> Result<(), CommandError>;
         fn remove_danmaku_block_word(&mut self, word: String) -> Result<(), CommandError>;
-        fn set_danmaku_track_enabled(&mut self, id: i64, enabled: bool) -> Result<(), CommandError>;
-        fn shift_danmaku_track_offset(
-            &mut self,
-            id: i64,
-            seconds: f64,
-        ) -> Result<(), CommandError>;
+        fn set_danmaku_track_enabled(&mut self, id: i64, enabled: bool)
+        -> Result<(), CommandError>;
+        fn shift_danmaku_track_offset(&mut self, id: i64, seconds: f64)
+        -> Result<(), CommandError>;
         fn remove_danmaku_track(&mut self, id: i64) -> Result<(), CommandError>;
         /// Show the comments of a Bilibili xml or Dandanplay json file over
         /// what plays.
@@ -2627,7 +2666,13 @@ pub mod erika {
 
     #[queries]
     pub trait Queries {
-        fn chat_history(&self, text: String, recent: bool, revision: i64, answer: Answer<ChatHistory>);
+        fn chat_history(
+            &self,
+            text: String,
+            recent: bool,
+            revision: i64,
+            answer: Answer<ChatHistory>,
+        );
         #[reads(features)]
         fn search_actions(&self, text: String, answer: Answer<SearchActions>);
         #[reads(features)]

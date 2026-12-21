@@ -528,6 +528,7 @@ fn call(host: &Host, command: &str, params: Vec<Param>) -> Result<String, String
     let context = CallContext {
         entry: Entry::Web,
         request_id: "remote-access".into(),
+        session_id: None,
     };
     let invocation = Invocation {
         command: index,

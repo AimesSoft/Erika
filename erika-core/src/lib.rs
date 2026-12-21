@@ -30,6 +30,7 @@ mod queue;
 #[cfg(feature = "bern-module-remote")]
 mod remote_control;
 mod search;
+mod session_scope;
 mod state_sync;
 #[cfg(feature = "bern-module-sync")]
 mod sync_restore;
@@ -129,6 +130,10 @@ pub struct ErikaEngine {
     preloaded_danmaku: Option<player::PreloadedDanmaku>,
     preload_revision: u64,
     notice_at: Option<web_time::Instant>,
+    pub(crate) remote_sessions: std::collections::BTreeMap<String, session_scope::RemoteSession>,
+    pub(crate) dirty_sessions: std::collections::BTreeSet<String>,
+    pub(crate) extra_dirty_fields: Vec<usize>,
+    pub(crate) active_remote: Option<String>,
 }
 
 /// Run `work` on another thread; what it returns waits in `inbox`, and the
@@ -320,6 +325,10 @@ impl Default for ErikaEngine {
             preloaded_danmaku: None,
             preload_revision: 0,
             notice_at: None,
+            remote_sessions: std::collections::BTreeMap::new(),
+            dirty_sessions: std::collections::BTreeSet::new(),
+            extra_dirty_fields: Vec::new(),
+            active_remote: None,
             progress_strip_filled: None,
             feedback_remaining: 0.0,
             saved_modules: None,
@@ -483,7 +492,1618 @@ impl ErikaEngine {
     }
 }
 
+mod commands_inner {
+    use super::*;
+    pub(super) trait ErikaCommandsInner {
+        fn chat_save(
+            &mut self,
+            provider: erika::ChatProvider,
+            endpoint: String,
+            model: String,
+            cli_command: String,
+            key: String,
+        ) -> Result<(), CommandError>;
+        fn chat_test(
+            &mut self,
+            provider: erika::ChatProvider,
+            endpoint: String,
+            model: String,
+            cli_command: String,
+            key: String,
+        ) -> Result<(), CommandError>;
+        fn chat_clear_key(&mut self) -> Result<(), CommandError>;
+        fn chat_ask(&mut self, prompt: String, context: String) -> Result<(), CommandError>;
+        fn chat_cancel(&mut self) -> Result<(), CommandError>;
+        fn chat_approve(&mut self, allow: bool) -> Result<(), CommandError>;
+        fn chat_open_thread(&mut self, id: String) -> Result<(), CommandError>;
+        fn chat_rename_thread(&mut self, id: String, title: String) -> Result<(), CommandError>;
+        fn chat_delete_thread(&mut self, id: String) -> Result<(), CommandError>;
+        fn chat_new_chat(&mut self) -> Result<(), CommandError>;
+        fn chat_set_reasoning_open(&mut self, id: i64, expanded: bool) -> Result<(), CommandError>;
+        fn open_onboarding(&mut self) -> Result<(), CommandError>;
+        fn onboarding_next(&mut self) -> Result<(), CommandError>;
+        fn onboarding_back(&mut self) -> Result<(), CommandError>;
+        fn onboarding_skip(&mut self) -> Result<(), CommandError>;
+        fn onboarding_preset(&mut self, preset: OnboardingPreset) -> Result<(), CommandError>;
+        fn onboarding_toggle(&mut self, id: String) -> Result<(), CommandError>;
+        fn set_startup(&mut self, value: StartupPage) -> Result<(), CommandError>;
+        fn set_playback_end(&mut self, value: PlaybackEnd) -> Result<(), CommandError>;
+        fn set_player_back(&mut self, value: PlayerBackAction) -> Result<(), CommandError>;
+        fn set_language(&mut self, value: InterfaceLanguage) -> Result<(), CommandError>;
+        fn set_update_channel(&mut self, value: UpdateChannel) -> Result<(), CommandError>;
+        fn set_speed(&mut self, value: PlaybackSpeed) -> Result<(), CommandError>;
+        fn set_rate(&mut self, rate: f64) -> Result<(), CommandError>;
+        fn set_dial_rate(&mut self, rate: f64) -> Result<(), CommandError>;
+        fn step_dial_rate(&mut self, delta: f64) -> Result<(), CommandError>;
+        fn step_speed(&mut self, delta: i64) -> Result<(), CommandError>;
+        fn reset_speed(&mut self) -> Result<(), CommandError>;
+        fn set_danmaku_area(&mut self, value: DanmakuArea) -> Result<(), CommandError>;
+        fn set_danmaku_engine(&mut self, id: String) -> Result<(), CommandError>;
+        fn set_hdr_output(&mut self, mode: HdrOutputMode) -> Result<(), CommandError>;
+        fn set_decode_backend(&mut self, backend: DecodeBackend) -> Result<(), CommandError>;
+        fn set_renderer_backend(&mut self, backend: RendererBackend) -> Result<(), CommandError>;
+        fn set_gpu_adapter(&mut self, adapter_id: String) -> Result<(), CommandError>;
+        fn set_http_proxy(&mut self, proxy: String) -> Result<(), CommandError>;
+        fn set_http_buffers(
+            &mut self,
+            read_ahead_mb: i64,
+            back_buffer_mb: i64,
+        ) -> Result<(), CommandError>;
+        fn set_preference(&mut self, key: String, value: bool) -> Result<(), CommandError>;
+        fn set_module(&mut self, id: String, enabled: bool) -> Result<(), CommandError>;
+        fn apply_preset(&mut self, preset: FeaturePreset) -> Result<(), CommandError>;
+        fn set_plugin_category(&mut self, category: PluginCategory) -> Result<(), CommandError>;
+        fn set_plugin_tab(&mut self, tab: PluginTab) -> Result<(), CommandError>;
+        fn install_plugin(&mut self, id: String) -> Result<(), CommandError>;
+        fn import_plugin(&mut self, source: MediaSource) -> Result<(), CommandError>;
+        fn uninstall_plugin(&mut self, id: String) -> Result<(), CommandError>;
+        fn set_plugin_enabled(&mut self, id: String, enabled: bool) -> Result<(), CommandError>;
+        fn refresh_plugins(&mut self) -> Result<(), CommandError>;
+        fn open_plugin_info(&mut self, id: String) -> Result<(), CommandError>;
+        fn close_plugin_info(&mut self) -> Result<(), CommandError>;
+        fn plugin_setting_toggle(
+            &mut self,
+            plugin_id: String,
+            entry: String,
+            checked: bool,
+        ) -> Result<(), CommandError>;
+        fn plugin_setting_select(
+            &mut self,
+            plugin_id: String,
+            entry: String,
+            value: String,
+        ) -> Result<(), CommandError>;
+        fn plugin_setting_text(
+            &mut self,
+            plugin_id: String,
+            entry: String,
+            value: String,
+        ) -> Result<(), CommandError>;
+        fn plugin_setting_action(
+            &mut self,
+            plugin_id: String,
+            entry: String,
+        ) -> Result<(), CommandError>;
+        fn set_plugin_menu_switch(
+            &mut self,
+            plugin: String,
+            entry: String,
+            value: bool,
+        ) -> Result<(), CommandError>;
+        fn set_plugin_menu_color(
+            &mut self,
+            plugin: String,
+            entry: String,
+            color: PluginColor,
+        ) -> Result<(), CommandError>;
+        fn dismiss_plugin_message(&mut self) -> Result<(), CommandError>;
+        fn open_resource_search(&mut self) -> Result<(), CommandError>;
+        fn close_resource_search(&mut self) -> Result<(), CommandError>;
+        fn set_resource_search_source(&mut self, source: String) -> Result<(), CommandError>;
+        fn search_resources(&mut self, query: String, source: String) -> Result<(), CommandError>;
+        fn preview_searched_resource(&mut self, magnet: String) -> Result<(), CommandError>;
+        fn add_searched_resource(&mut self, magnet: String) -> Result<(), CommandError>;
+        fn call_plugin_tool(
+            &mut self,
+            plugin_id: String,
+            tool: String,
+            args_json: String,
+        ) -> Result<String, CommandError>;
+        fn peer_set_enabled(&mut self, enabled: bool) -> Result<String, CommandError>;
+        fn peer_status(&mut self) -> Result<String, CommandError>;
+        fn peer_configure_server(
+            &mut self,
+            enabled: bool,
+            port: i64,
+            device_name: String,
+            auth_token: String,
+            auth_mode: String,
+            discoverable: bool,
+        ) -> Result<String, CommandError>;
+        fn peer_reveal_token(&mut self) -> Result<String, CommandError>;
+        fn peer_regenerate_token(&mut self) -> Result<String, CommandError>;
+        fn peer_upsert(
+            &mut self,
+            id: String,
+            name: String,
+            base_url: String,
+            token: String,
+            enabled: bool,
+            allow_delegate: bool,
+            allow_cli: bool,
+        ) -> Result<String, CommandError>;
+        fn peer_remove(&mut self, id: String) -> Result<String, CommandError>;
+        fn peer_discover(&mut self, timeout_ms: i64) -> Result<String, CommandError>;
+        fn peer_probe(&mut self, id: String) -> Result<String, CommandError>;
+        fn peer_decide_inbound(&mut self, allow: bool) -> Result<(), CommandError>;
+        fn lan_peer_set_enabled(&mut self, enabled: bool) -> Result<(), CommandError>;
+        fn lan_peer_set_discoverable(&mut self, discoverable: bool) -> Result<(), CommandError>;
+        fn lan_peer_set_auth_mode(&mut self, mode: LanPeerAuthMode) -> Result<(), CommandError>;
+        fn lan_peer_set_device_name(&mut self, name: String) -> Result<(), CommandError>;
+        fn lan_peer_set_port(&mut self, port: String) -> Result<(), CommandError>;
+        fn lan_peer_set_custom_token(&mut self, token: String) -> Result<(), CommandError>;
+        fn lan_peer_copy_url(&mut self, url: String) -> Result<(), CommandError>;
+        fn lan_peer_copy_token(&mut self) -> Result<(), CommandError>;
+        fn lan_peer_regenerate_token(&mut self) -> Result<(), CommandError>;
+        fn lan_peer_scan(&mut self) -> Result<(), CommandError>;
+        fn lan_peer_upsert(
+            &mut self,
+            name: String,
+            base_url: String,
+            token: String,
+            permissions: LanPeerPermissions,
+        ) -> Result<(), CommandError>;
+        fn lan_peer_probe(&mut self, id: String) -> Result<(), CommandError>;
+        fn lan_peer_remove(&mut self, id: String) -> Result<(), CommandError>;
+        fn plugins_tick(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-downloads")]
+        fn download_read(&mut self, name: String) -> Result<(), CommandError>;
+        fn show_notice(&mut self, notice: Notice) -> Result<(), CommandError>;
+        fn open_file(&mut self, source: MediaSource) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-library")]
+        fn open_library_file(
+            &mut self,
+            source: MediaSource,
+            title: String,
+        ) -> Result<(), CommandError>;
+        fn browser_file(
+            &mut self,
+            client: String,
+            url: String,
+            name: String,
+        ) -> Result<(), CommandError>;
+        fn browser_exchange(
+            &mut self,
+            client: String,
+            packet: String,
+        ) -> Result<String, CommandError>;
+        fn open_folder(&mut self, source: MediaSource) -> Result<(), CommandError>;
+        fn show_link_prompt(&mut self, visible: bool) -> Result<(), CommandError>;
+        fn show_about(&mut self, open: bool) -> Result<(), CommandError>;
+        fn show_help(&mut self, open: bool) -> Result<(), CommandError>;
+        fn open_link(&mut self, link: String) -> Result<(), CommandError>;
+        fn choose_link(&mut self, id: String) -> Result<(), CommandError>;
+        fn cancel_link(&mut self) -> Result<(), CommandError>;
+        fn play_recent(&mut self, name: String) -> Result<(), CommandError>;
+        fn continue_last(&mut self) -> Result<(), CommandError>;
+        fn return_to_frame(&mut self) -> Result<(), CommandError>;
+        fn play_media(
+            &mut self,
+            media: String,
+            source: MediaSource,
+            position: f64,
+            from_stage: bool,
+        ) -> Result<(), CommandError>;
+        fn play_history(
+            &mut self,
+            source: MediaSource,
+            title: String,
+            position: f64,
+        ) -> Result<(), CommandError>;
+        fn history_removed(&mut self) -> Result<(), CommandError>;
+        fn play(
+            &mut self,
+            title: String,
+            episode: i64,
+            still: MediaSource,
+            progress: f64,
+            source: MediaSource,
+            from_stage: bool,
+        ) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-downloads")]
+        fn play_download(
+            &mut self,
+            title: String,
+            source: MediaSource,
+            downloading: bool,
+        ) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-downloads")]
+        fn download_finished(&mut self, folder: MediaSource) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-library")]
+        fn open_library_show(&mut self, id: String, home: bool) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-library")]
+        fn prefetch_library_show(&mut self, id: String) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-anime")]
+        fn anime_catalog_changed(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-library")]
+        fn library_files_changed(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-sync")]
+        fn sync_restored(
+            &mut self,
+            settings: bool,
+            accounts: bool,
+            library: bool,
+            history: bool,
+            sources: Vec<i64>,
+        ) -> Result<(), CommandError>;
+        fn minimize(&mut self) -> Result<(), CommandError>;
+        fn expand(&mut self) -> Result<(), CommandError>;
+        fn arrive(&mut self) -> Result<(), CommandError>;
+        fn close_player(&mut self) -> Result<(), CommandError>;
+        fn toggle_pause(&mut self) -> Result<(), CommandError>;
+        fn toggle_mute(&mut self) -> Result<(), CommandError>;
+        fn set_muted(&mut self, muted: bool) -> Result<(), CommandError>;
+        fn set_debug_hud(&mut self, enabled: bool) -> Result<(), CommandError>;
+        fn toggle_debug_hud(&mut self) -> Result<(), CommandError>;
+        fn player_tick(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-remote")]
+        fn remote_control(&mut self, action: String, args: String) -> Result<String, CommandError>;
+        fn seek(&mut self, progress: f64) -> Result<(), CommandError>;
+        fn skip(&mut self, seconds: f64) -> Result<(), CommandError>;
+        fn seek_chapter(&mut self, id: i64) -> Result<(), CommandError>;
+        fn skip_segment(&mut self) -> Result<(), CommandError>;
+        fn select_episode(&mut self, episode: i64) -> Result<(), CommandError>;
+        fn change_episode(&mut self, delta: i64) -> Result<(), CommandError>;
+        fn player_panel(&mut self, visible: bool) -> Result<(), CommandError>;
+        fn player_tab(&mut self, tab: PlayerTab) -> Result<(), CommandError>;
+        fn select_subtitle_track(&mut self, id: i64) -> Result<(), CommandError>;
+        fn select_audio_track(&mut self, id: i64) -> Result<(), CommandError>;
+        fn set_enhancement(&mut self, value: String) -> Result<(), CommandError>;
+        fn set_filter(&mut self, value: String) -> Result<(), CommandError>;
+        fn open_picture_plugins(&mut self) -> Result<(), CommandError>;
+        fn set_subtitle_supersampling(&mut self, enabled: bool) -> Result<(), CommandError>;
+        fn set_player_number(&mut self, key: String, value: f64) -> Result<(), CommandError>;
+        fn preview_player_volume(&mut self, value: f64) -> Result<(), CommandError>;
+        fn set_skip_intro(&mut self, value: bool) -> Result<(), CommandError>;
+        fn screenshot(&mut self) -> Result<(), CommandError>;
+        fn set_gif_duration(&mut self, seconds: i64) -> Result<(), CommandError>;
+        fn set_gif_quality(&mut self, quality: GifQuality) -> Result<(), CommandError>;
+        fn export_gif(&mut self) -> Result<(), CommandError>;
+        fn export_diagnostics(&mut self) -> Result<(), CommandError>;
+        fn show_matching(&mut self, open: bool) -> Result<(), CommandError>;
+        fn set_matching_target(&mut self, target: MatchingTarget) -> Result<(), CommandError>;
+        fn search_matching(&mut self, query: String) -> Result<(), CommandError>;
+        fn choose_match_show(&mut self, id: String) -> Result<(), CommandError>;
+        fn choose_match_season(&mut self, id: String) -> Result<(), CommandError>;
+        fn back_to_match_results(&mut self) -> Result<(), CommandError>;
+        fn confirm_match_episode(&mut self, id: String) -> Result<(), CommandError>;
+        fn block_media_match(&mut self) -> Result<(), CommandError>;
+        fn skip_danmaku_preload(&mut self) -> Result<(), CommandError>;
+        fn cancel_danmaku_preload(&mut self) -> Result<(), CommandError>;
+        fn send_danmaku(&mut self, text: String) -> Result<(), CommandError>;
+        fn set_danmaku_number(&mut self, key: String, value: f64) -> Result<(), CommandError>;
+        fn set_danmaku_switch(&mut self, key: String, value: bool) -> Result<(), CommandError>;
+        fn set_danmaku_shadow_style(
+            &mut self,
+            style: DanmakuShadowStyle,
+        ) -> Result<(), CommandError>;
+        fn set_danmaku_limits(
+            &mut self,
+            max_quantity: i64,
+            max_lines_per_mode: i64,
+        ) -> Result<(), CommandError>;
+        fn set_danmaku_font(&mut self, family: String) -> Result<(), CommandError>;
+        fn attach_danmaku_font(&mut self, source: MediaSource) -> Result<(), CommandError>;
+        fn clear_danmaku_font(&mut self) -> Result<(), CommandError>;
+        fn add_danmaku_block_word(&mut self, word: String) -> Result<(), CommandError>;
+        fn remove_danmaku_block_word(&mut self, word: String) -> Result<(), CommandError>;
+        fn set_danmaku_track_enabled(&mut self, id: i64, enabled: bool)
+        -> Result<(), CommandError>;
+        fn shift_danmaku_track_offset(&mut self, id: i64, seconds: f64)
+        -> Result<(), CommandError>;
+        fn remove_danmaku_track(&mut self, id: i64) -> Result<(), CommandError>;
+        fn mount_danmaku(&mut self, source: MediaSource) -> Result<(), CommandError>;
+        fn set_danmaku_offset(&mut self, seconds: f64) -> Result<(), CommandError>;
+        fn shift_danmaku_offset(&mut self, seconds: f64) -> Result<(), CommandError>;
+        fn set_danmaku_color(&mut self, rgb: i64) -> Result<(), CommandError>;
+        fn set_danmaku_color_hex(&mut self, hex: String) -> Result<(), CommandError>;
+        fn attach_subtitle(&mut self, source: MediaSource) -> Result<(), CommandError>;
+        fn set_subtitle_delay(&mut self, seconds: f64) -> Result<(), CommandError>;
+        fn shift_subtitle_delay(&mut self, seconds: f64) -> Result<(), CommandError>;
+        fn remove_subtitle_track(&mut self, id: i64) -> Result<(), CommandError>;
+        fn set_subtitle_color(&mut self, color: SubtitleColor) -> Result<(), CommandError>;
+        fn set_subtitle_alignment(
+            &mut self,
+            alignment: SubtitleAlignment,
+        ) -> Result<(), CommandError>;
+        fn set_subtitle_style_number(
+            &mut self,
+            key: String,
+            value: f64,
+        ) -> Result<(), CommandError>;
+        fn set_subtitle_style_switch(
+            &mut self,
+            key: String,
+            value: bool,
+        ) -> Result<(), CommandError>;
+        fn set_subtitle_font(&mut self, family: String) -> Result<(), CommandError>;
+        fn attach_subtitle_font(&mut self, source: MediaSource) -> Result<(), CommandError>;
+        fn clear_subtitle_font(&mut self) -> Result<(), CommandError>;
+        fn set_accent(&mut self, accent: Accent) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn sign_in(&mut self, user: String, password: String) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn sign_out(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn show_account_picker(&mut self, open: bool) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn open_account_login(&mut self, settings_window: bool) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn close_account_login(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn cancel_account_login(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn submit_account_login(
+            &mut self,
+            bangumi: bool,
+            user: String,
+            password: String,
+            captcha: String,
+        ) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn open_bangumi_login(&mut self, settings_window: bool) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn refresh_bangumi_captcha(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn close_bangumi_login(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn bangumi_sign_in(
+            &mut self,
+            email: String,
+            password: String,
+            captcha: String,
+        ) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn bangumi_sign_out(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn check_bangumi_session(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn dismiss_bangumi_expired(&mut self) -> Result<(), CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn bangumi_update_collection(
+            &mut self,
+            subject_id: i64,
+            status: Option<String>,
+            score: Option<i64>,
+            comment: Option<String>,
+            tags: Option<String>,
+            private: Option<bool>,
+        ) -> Result<erika::BangumiCollectionResult, CommandError>;
+        #[cfg(feature = "bern-module-account")]
+        fn bangumi_mark_episodes(
+            &mut self,
+            subject_id: i64,
+            episode_ids: Vec<i64>,
+            watched: bool,
+        ) -> Result<erika::BangumiCollectionResult, CommandError>;
+        fn set_appearance(&mut self, appearance: Appearance) -> Result<(), CommandError>;
+        fn set_app_icon(&mut self, icon: AppIcon) -> Result<(), CommandError>;
+        fn expire_notice(&mut self) -> Result<(), CommandError>;
+        fn open_settings_page(&mut self, page: SettingsPage) -> Result<(), CommandError>;
+        fn visit_settings_page(&mut self, page: SettingsPage) -> Result<(), CommandError>;
+        fn open_url(&mut self, url: String) -> Result<(), CommandError>;
+        fn copy_external_ai_prompt(&mut self) -> Result<(), CommandError>;
+        fn set_shortcut(&mut self, action: KeyAction, keys: String) -> Result<(), CommandError>;
+        fn reset_shortcut(&mut self, action: KeyAction) -> Result<(), CommandError>;
+        fn reset_shortcuts(&mut self) -> Result<(), CommandError>;
+    }
+}
+
 impl erika::Commands for ErikaEngine {
+    fn chat_save(
+        &mut self,
+        provider: erika::ChatProvider,
+        endpoint: String,
+        model: String,
+        cli_command: String,
+        key: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::chat_save(
+                this,
+                provider,
+                endpoint,
+                model,
+                cli_command,
+                key,
+            )
+        })
+    }
+    fn chat_test(
+        &mut self,
+        provider: erika::ChatProvider,
+        endpoint: String,
+        model: String,
+        cli_command: String,
+        key: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::chat_test(
+                this,
+                provider,
+                endpoint,
+                model,
+                cli_command,
+                key,
+            )
+        })
+    }
+    fn chat_clear_key(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::chat_clear_key(this))
+    }
+    fn chat_ask(&mut self, prompt: String, context: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::chat_ask(this, prompt, context)
+        })
+    }
+    fn chat_cancel(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::chat_cancel(this))
+    }
+    fn chat_approve(&mut self, allow: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::chat_approve(this, allow)
+        })
+    }
+    fn chat_open_thread(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::chat_open_thread(this, id)
+        })
+    }
+    fn chat_rename_thread(&mut self, id: String, title: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::chat_rename_thread(this, id, title)
+        })
+    }
+    fn chat_delete_thread(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::chat_delete_thread(this, id)
+        })
+    }
+    fn chat_new_chat(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::chat_new_chat(this))
+    }
+    fn chat_set_reasoning_open(&mut self, id: i64, expanded: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::chat_set_reasoning_open(this, id, expanded)
+        })
+    }
+    fn open_onboarding(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::open_onboarding(this))
+    }
+    fn onboarding_next(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::onboarding_next(this))
+    }
+    fn onboarding_back(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::onboarding_back(this))
+    }
+    fn onboarding_skip(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::onboarding_skip(this))
+    }
+    fn onboarding_preset(&mut self, preset: OnboardingPreset) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::onboarding_preset(this, preset)
+        })
+    }
+    fn onboarding_toggle(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::onboarding_toggle(this, id)
+        })
+    }
+    fn set_startup(&mut self, value: StartupPage) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_startup(this, value)
+        })
+    }
+    fn set_playback_end(&mut self, value: PlaybackEnd) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_playback_end(this, value)
+        })
+    }
+    fn set_player_back(&mut self, value: PlayerBackAction) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_player_back(this, value)
+        })
+    }
+    fn set_language(&mut self, value: InterfaceLanguage) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_language(this, value)
+        })
+    }
+    fn set_update_channel(&mut self, value: UpdateChannel) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_update_channel(this, value)
+        })
+    }
+    fn set_speed(&mut self, value: PlaybackSpeed) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::set_speed(this, value))
+    }
+    fn set_rate(&mut self, rate: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::set_rate(this, rate))
+    }
+    fn set_dial_rate(&mut self, rate: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_dial_rate(this, rate)
+        })
+    }
+    fn step_dial_rate(&mut self, delta: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::step_dial_rate(this, delta)
+        })
+    }
+    fn step_speed(&mut self, delta: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::step_speed(this, delta)
+        })
+    }
+    fn reset_speed(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::reset_speed(this))
+    }
+    fn set_danmaku_area(&mut self, value: DanmakuArea) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_area(this, value)
+        })
+    }
+    fn set_danmaku_engine(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_engine(this, id)
+        })
+    }
+    fn set_hdr_output(&mut self, mode: HdrOutputMode) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_hdr_output(this, mode)
+        })
+    }
+    fn set_decode_backend(&mut self, backend: DecodeBackend) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_decode_backend(this, backend)
+        })
+    }
+    fn set_renderer_backend(&mut self, backend: RendererBackend) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_renderer_backend(this, backend)
+        })
+    }
+    fn set_gpu_adapter(&mut self, adapter_id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_gpu_adapter(this, adapter_id)
+        })
+    }
+    fn set_http_proxy(&mut self, proxy: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_http_proxy(this, proxy)
+        })
+    }
+    fn set_http_buffers(
+        &mut self,
+        read_ahead_mb: i64,
+        back_buffer_mb: i64,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_http_buffers(
+                this,
+                read_ahead_mb,
+                back_buffer_mb,
+            )
+        })
+    }
+    fn set_preference(&mut self, key: String, value: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_preference(this, key, value)
+        })
+    }
+    fn set_module(&mut self, id: String, enabled: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_module(this, id, enabled)
+        })
+    }
+    fn apply_preset(&mut self, preset: FeaturePreset) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::apply_preset(this, preset)
+        })
+    }
+    fn set_plugin_category(&mut self, category: PluginCategory) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_plugin_category(this, category)
+        })
+    }
+    fn set_plugin_tab(&mut self, tab: PluginTab) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_plugin_tab(this, tab)
+        })
+    }
+    fn install_plugin(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::install_plugin(this, id)
+        })
+    }
+    fn import_plugin(&mut self, source: MediaSource) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::import_plugin(this, source)
+        })
+    }
+    fn uninstall_plugin(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::uninstall_plugin(this, id)
+        })
+    }
+    fn set_plugin_enabled(&mut self, id: String, enabled: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_plugin_enabled(this, id, enabled)
+        })
+    }
+    fn refresh_plugins(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::refresh_plugins(this))
+    }
+    fn open_plugin_info(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::open_plugin_info(this, id)
+        })
+    }
+    fn close_plugin_info(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::close_plugin_info(this)
+        })
+    }
+    fn plugin_setting_toggle(
+        &mut self,
+        plugin_id: String,
+        entry: String,
+        checked: bool,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::plugin_setting_toggle(
+                this, plugin_id, entry, checked,
+            )
+        })
+    }
+    fn plugin_setting_select(
+        &mut self,
+        plugin_id: String,
+        entry: String,
+        value: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::plugin_setting_select(this, plugin_id, entry, value)
+        })
+    }
+    fn plugin_setting_text(
+        &mut self,
+        plugin_id: String,
+        entry: String,
+        value: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::plugin_setting_text(this, plugin_id, entry, value)
+        })
+    }
+    fn plugin_setting_action(
+        &mut self,
+        plugin_id: String,
+        entry: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::plugin_setting_action(this, plugin_id, entry)
+        })
+    }
+    fn set_plugin_menu_switch(
+        &mut self,
+        plugin: String,
+        entry: String,
+        value: bool,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_plugin_menu_switch(this, plugin, entry, value)
+        })
+    }
+    fn set_plugin_menu_color(
+        &mut self,
+        plugin: String,
+        entry: String,
+        color: PluginColor,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_plugin_menu_color(this, plugin, entry, color)
+        })
+    }
+    fn dismiss_plugin_message(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::dismiss_plugin_message(this)
+        })
+    }
+    fn open_resource_search(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::open_resource_search(this)
+        })
+    }
+    fn close_resource_search(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::close_resource_search(this)
+        })
+    }
+    fn set_resource_search_source(&mut self, source: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_resource_search_source(this, source)
+        })
+    }
+    fn search_resources(&mut self, query: String, source: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::search_resources(this, query, source)
+        })
+    }
+    fn preview_searched_resource(&mut self, magnet: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::preview_searched_resource(this, magnet)
+        })
+    }
+    fn add_searched_resource(&mut self, magnet: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::add_searched_resource(this, magnet)
+        })
+    }
+    fn call_plugin_tool(
+        &mut self,
+        plugin_id: String,
+        tool: String,
+        args_json: String,
+    ) -> Result<String, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::call_plugin_tool(this, plugin_id, tool, args_json)
+        })
+    }
+    fn peer_set_enabled(&mut self, enabled: bool) -> Result<String, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::peer_set_enabled(this, enabled)
+        })
+    }
+    fn peer_status(&mut self) -> Result<String, CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::peer_status(this))
+    }
+    fn peer_configure_server(
+        &mut self,
+        enabled: bool,
+        port: i64,
+        device_name: String,
+        auth_token: String,
+        auth_mode: String,
+        discoverable: bool,
+    ) -> Result<String, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::peer_configure_server(
+                this,
+                enabled,
+                port,
+                device_name,
+                auth_token,
+                auth_mode,
+                discoverable,
+            )
+        })
+    }
+    fn peer_reveal_token(&mut self) -> Result<String, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::peer_reveal_token(this)
+        })
+    }
+    fn peer_regenerate_token(&mut self) -> Result<String, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::peer_regenerate_token(this)
+        })
+    }
+    fn peer_upsert(
+        &mut self,
+        id: String,
+        name: String,
+        base_url: String,
+        token: String,
+        enabled: bool,
+        allow_delegate: bool,
+        allow_cli: bool,
+    ) -> Result<String, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::peer_upsert(
+                this,
+                id,
+                name,
+                base_url,
+                token,
+                enabled,
+                allow_delegate,
+                allow_cli,
+            )
+        })
+    }
+    fn peer_remove(&mut self, id: String) -> Result<String, CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::peer_remove(this, id))
+    }
+    fn peer_discover(&mut self, timeout_ms: i64) -> Result<String, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::peer_discover(this, timeout_ms)
+        })
+    }
+    fn peer_probe(&mut self, id: String) -> Result<String, CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::peer_probe(this, id))
+    }
+    fn peer_decide_inbound(&mut self, allow: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::peer_decide_inbound(this, allow)
+        })
+    }
+    fn lan_peer_set_enabled(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_set_enabled(this, enabled)
+        })
+    }
+    fn lan_peer_set_discoverable(&mut self, discoverable: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_set_discoverable(this, discoverable)
+        })
+    }
+    fn lan_peer_set_auth_mode(&mut self, mode: LanPeerAuthMode) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_set_auth_mode(this, mode)
+        })
+    }
+    fn lan_peer_set_device_name(&mut self, name: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_set_device_name(this, name)
+        })
+    }
+    fn lan_peer_set_port(&mut self, port: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_set_port(this, port)
+        })
+    }
+    fn lan_peer_set_custom_token(&mut self, token: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_set_custom_token(this, token)
+        })
+    }
+    fn lan_peer_copy_url(&mut self, url: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_copy_url(this, url)
+        })
+    }
+    fn lan_peer_copy_token(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_copy_token(this)
+        })
+    }
+    fn lan_peer_regenerate_token(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_regenerate_token(this)
+        })
+    }
+    fn lan_peer_scan(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::lan_peer_scan(this))
+    }
+    fn lan_peer_upsert(
+        &mut self,
+        name: String,
+        base_url: String,
+        token: String,
+        permissions: LanPeerPermissions,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_upsert(
+                this,
+                name,
+                base_url,
+                token,
+                permissions,
+            )
+        })
+    }
+    fn lan_peer_probe(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_probe(this, id)
+        })
+    }
+    fn lan_peer_remove(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::lan_peer_remove(this, id)
+        })
+    }
+    fn plugins_tick(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::plugins_tick(this))
+    }
+    #[cfg(feature = "bern-module-downloads")]
+    fn download_read(&mut self, name: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::download_read(this, name)
+        })
+    }
+    fn show_notice(&mut self, notice: Notice) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::show_notice(this, notice)
+        })
+    }
+    fn open_file(&mut self, source: MediaSource) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::open_file(this, source)
+        })
+    }
+    #[cfg(feature = "bern-module-library")]
+    fn open_library_file(
+        &mut self,
+        source: MediaSource,
+        title: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::open_library_file(this, source, title)
+        })
+    }
+    fn browser_file(
+        &mut self,
+        client: String,
+        url: String,
+        name: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::browser_file(this, client, url, name)
+        })
+    }
+    fn browser_exchange(&mut self, client: String, packet: String) -> Result<String, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::browser_exchange(this, client, packet)
+        })
+    }
+    fn open_folder(&mut self, source: MediaSource) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::open_folder(this, source)
+        })
+    }
+    fn show_link_prompt(&mut self, visible: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::show_link_prompt(this, visible)
+        })
+    }
+    fn show_about(&mut self, open: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::show_about(this, open))
+    }
+    fn show_help(&mut self, open: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::show_help(this, open))
+    }
+    fn open_link(&mut self, link: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::open_link(this, link))
+    }
+    fn choose_link(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::choose_link(this, id))
+    }
+    fn cancel_link(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::cancel_link(this))
+    }
+    fn play_recent(&mut self, name: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::play_recent(this, name)
+        })
+    }
+    fn continue_last(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::continue_last(this))
+    }
+    fn return_to_frame(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::return_to_frame(this))
+    }
+    fn play_media(
+        &mut self,
+        media: String,
+        source: MediaSource,
+        position: f64,
+        from_stage: bool,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::play_media(
+                this, media, source, position, from_stage,
+            )
+        })
+    }
+    fn play_history(
+        &mut self,
+        source: MediaSource,
+        title: String,
+        position: f64,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::play_history(this, source, title, position)
+        })
+    }
+    fn history_removed(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::history_removed(this))
+    }
+    fn play(
+        &mut self,
+        title: String,
+        episode: i64,
+        still: MediaSource,
+        progress: f64,
+        source: MediaSource,
+        from_stage: bool,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::play(
+                this, title, episode, still, progress, source, from_stage,
+            )
+        })
+    }
+    #[cfg(feature = "bern-module-downloads")]
+    fn play_download(
+        &mut self,
+        title: String,
+        source: MediaSource,
+        downloading: bool,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::play_download(this, title, source, downloading)
+        })
+    }
+    #[cfg(feature = "bern-module-downloads")]
+    fn download_finished(&mut self, folder: MediaSource) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::download_finished(this, folder)
+        })
+    }
+    #[cfg(feature = "bern-module-library")]
+    fn open_library_show(&mut self, id: String, home: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::open_library_show(this, id, home)
+        })
+    }
+    #[cfg(feature = "bern-module-library")]
+    fn prefetch_library_show(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::prefetch_library_show(this, id)
+        })
+    }
+    #[cfg(feature = "bern-module-anime")]
+    fn anime_catalog_changed(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::anime_catalog_changed(this)
+        })
+    }
+    #[cfg(feature = "bern-module-library")]
+    fn library_files_changed(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::library_files_changed(this)
+        })
+    }
+    #[cfg(feature = "bern-module-sync")]
+    fn sync_restored(
+        &mut self,
+        settings: bool,
+        accounts: bool,
+        library: bool,
+        history: bool,
+        sources: Vec<i64>,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::sync_restored(
+                this, settings, accounts, library, history, sources,
+            )
+        })
+    }
+    fn minimize(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::minimize(this))
+    }
+    fn expand(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::expand(this))
+    }
+    fn arrive(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::arrive(this))
+    }
+    fn close_player(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::close_player(this))
+    }
+    fn toggle_pause(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::toggle_pause(this))
+    }
+    fn toggle_mute(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::toggle_mute(this))
+    }
+    fn set_muted(&mut self, muted: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::set_muted(this, muted))
+    }
+    fn set_debug_hud(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_debug_hud(this, enabled)
+        })
+    }
+    fn toggle_debug_hud(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::toggle_debug_hud(this))
+    }
+    fn player_tick(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::player_tick(this))
+    }
+    #[cfg(feature = "bern-module-remote")]
+    fn remote_control(&mut self, action: String, args: String) -> Result<String, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::remote_control(this, action, args)
+        })
+    }
+    fn seek(&mut self, progress: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::seek(this, progress))
+    }
+    fn skip(&mut self, seconds: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::skip(this, seconds))
+    }
+    fn seek_chapter(&mut self, id: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::seek_chapter(this, id))
+    }
+    fn skip_segment(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::skip_segment(this))
+    }
+    fn select_episode(&mut self, episode: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::select_episode(this, episode)
+        })
+    }
+    fn change_episode(&mut self, delta: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::change_episode(this, delta)
+        })
+    }
+    fn player_panel(&mut self, visible: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::player_panel(this, visible)
+        })
+    }
+    fn player_tab(&mut self, tab: PlayerTab) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::player_tab(this, tab))
+    }
+    fn select_subtitle_track(&mut self, id: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::select_subtitle_track(this, id)
+        })
+    }
+    fn select_audio_track(&mut self, id: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::select_audio_track(this, id)
+        })
+    }
+    fn set_enhancement(&mut self, value: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_enhancement(this, value)
+        })
+    }
+    fn set_filter(&mut self, value: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_filter(this, value)
+        })
+    }
+    fn open_picture_plugins(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::open_picture_plugins(this)
+        })
+    }
+    fn set_subtitle_supersampling(&mut self, enabled: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_subtitle_supersampling(this, enabled)
+        })
+    }
+    fn set_player_number(&mut self, key: String, value: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_player_number(this, key, value)
+        })
+    }
+    fn preview_player_volume(&mut self, value: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::preview_player_volume(this, value)
+        })
+    }
+    fn set_skip_intro(&mut self, value: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_skip_intro(this, value)
+        })
+    }
+    fn screenshot(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::screenshot(this))
+    }
+    fn set_gif_duration(&mut self, seconds: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_gif_duration(this, seconds)
+        })
+    }
+    fn set_gif_quality(&mut self, quality: GifQuality) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_gif_quality(this, quality)
+        })
+    }
+    fn export_gif(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::export_gif(this))
+    }
+    fn export_diagnostics(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::export_diagnostics(this)
+        })
+    }
+    fn show_matching(&mut self, open: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::show_matching(this, open)
+        })
+    }
+    fn set_matching_target(&mut self, target: MatchingTarget) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_matching_target(this, target)
+        })
+    }
+    fn search_matching(&mut self, query: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::search_matching(this, query)
+        })
+    }
+    fn choose_match_show(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::choose_match_show(this, id)
+        })
+    }
+    fn choose_match_season(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::choose_match_season(this, id)
+        })
+    }
+    fn back_to_match_results(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::back_to_match_results(this)
+        })
+    }
+    fn confirm_match_episode(&mut self, id: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::confirm_match_episode(this, id)
+        })
+    }
+    fn block_media_match(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::block_media_match(this)
+        })
+    }
+    fn skip_danmaku_preload(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::skip_danmaku_preload(this)
+        })
+    }
+    fn cancel_danmaku_preload(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::cancel_danmaku_preload(this)
+        })
+    }
+    fn send_danmaku(&mut self, text: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::send_danmaku(this, text)
+        })
+    }
+    fn set_danmaku_number(&mut self, key: String, value: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_number(this, key, value)
+        })
+    }
+    fn set_danmaku_switch(&mut self, key: String, value: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_switch(this, key, value)
+        })
+    }
+    fn set_danmaku_shadow_style(&mut self, style: DanmakuShadowStyle) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_shadow_style(this, style)
+        })
+    }
+    fn set_danmaku_limits(
+        &mut self,
+        max_quantity: i64,
+        max_lines_per_mode: i64,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_limits(
+                this,
+                max_quantity,
+                max_lines_per_mode,
+            )
+        })
+    }
+    fn set_danmaku_font(&mut self, family: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_font(this, family)
+        })
+    }
+    fn attach_danmaku_font(&mut self, source: MediaSource) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::attach_danmaku_font(this, source)
+        })
+    }
+    fn clear_danmaku_font(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::clear_danmaku_font(this)
+        })
+    }
+    fn add_danmaku_block_word(&mut self, word: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::add_danmaku_block_word(this, word)
+        })
+    }
+    fn remove_danmaku_block_word(&mut self, word: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::remove_danmaku_block_word(this, word)
+        })
+    }
+    fn set_danmaku_track_enabled(&mut self, id: i64, enabled: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_track_enabled(this, id, enabled)
+        })
+    }
+    fn shift_danmaku_track_offset(&mut self, id: i64, seconds: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::shift_danmaku_track_offset(this, id, seconds)
+        })
+    }
+    fn remove_danmaku_track(&mut self, id: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::remove_danmaku_track(this, id)
+        })
+    }
+    fn mount_danmaku(&mut self, source: MediaSource) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::mount_danmaku(this, source)
+        })
+    }
+    fn set_danmaku_offset(&mut self, seconds: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_offset(this, seconds)
+        })
+    }
+    fn shift_danmaku_offset(&mut self, seconds: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::shift_danmaku_offset(this, seconds)
+        })
+    }
+    fn set_danmaku_color(&mut self, rgb: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_color(this, rgb)
+        })
+    }
+    fn set_danmaku_color_hex(&mut self, hex: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_danmaku_color_hex(this, hex)
+        })
+    }
+    fn attach_subtitle(&mut self, source: MediaSource) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::attach_subtitle(this, source)
+        })
+    }
+    fn set_subtitle_delay(&mut self, seconds: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_subtitle_delay(this, seconds)
+        })
+    }
+    fn shift_subtitle_delay(&mut self, seconds: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::shift_subtitle_delay(this, seconds)
+        })
+    }
+    fn remove_subtitle_track(&mut self, id: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::remove_subtitle_track(this, id)
+        })
+    }
+    fn set_subtitle_color(&mut self, color: SubtitleColor) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_subtitle_color(this, color)
+        })
+    }
+    fn set_subtitle_alignment(&mut self, alignment: SubtitleAlignment) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_subtitle_alignment(this, alignment)
+        })
+    }
+    fn set_subtitle_style_number(&mut self, key: String, value: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_subtitle_style_number(this, key, value)
+        })
+    }
+    fn set_subtitle_style_switch(&mut self, key: String, value: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_subtitle_style_switch(this, key, value)
+        })
+    }
+    fn set_subtitle_font(&mut self, family: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_subtitle_font(this, family)
+        })
+    }
+    fn attach_subtitle_font(&mut self, source: MediaSource) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::attach_subtitle_font(this, source)
+        })
+    }
+    fn clear_subtitle_font(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::clear_subtitle_font(this)
+        })
+    }
+    fn set_accent(&mut self, accent: Accent) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_accent(this, accent)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn sign_in(&mut self, user: String, password: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::sign_in(this, user, password)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn sign_out(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::sign_out(this))
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn show_account_picker(&mut self, open: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::show_account_picker(this, open)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn open_account_login(&mut self, settings_window: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::open_account_login(this, settings_window)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn close_account_login(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::close_account_login(this)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn cancel_account_login(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::cancel_account_login(this)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn submit_account_login(
+        &mut self,
+        bangumi: bool,
+        user: String,
+        password: String,
+        captcha: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::submit_account_login(
+                this, bangumi, user, password, captcha,
+            )
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn open_bangumi_login(&mut self, settings_window: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::open_bangumi_login(this, settings_window)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn refresh_bangumi_captcha(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::refresh_bangumi_captcha(this)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn close_bangumi_login(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::close_bangumi_login(this)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn bangumi_sign_in(
+        &mut self,
+        email: String,
+        password: String,
+        captcha: String,
+    ) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::bangumi_sign_in(this, email, password, captcha)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn bangumi_sign_out(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::bangumi_sign_out(this))
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn check_bangumi_session(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::check_bangumi_session(this)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn dismiss_bangumi_expired(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::dismiss_bangumi_expired(this)
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn bangumi_update_collection(
+        &mut self,
+        subject_id: i64,
+        status: Option<String>,
+        score: Option<i64>,
+        comment: Option<String>,
+        tags: Option<String>,
+        private: Option<bool>,
+    ) -> Result<erika::BangumiCollectionResult, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::bangumi_update_collection(
+                this, subject_id, status, score, comment, tags, private,
+            )
+        })
+    }
+    #[cfg(feature = "bern-module-account")]
+    fn bangumi_mark_episodes(
+        &mut self,
+        subject_id: i64,
+        episode_ids: Vec<i64>,
+        watched: bool,
+    ) -> Result<erika::BangumiCollectionResult, CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::bangumi_mark_episodes(
+                this,
+                subject_id,
+                episode_ids,
+                watched,
+            )
+        })
+    }
+    fn set_appearance(&mut self, appearance: Appearance) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_appearance(this, appearance)
+        })
+    }
+    fn set_app_icon(&mut self, icon: AppIcon) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_app_icon(this, icon)
+        })
+    }
+    fn expire_notice(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::expire_notice(this))
+    }
+    fn open_settings_page(&mut self, page: SettingsPage) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::open_settings_page(this, page)
+        })
+    }
+    fn visit_settings_page(&mut self, page: SettingsPage) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::visit_settings_page(this, page)
+        })
+    }
+    fn open_url(&mut self, url: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::open_url(this, url))
+    }
+    fn copy_external_ai_prompt(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::copy_external_ai_prompt(this)
+        })
+    }
+    fn set_shortcut(&mut self, action: KeyAction, keys: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_shortcut(this, action, keys)
+        })
+    }
+    fn reset_shortcut(&mut self, action: KeyAction) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::reset_shortcut(this, action)
+        })
+    }
+    fn reset_shortcuts(&mut self) -> Result<(), CommandError> {
+        self.with_current_session(|this| commands_inner::ErikaCommandsInner::reset_shortcuts(this))
+    }
+}
+
+impl commands_inner::ErikaCommandsInner for ErikaEngine {
     fn chat_save(
         &mut self,
         provider: erika::ChatProvider,
@@ -879,7 +2499,15 @@ impl erika::Commands for ErikaEngine {
         allow_delegate: bool,
         allow_cli: bool,
     ) -> Result<String, CommandError> {
-        self.peer_upsert_command(id, name, base_url, token, enabled, allow_delegate, allow_cli)
+        self.peer_upsert_command(
+            id,
+            name,
+            base_url,
+            token,
+            enabled,
+            allow_delegate,
+            allow_cli,
+        )
     }
     fn peer_remove(&mut self, id: String) -> Result<String, CommandError> {
         self.peer_remove_command(id)
@@ -1146,7 +2774,7 @@ impl erika::Commands for ErikaEngine {
             .first()
             .map(|recent| recent.name.clone())
             .ok_or_else(|| CommandError::new("no_such_recent", "nothing played yet"))?;
-        self.play_recent(name)
+        commands_inner::ErikaCommandsInner::play_recent(self, name)
     }
 
     fn return_to_frame(&mut self) -> Result<(), CommandError> {
@@ -1631,7 +3259,7 @@ impl erika::Commands for ErikaEngine {
         self.state.plugin_category = PluginCategory::Picture;
         self.state.plugin_tab = PluginTab::Market;
         self.show_plugins();
-        self.open_settings_page(SettingsPage::Plugins)
+        commands_inner::ErikaCommandsInner::open_settings_page(self, SettingsPage::Plugins)
     }
     fn set_subtitle_supersampling(&mut self, enabled: bool) -> Result<(), CommandError> {
         self.state.player.subtitle_supersampling = enabled;
@@ -2010,7 +3638,7 @@ impl erika::Commands for ErikaEngine {
     fn open_settings_page(&mut self, page: SettingsPage) -> Result<(), CommandError> {
         self.state.settings_page = page.clone();
         self.state.settings_open_revision += 1;
-        self.visit_settings_page(page)
+        commands_inner::ErikaCommandsInner::visit_settings_page(self, page)
     }
     fn visit_settings_page(&mut self, page: SettingsPage) -> Result<(), CommandError> {
         match page {
@@ -2101,17 +3729,44 @@ impl erika::Engine for ErikaEngine {
         }
         self.refresh_playing_catalog();
         self.take_found();
+        self.wake_remote_sessions();
         #[cfg(feature = "bern-module-account")]
         self.renew_when_old();
         self.sync.record_wake(&self.state);
     }
 
     fn take_dirty_fields(&mut self) -> Option<Vec<usize>> {
-        Some(self.sync.take_dirty(&self.state))
+        let mut dirty = self.sync.take_dirty(&self.state);
+        for field in std::mem::take(&mut self.extra_dirty_fields) {
+            if !dirty.contains(&field) {
+                dirty.push(field);
+            }
+        }
+        Some(dirty)
     }
 
     fn quiet(&self) -> bool {
-        self.sync.quiet()
+        self.sync.quiet() && self.dirty_sessions.is_empty() && self.extra_dirty_fields.is_empty()
+    }
+
+    fn session_state(&self, session_id: &str) -> Option<&erika::SessionState> {
+        self.remote_sessions.get(session_id).map(|slot| &slot.state)
+    }
+
+    fn session_opened(&mut self, session_id: &str) {
+        self.open_remote_session(session_id);
+    }
+
+    fn session_closed(&mut self, session_id: &str) {
+        self.close_remote_session(session_id);
+    }
+
+    fn take_dirty_sessions(&mut self) -> Option<Vec<String>> {
+        Some(
+            std::mem::take(&mut self.dirty_sessions)
+                .into_iter()
+                .collect(),
+        )
     }
 
     fn initial_modules(&self) -> Option<Vec<String>> {
