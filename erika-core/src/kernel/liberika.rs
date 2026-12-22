@@ -1175,6 +1175,8 @@ struct Session {
     own_track: Option<u64>,
     reported: Option<(Phase, Instant)>,
     audio_ticked: Instant,
+    ever_attached: bool,
+    loaded_at: Instant,
 }
 
 impl Session {
@@ -1248,12 +1250,20 @@ impl Session {
             own_track: None,
             reported: None,
             audio_ticked: Instant::now(),
+            ever_attached: false,
+            loaded_at: Instant::now(),
         })
     }
 
     /// Playing with no view to draw in: only the audio moves the clock.
+    /// Wait briefly after a fresh load before falling back to audio-only ticks
+    /// so opening a video does not suspend video decoding before the newly
+    /// mounted view finishes layout and attaches.
     fn needs_audio_ticks(&self) -> bool {
-        self.loaded && self.view.is_none() && self.presenter.is_playing()
+        self.loaded
+            && self.view.is_none()
+            && self.presenter.is_playing()
+            && (self.ever_attached || self.loaded_at.elapsed() >= Duration::from_secs(2))
     }
 
     fn apply_volume(&mut self) {
@@ -2110,6 +2120,7 @@ impl Worker {
             .attach_surface(platform_surface(&view.surface)?)
             .map_err(failed)?;
         session.view = Some(view.token.clone());
+        session.ever_attached = true;
         #[cfg(target_os = "windows")]
         sync_blended_mode(session, &self.views);
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -2171,6 +2182,7 @@ impl Worker {
                 session.presenter.clear_danmaku();
                 session.rendered_at_open = session.presenter.stats().rendered_video_frames;
                 let media = MediaRequest::new(url.clone())
+                    .with_start_position((start > 0.0).then(|| Duration::from_secs_f64(start)))
                     .with_http_headers(headers)
                     .map_http_proxy(self.settings.engine.http_proxy.clone())
                     .map_http_read_ahead_bytes(self.settings.engine.http_read_ahead_bytes)
@@ -2182,6 +2194,8 @@ impl Worker {
                     return Err(CommandError::new("load_failed", message));
                 }
                 session.loaded = true;
+                session.ever_attached = session.view.is_some();
+                session.loaded_at = Instant::now();
                 session.media_request = Some(saved_media);
                 session.tracks = session.presenter.tracks();
                 session.chapters = session
@@ -2199,10 +2213,6 @@ impl Worker {
                 session.apply_volume();
                 if request.player == PLAYER {
                     self.apply_settings();
-                    if start > 0.0 {
-                        let session = self.players.get_mut(PLAYER).expect("session exists");
-                        let _ = session.presenter.seek(Duration::from_secs_f64(start));
-                    }
                 }
                 Ok(())
             }

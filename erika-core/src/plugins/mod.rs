@@ -3525,6 +3525,65 @@ impl ErikaEngine {
         disabled_names
     }
 
+    /// Turn a prerequisite plugin's `"show"` switch back on when a dependent
+    /// plugin (such as `erika.mpv_layout` depending on `erika.progress_strip`)
+    /// is installed, enabled, or turned on, so previously hidden prerequisites
+    /// appear instead of leaving the dependent feature without its required overlay.
+    pub(super) fn ensure_depend_show_switches(&mut self, id: &str) {
+        let mut queue = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(plugin) = self.plugins.find(id) {
+            for dep in &plugin.pack.plugin_depends {
+                if seen.insert(dep.clone()) {
+                    queue.push(dep.clone());
+                }
+            }
+        }
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let dep = queue[cursor].clone();
+            cursor += 1;
+            if let Some(plugin) = self.plugins.find(&dep) {
+                for transitive in &plugin.pack.plugin_depends {
+                    if seen.insert(transitive.clone()) {
+                        queue.push(transitive.clone());
+                    }
+                }
+            }
+        }
+        let mut reactivate = Vec::new();
+        for dep in queue {
+            if self
+                .plugins
+                .saved
+                .switches
+                .get(&dep)
+                .and_then(|values| values.get("show"))
+                .copied()
+                == Some(false)
+            {
+                self.plugins
+                    .saved
+                    .switches
+                    .entry(dep.clone())
+                    .or_default()
+                    .insert("show".into(), true);
+                reactivate.push(dep);
+            }
+        }
+        if reactivate.is_empty() {
+            return;
+        }
+        self.plugins.saved.save(&self.db);
+        self.show_plugin_menu();
+        self.show_plugin_settings();
+        for dep in reactivate {
+            if self.state.features.plugins && self.plugins.enabled(&dep) {
+                self.invoke_action(&dep, "show");
+            }
+        }
+    }
+
     fn installed_plugin(&mut self, pack: Pack) {
         let id = pack.id.clone();
         let name = pack.name.clone();
@@ -3568,6 +3627,7 @@ impl ErikaEngine {
             self.plugins.saved.save(&self.db);
         }
         if self.plugins.enabled(&id) {
+            self.ensure_depend_show_switches(&id);
             self.start_runtime(&id);
         }
         self.refresh_enhancements();
@@ -4200,6 +4260,7 @@ impl ErikaEngine {
             }
             self.plugins.saved.enabled.retain(|on| on != &id);
             self.plugins.saved.enabled.push(id.clone());
+            self.ensure_depend_show_switches(&id);
             self.start_runtime(&id);
         } else {
             let cascaded = self.disable_enabled_dependents(&id);

@@ -339,6 +339,9 @@ impl ErikaEngine {
             .or_default()
             .insert(entry.clone(), value);
         self.plugins.saved.save(&self.db);
+        if entry == "show" && value {
+            self.ensure_depend_show_switches(&plugin);
+        }
         self.show_plugin_menu();
         // As a switch on the plugin's own page: its action runs.
         self.invoke_action(&plugin, &entry);

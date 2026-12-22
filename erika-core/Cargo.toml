@@ -93,4 +93,4 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Plugins run in Boa where the tests have no system JavaScript host.
 [dev-dependencies]
-bern-script = { git = "https://github.com/AimesSoft/Bern", rev = "e1db757723835099e442ce483def8ea43c13a520", features = ["boa"] }
+bern-script = { git = "https://github.com/AimesSoft/Bern", rev = "13ce4101ee552128171ef39a42c1508a6079f670", features = ["boa"] }

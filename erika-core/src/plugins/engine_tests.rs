@@ -2231,3 +2231,105 @@ function pluginOnInitialize() { extend.playerLayout('mpv'); }
     let _ = std::fs::remove_dir_all(&strip_dir);
     let _ = std::fs::remove_dir_all(&mpv_dir);
 }
+
+#[test]
+fn mpv_install_and_toggle_restores_hidden_progress_strip_depend() {
+    let folder = folder();
+    let strip_dir = write_erika_plugin(
+        &folder,
+        "src-erika-progress-strip-restore",
+        json!({
+            "id": "erika.progress_strip",
+            "name": "底部进度条",
+            "version": "1.0.3",
+            "category": "appearance",
+            "permissions": ["player.overlay"],
+            "main": "main.js",
+        }),
+        r#"
+var SHOW = { id: 'show', title: '底部进度条', enabled: true, placement: 'playerMenu' };
+var pluginUIEntries = [SHOW];
+function apply() {
+  var shown = settings.getSwitch('show', true);
+  SHOW.enabled = shown;
+  extend.progressStrip(shown ? 'white' : null);
+}
+function pluginOnInitialize() { apply(); }
+function pluginHandleUIAction() { apply(); return null; }
+"#,
+    );
+    let mpv_dir = write_erika_plugin(
+        &folder,
+        "src-erika-mpv-layout",
+        json!({
+            "id": "erika.mpv_layout",
+            "name": "mpv 风格布局",
+            "version": "1.0.0",
+            "category": "appearance",
+            "pluginDepends": ["erika.progress_strip"],
+            "permissions": ["player.layout"],
+            "main": "main.js",
+        }),
+        r#"
+var SHOW = { id: 'show', title: 'mpv 风格布局', enabled: true, placement: 'playerMenu' };
+var pluginUIEntries = [SHOW];
+function apply() {
+  var enabled = settings.getSwitch('show', true);
+  SHOW.enabled = enabled;
+  extend.playerLayout(enabled ? 'mpv' : null);
+}
+function pluginOnInitialize() { apply(); }
+function pluginHandleUIAction() { apply(); return null; }
+"#,
+    );
+
+    let mut engine = ErikaEngine::default();
+    engine.state.video = true;
+    engine.plugins_wake();
+
+    engine
+        .import_plugin_command(MediaSource::file(&strip_dir))
+        .unwrap();
+    settle(&mut engine, |e| e.state.player.progress_strip_shown);
+
+    // User previously turned off the progress strip switch while keeping the plugin enabled.
+    engine
+        .set_plugin_menu_switch_command("erika.progress_strip".into(), "show".into(), false)
+        .unwrap();
+    settle(&mut engine, |e| !e.state.player.progress_strip_shown);
+
+    // Installing `erika.mpv_layout` automatically restores its prerequisite's `show` switch.
+    engine
+        .import_plugin_command(MediaSource::file(&mpv_dir))
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.state.player.hud_layout == PlayerHudLayout::Mpv && e.state.player.progress_strip_shown
+    });
+
+    // Turning `erika.mpv_layout` off, hiding `erika.progress_strip`, then turning `mpv` back on also restores it.
+    engine
+        .set_plugin_menu_switch_command("erika.mpv_layout".into(), "show".into(), false)
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.state.player.hud_layout == PlayerHudLayout::Default
+    });
+    engine
+        .set_plugin_menu_switch_command("erika.progress_strip".into(), "show".into(), false)
+        .unwrap();
+    settle(&mut engine, |e| !e.state.player.progress_strip_shown);
+    engine
+        .set_plugin_menu_switch_command("erika.mpv_layout".into(), "show".into(), true)
+        .unwrap();
+    settle(&mut engine, |e| {
+        e.state.player.hud_layout == PlayerHudLayout::Mpv && e.state.player.progress_strip_shown
+    });
+
+    engine
+        .uninstall_plugin_command("erika.mpv_layout".into())
+        .unwrap();
+    engine
+        .uninstall_plugin_command("erika.progress_strip".into())
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&strip_dir);
+    let _ = std::fs::remove_dir_all(&mpv_dir);
+}

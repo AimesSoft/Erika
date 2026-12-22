@@ -279,7 +279,7 @@ Web 提供两种部署形态：`web_app` 将 Rust 引擎编译进 WASM 纯静态
 2. 安装与 Erika 匹配的 `bern` 构建工具（对应 Bern `0.7.1`）：
 
 ```sh
-cargo install --locked --git https://github.com/AimesSoft/Bern --rev f78f7283d552e3ace60be2b4076f4f9a689f4b3c bern-cli
+cargo install --locked --git https://github.com/AimesSoft/Bern --rev 13ce4101ee552128171ef39a42c1508a6079f670 bern-cli
 ```
 
 3. 克隆仓库并构建 liberika 原生依赖（FFmpeg、dav1d、libass 等，仅需准备一次）：

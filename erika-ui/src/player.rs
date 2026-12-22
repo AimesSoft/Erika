@@ -365,6 +365,13 @@ pub fn player_picture_still(app: erika::Client) -> impl View {
 }
 
 #[component]
+pub fn player_video_surface(app: erika::Client, players: Players) -> impl View {
+    ui! {
+        Video(id: video, player: players.video, label: app.title, controls: none, sizing: fill, fit: contain, corner: 0)
+    }
+}
+
+#[component]
 pub fn player_picture_content(
     app: erika::Client,
     players: Players,
@@ -377,8 +384,17 @@ pub fn player_picture_content(
                         }
                         // Give liberika the whole window: it fits the video and
                         // subtitles inside it, while danmaku can cross the bars.
+                        // Only wait for the hero still to land when entering via
+                        // a flying transition (`flies_in`); direct/local opens
+                        // mount the video immediately with zero artificial delay.
                         if app.video {
-                            Video(id: video, player: players.video, label: app.title, controls: none, sizing: fill, fit: contain, corner: 0, appear: video_in, appear_delay: 0.4)
+                            if app.player.flies_in {
+                                Stack(appear: video_in, appear_delay: 0.4) {
+                                    player_video_surface(app: app, players: players)
+                                }
+                            } else {
+                                player_video_surface(app: app, players: players)
+                            }
                         }
                         ScaleBox(width: 1280, height: 720) {
                             player_overlays(app: app)
@@ -387,7 +403,7 @@ pub fn player_picture_content(
                         // layout, once the bottom bar raises into view it hosts
                         // both the raised needle bar and the density curve, so
                         // hide the resting strip to avoid drawing them twice.
-                        if app.video && !(app.player.hud_layout == PlayerHudLayout::Mpv && ((if window.touch { !draft.touch_hidden } else { draft.mpv_bottom_hovered }) || draft.mpv_seek_active || draft.mpv_rate_active || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open)) {
+                        if app.video && !(app.player.hud_layout == PlayerHudLayout::Mpv && ((if window.short || window.compact || window.medium { (if window.touch { !draft.touch_hidden } else { !window.idle }) || app.matching.open || app.player.panel || draft.volume_open } else { draft.mpv_bottom_hovered }) || draft.mpv_seek_active || draft.mpv_rate_active || draft.tracks_open || draft.rate_open || draft.enhancement_open || draft.danmaku_open || draft.composer_open)) {
                             ScaleBox(width: 1280, height: 800) {
                                 Stack(width: 1280, height: 800, align: top_leading) {
                                     Positioned(x: 0, y: 778, width: 1280, height: 22, bleed: true) {

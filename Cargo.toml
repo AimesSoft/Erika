@@ -22,7 +22,7 @@ ureq = { version = "3", features = ["win-system-proxy"] }
 aimes-plugin-mirror-client = { git = "https://github.com/AimesSoft/plugin-mirror.git", rev = "cf426735c8641c9a2baa5f5e07642fe189754782", features = ["ureq"] }
 # Bern, at the same immutable revision as the build tool
 # (docs/dependencies.md).
-bern = { git = "https://github.com/AimesSoft/Bern", rev = "e1db757723835099e442ce483def8ea43c13a520" }
+bern = { git = "https://github.com/AimesSoft/Bern", rev = "13ce4101ee552128171ef39a42c1508a6079f670" }
 erika-protocol = { path = "erika-protocol", default-features = false }
 erika-store = { path = "erika-store" }
 erika-catalog = { path = "erika-catalog" }
@@ -30,6 +30,6 @@ erika-dandanplay = { path = "erika-dandanplay" }
 erika-torrent = { path = "erika-torrent" }
 # Remote builds use the pinned source revision; .cargo/config.toml can patch
 # this to a local checkout. See docs/dependencies.md.
-liberika = { package = "erika", git = "https://github.com/AimesSoft/liberika", rev = "00151193ce6a6eb3c795cac898dec6c4f41af3ed" }
+liberika = { package = "erika", git = "https://github.com/AimesSoft/liberika", rev = "098aa3cdecd393ea6b51ab006c3b33256bb9873a" }
 # The playback half of the plugin interface, without native libraries.
-liberika-plugin = { package = "erika_plugin", git = "https://github.com/AimesSoft/liberika", rev = "00151193ce6a6eb3c795cac898dec6c4f41af3ed" }
+liberika-plugin = { package = "erika_plugin", git = "https://github.com/AimesSoft/liberika", rev = "098aa3cdecd393ea6b51ab006c3b33256bb9873a" }
