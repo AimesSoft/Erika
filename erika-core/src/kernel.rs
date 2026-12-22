@@ -25,6 +25,7 @@ pub struct PlaybackEngineConfig {
     pub http_proxy: Option<String>,
     pub http_read_ahead_bytes: Option<u64>,
     pub http_back_buffer_bytes: Option<u64>,
+    pub preferred_subtitle_languages: Vec<String>,
 }
 
 /// Subtitle rendering style payload sent to the kernel.

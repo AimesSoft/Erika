@@ -2251,6 +2251,7 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
     }
     fn set_language(&mut self, value: InterfaceLanguage) -> Result<(), CommandError> {
         self.state.preferences.language = value;
+        self.apply_engine_config();
         Ok(())
     }
     fn set_update_channel(&mut self, value: UpdateChannel) -> Result<(), CommandError> {

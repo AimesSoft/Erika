@@ -34,6 +34,128 @@ pub(crate) fn format_signed_seconds(seconds: f64) -> String {
     }
 }
 
+fn push_unique_language(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw
+        .trim()
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("c")
+        || trimmed.eq_ignore_ascii_case("posix")
+    {
+        return;
+    }
+    let normalized = trimmed.replace('_', "-");
+    if !out
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+    {
+        out.push(normalized);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn collect_os_preferred_languages(out: &mut Vec<String>) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 1 {
+        if let Ok(tag) = String::from_utf16(&buf[..(len as usize - 1)]) {
+            push_unique_language(out, &tag);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+fn collect_os_preferred_languages(out: &mut Vec<String>) {
+    use std::ffi::{CStr, c_char, c_void};
+
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> *const c_void;
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let array = unsafe { CFLocaleCopyPreferredLanguages() };
+    if array.is_null() {
+        return;
+    }
+    let count = unsafe { CFArrayGetCount(array) };
+    for idx in 0..count.min(8) {
+        let cf_str = unsafe { CFArrayGetValueAtIndex(array, idx) };
+        if cf_str.is_null() {
+            continue;
+        }
+        let mut buf = [0 as c_char; 64];
+        let ok = unsafe {
+            CFStringGetCString(
+                cf_str,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok != 0 {
+            if let Ok(tag) = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str() {
+                push_unique_language(out, tag);
+            }
+        }
+    }
+    unsafe { CFRelease(array) };
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "android"
+    ))
+))]
+fn collect_os_preferred_languages(out: &mut Vec<String>) {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            push_unique_language(out, &val);
+        }
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_env = "ohos"))]
+fn collect_os_preferred_languages(_out: &mut Vec<String>) {}
+
+/// Resolve ordered BCP-47 language preferences for automatic subtitle selection.
+pub(crate) fn preferred_subtitle_languages(language: &InterfaceLanguage) -> Vec<String> {
+    match language {
+        InterfaceLanguage::Chinese => vec!["zh-Hans".into(), "zh".into()],
+        InterfaceLanguage::English => vec!["en".into()],
+        InterfaceLanguage::System => {
+            let mut langs = Vec::new();
+            collect_os_preferred_languages(&mut langs);
+            let ui_lang = bern::platform::ui_language();
+            if !ui_lang.trim().is_empty() {
+                push_unique_language(&mut langs, &ui_lang);
+            }
+            langs
+        }
+    }
+}
+
 fn valid_proxy_host(host: &str) -> bool {
     if host.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
@@ -1648,6 +1770,7 @@ impl ErikaEngine {
             http_proxy,
             http_read_ahead_bytes,
             http_back_buffer_bytes,
+            preferred_subtitle_languages: preferred_subtitle_languages(&prefs.language),
         }
     }
 
@@ -4558,5 +4681,23 @@ pub(crate) mod tests {
         assert_eq!(e.rate_override, None);
         assert_eq!(e.state.preferences.speed, PlaybackSpeed::Faster);
         assert_eq!(e.state.player.rate_label, "1.5×");
+    }
+
+    #[test]
+    fn preferred_subtitle_languages_follows_interface_language_and_system_locale() {
+        assert_eq!(
+            preferred_subtitle_languages(&InterfaceLanguage::Chinese),
+            vec!["zh-Hans".to_string(), "zh".to_string()]
+        );
+        assert_eq!(
+            preferred_subtitle_languages(&InterfaceLanguage::English),
+            vec!["en".to_string()]
+        );
+        let mut system = Vec::new();
+        push_unique_language(&mut system, "zh_CN.UTF-8");
+        push_unique_language(&mut system, "zh-CN");
+        push_unique_language(&mut system, "C.UTF-8");
+        push_unique_language(&mut system, "en_US@euro");
+        assert_eq!(system, vec!["zh-CN".to_string(), "en-US".to_string()]);
     }
 }

@@ -2183,6 +2183,9 @@ impl Worker {
                 session.rendered_at_open = session.presenter.stats().rendered_video_frames;
                 let media = MediaRequest::new(url.clone())
                     .with_start_position((start > 0.0).then(|| Duration::from_secs_f64(start)))
+                    .with_preferred_subtitle_languages(
+                        self.settings.engine.preferred_subtitle_languages.clone(),
+                    )
                     .with_http_headers(headers)
                     .map_http_proxy(self.settings.engine.http_proxy.clone())
                     .map_http_read_ahead_bytes(self.settings.engine.http_read_ahead_bytes)
