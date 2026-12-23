@@ -275,6 +275,8 @@ impl Fingerprint for DownloadNotice {
                 title.fingerprint(f);
             }
             DownloadNotice::Added => f.write_u64(1),
+            DownloadNotice::AlreadyExists => f.write_u64(8),
+            DownloadNotice::AlreadyCompleted => f.write_u64(9),
             DownloadNotice::Removed => f.write_u64(2),
             DownloadNotice::Deleted => f.write_u64(3),
             DownloadNotice::Paused => f.write_u64(4),

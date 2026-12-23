@@ -143,6 +143,10 @@ pub mod downloads {
         },
         #[label(tr! { "zh-Hans" => "已添加下载任务", "en" => "Download added" })]
         Added,
+        #[label(tr! { "zh-Hans" => "该下载任务已存在", "en" => "Download already exists" })]
+        AlreadyExists,
+        #[label(tr! { "zh-Hans" => "该任务已在已完成列表中", "en" => "Download is already in Completed" })]
+        AlreadyCompleted,
         #[label(tr! { "zh-Hans" => "已移除下载任务，文件留着", "en" => "Download removed; its files stay" })]
         Removed,
         #[label(tr! { "zh-Hans" => "已删除任务和文件", "en" => "Download and files deleted" })]

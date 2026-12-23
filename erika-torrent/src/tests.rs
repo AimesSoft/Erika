@@ -79,11 +79,29 @@ fn a_torrent_file_is_read_added_and_removed() {
         (preview.total, preview.folder_name.as_str()),
         (16_384, "[Sakura] Frieren - 01")
     );
-    let id = add(&preview, &root.join("downloads"), true).unwrap();
+    let outcome = add(&preview, &root.join("downloads"), true).unwrap();
+    let AddOutcome::Added(id) = outcome else {
+        panic!("expected newly added task, got {outcome:?}");
+    };
     let task = tasks().into_iter().find(|task| task.id == id).unwrap();
     assert_eq!(task.total, 16_384);
     assert!(task.folder.ends_with("[Sakura] Frieren - 01"));
     assert_eq!(files(id).len(), 1);
+
+    // Re-adding the same preview reports AlreadyExists instead of Added.
+    assert!(matches!(
+        add(&preview, &root.join("downloads"), true).unwrap(),
+        AddOutcome::AlreadyExists { id: existing_id, .. } if existing_id == id
+    ));
+
+    // Re-adding the same info_hash via a bare magnet short-circuits locally
+    // without waiting for network metadata lookup.
+    let magnet = format!("magnet:?xt=urn:btih:{}", task.info_hash);
+    assert!(matches!(
+        add_link(&magnet, &root.join("downloads"), true).unwrap(),
+        AddOutcome::AlreadyExists { id: existing_id, .. } if existing_id == id
+    ));
+
     let url = stream_url(id, 0, "a b.mkv").unwrap();
     assert!(url.ends_with(&format!("/torrent/{id}/stream/0/a%20b.mkv")));
     // The stream server answers from librqbit's runtime: the head comes at

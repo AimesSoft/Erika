@@ -3,7 +3,9 @@
 //! socket for its saved port), the default folder only a fallback since
 //! every task names its own.
 
-use crate::{Preview, Result, Task, TaskFile, TaskState, folder_name, is_magnet, is_torrent_url};
+use crate::{
+    AddOutcome, Preview, Result, Task, TaskFile, TaskState, folder_name, is_magnet, is_torrent_url,
+};
 use librqbit::ByteBufT;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ListOnlyResponse, Magnet, Session,
@@ -16,8 +18,9 @@ use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 
 /// Fallback open public trackers merged into non-private torrents by librqbit,
-/// covering both UDP and HTTP(S) so bare magnet links and UDP-restricted
-/// networks can still discover peers without relying solely on DHT.
+/// covering both UDP and HTTP so bare magnet links, sparse older anime swarms,
+/// and UDP-restricted networks can still discover peers without relying solely
+/// on DHT.
 const DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
@@ -25,12 +28,19 @@ const DEFAULT_TRACKERS: &[&str] = &[
     "udp://exodus.desync.com:6969/announce",
     "udp://open.demonii.com:1337/announce",
     "udp://tracker.dler.org:6969/announce",
-    "https://tracker.tamersunion.org:443/announce",
+    "udp://tracker.filemail.com:6969/announce",
     "http://tracker.opentrackr.org:1337/announce",
+    "http://nyaa.tracker.wf:7777/announce",
     "http://t.nyaatracker.com/announce",
     "http://tracker.mywaifu.best:6969/announce",
-    "http://open.acgnxtracker.com:80/announce",
+    "http://tracker.dler.org:6969/announce",
+    "http://tracker.qu.ax:6969/announce",
+    "http://tracker.renfei.net:8080/announce",
 ];
+
+/// Dynamic TCP port range for incoming peer connections (avoids 6881..6889
+/// which some ISPs and older trackers throttle or reject).
+const DEFAULT_LISTEN_PORT_RANGE: std::ops::Range<u16> = 4240..4340;
 
 /// Maximum time to wait for interactive torrent preview metadata lookup.
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
@@ -131,16 +141,30 @@ fn session() -> Result<Arc<Session>> {
         .ok_or_else(|| "downloads have not started".to_string())
 }
 
-/// An error and what caused it, in one line.
-fn chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
+fn session_options(
+    session: &Path,
+    listen_port_range: Option<std::ops::Range<u16>>,
+    enable_upnp_port_forwarding: bool,
+) -> SessionOptions {
+    SessionOptions {
+        fastresume: true,
+        persistence: Some(SessionPersistenceConfig::Json {
+            folder: Some(session.to_path_buf()),
+        }),
+        disable_dht_persistence: cfg!(target_os = "android"),
+        // librqbit keeps the DHT, with its port, in one file for
+        // every program using it; another one running (NipaPlay)
+        // holds that port and this session could not start. This
+        // session's DHT lives with its tasks.
+        dht_config: Some(librqbit::dht::PersistentDhtConfig {
+            config_filename: Some(session.join("dht.json")),
+            ..Default::default()
+        }),
+        listen_port_range,
+        enable_upnp_port_forwarding,
+        trackers: default_trackers(),
+        ..Default::default()
     }
-    message
 }
 
 /// Start the session, its tasks kept in `session` and resumed; `folder`
@@ -160,28 +184,25 @@ pub fn start(session: &Path, folder: &Path) -> Result<()> {
     std::fs::create_dir_all(session)
         .map_err(|error| format!("create {}: {error}", session.display()))?;
     let started = engine.runtime.block_on(async {
-        Session::new_with_opts(
-            folder.to_path_buf(),
-            SessionOptions {
-                fastresume: true,
-                persistence: Some(SessionPersistenceConfig::Json {
-                    folder: Some(session.to_path_buf()),
-                }),
-                disable_dht_persistence: cfg!(target_os = "android"),
-                // librqbit keeps the DHT, with its port, in one file for
-                // every program using it; another one running (NipaPlay)
-                // holds that port and this session could not start. This
-                // session's DHT lives with its tasks.
-                dht_config: Some(librqbit::dht::PersistentDhtConfig {
-                    config_filename: Some(session.join("dht.json")),
-                    ..Default::default()
-                }),
-                trackers: default_trackers(),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|error| format!("start the torrent session: {error:#}"))
+        let with_listener = session_options(session, Some(DEFAULT_LISTEN_PORT_RANGE), true);
+        match Session::new_with_opts(folder.to_path_buf(), with_listener).await {
+            Ok(started) => Ok(started),
+            Err(error) if format!("{error:#}").contains("error listening on TCP") => {
+                // Incoming TCP listener binding happens before DHT and persistence
+                // init in librqbit, so falling back here is clean and keeps
+                // downloads operational in sandboxed or port-exhausted environments.
+                eprintln!(
+                    "erika-torrent: incoming TCP listener unavailable ({error:#}); falling back to outbound-only mode"
+                );
+                let outbound_only = session_options(session, None, false);
+                Session::new_with_opts(folder.to_path_buf(), outbound_only)
+                    .await
+                    .map_err(|fallback_error| {
+                        format!("start the torrent session: {fallback_error:#}")
+                    })
+            }
+            Err(error) => Err(format!("start the torrent session: {error:#}")),
+        }
     })?;
     *api = Some(Api::new(Arc::clone(&started), None));
     *engine
@@ -325,16 +346,35 @@ pub fn preview_file(path: &Path) -> Result<Preview> {
     preview(list_only(add, None)?, Vec::new(), fallback)
 }
 
+fn existing_task_by_hash(session: &Session, info_hash: librqbit::dht::Id20) -> Option<AddOutcome> {
+    let handle = session.get(librqbit::api::TorrentIdOrHash::Hash(info_hash))?;
+    Some(AddOutcome::AlreadyExists {
+        id: handle.id(),
+        finished: handle.stats().finished,
+    })
+}
+
 /// Resolve and add a magnet link or HTTP(S) `.torrent` URL into `folder`.
-pub fn add_link(link: &str, folder: &Path, own_folder: bool) -> Result<usize> {
-    let preview = read_link_with_timeout(link, ADD_METADATA_TIMEOUT)?;
+pub fn add_link(link: &str, folder: &Path, own_folder: bool) -> Result<AddOutcome> {
+    let trimmed = link.trim();
+    if is_magnet(trimmed) {
+        let magnet =
+            Magnet::parse(trimmed).map_err(|error| format!("not a magnet link: {error:#}"))?;
+        if let Some(info_hash) = magnet.as_id20() {
+            let session = session()?;
+            if let Some(existing) = existing_task_by_hash(&session, info_hash) {
+                return Ok(existing);
+            }
+        }
+    }
+    let preview = read_link_with_timeout(trimmed, ADD_METADATA_TIMEOUT)?;
     add(&preview, folder, own_folder)
 }
 
 /// Download what `preview` read into `folder`, or into a folder of its own
-/// there. Returns the task.
-pub fn add(preview: &Preview, folder: &Path, own_folder: bool) -> Result<usize> {
-    let api = api()?;
+/// there. Returns whether a new task was created or an existing one matched.
+pub fn add(preview: &Preview, folder: &Path, own_folder: bool) -> Result<AddOutcome> {
+    let session = session()?;
     let output = if own_folder {
         folder.join(&preview.folder_name)
     } else {
@@ -351,13 +391,19 @@ pub fn add(preview: &Preview, folder: &Path, own_folder: bool) -> Result<usize> 
     let response = engine()
         .runtime
         .block_on(async {
-            api.api_add_torrent(AddTorrent::from_bytes(torrent), Some(options))
+            session
+                .add_torrent(AddTorrent::from_bytes(torrent), Some(options))
                 .await
         })
-        .map_err(|error| format!("add the torrent: {}", chain(&error)))?;
-    response
-        .id
-        .ok_or_else(|| "librqbit answered no task".to_string())
+        .map_err(|error| format!("add the torrent: {error:#}"))?;
+    match response {
+        AddTorrentResponse::Added(id, _) => Ok(AddOutcome::Added(id)),
+        AddTorrentResponse::AlreadyManaged(id, handle) => Ok(AddOutcome::AlreadyExists {
+            id,
+            finished: handle.stats().finished,
+        }),
+        AddTorrentResponse::ListOnly(_) => Err("librqbit answered no task".to_string()),
+    }
 }
 
 /// The tasks, in the order they were added.
@@ -522,5 +568,14 @@ mod tests {
                 .iter()
                 .any(|u| u.scheme() == "http" || u.scheme() == "https")
         );
+        assert!(
+            !DEFAULT_TRACKERS
+                .iter()
+                .any(|raw| raw.contains("tamersunion.org") || raw.contains("open.acgnxtracker.com"))
+        );
+        assert!(DEFAULT_TRACKERS.contains(&"http://nyaa.tracker.wf:7777/announce"));
+        assert!(DEFAULT_TRACKERS.contains(&"http://tracker.opentrackr.org:1337/announce"));
+        assert!(DEFAULT_TRACKERS.contains(&"http://tracker.mywaifu.best:6969/announce"));
+        assert!(DEFAULT_TRACKERS.contains(&"udp://exodus.desync.com:6969/announce"));
     }
 }

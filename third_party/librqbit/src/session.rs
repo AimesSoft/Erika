@@ -1126,7 +1126,8 @@ impl Session {
             .or_else(|| self.default_storage_factory.as_ref().map(|f| f.clone_box()))
             .unwrap_or_else(|| FilesystemStorageFactory::default().boxed());
 
-        let id = if let Some(id) = opts.preferred_id {
+        let preferred_id = opts.preferred_id;
+        let mut id = if let Some(id) = preferred_id {
             id
         } else if let Some(p) = self.persistence.as_ref() {
             p.next_id().await?
@@ -1137,14 +1138,32 @@ impl Session {
 
         let (managed_torrent, metadata) = {
             let mut g = self.db.write();
-            if let Some((id, handle)) = g.torrents.iter().find_map(|(eid, t)| {
-                if t.info_hash() == info_hash || *eid == id {
+            if let Some((eid, handle)) = g.torrents.iter().find_map(|(eid, t)| {
+                if t.info_hash() == info_hash {
                     Some((*eid, t.clone()))
                 } else {
                     None
                 }
             }) {
-                return Ok(AddTorrentResponse::AlreadyManaged(id, handle));
+                return Ok(AddTorrentResponse::AlreadyManaged(eid, handle));
+            }
+
+            if g.torrents.contains_key(&id) {
+                if preferred_id.is_some() {
+                    bail!("torrent id {id} is already in use by another torrent");
+                }
+                id = g
+                    .torrents
+                    .keys()
+                    .copied()
+                    .max()
+                    .map(|max| max.saturating_add(1))
+                    .unwrap_or(0)
+                    .max(id.saturating_add(1));
+            }
+            if self.persistence.is_none() {
+                self.next_id
+                    .fetch_max(id.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
             }
 
             let span = error_span!(parent: self.rs(), "torrent", id);

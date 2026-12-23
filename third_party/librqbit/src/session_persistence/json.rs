@@ -1,4 +1,9 @@
-use std::{any::TypeId, collections::HashMap, path::PathBuf};
+use std::{
+    any::TypeId,
+    collections::HashMap,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use crate::{
     api::TorrentIdOrHash,
@@ -29,6 +34,7 @@ pub struct JsonSessionPersistenceStore {
     output_folder: PathBuf,
     db_filename: PathBuf,
     db_content: tokio::sync::RwLock<SerializedSessionDatabase>,
+    next_id: AtomicUsize,
 }
 
 impl std::fmt::Debug for JsonSessionPersistenceStore {
@@ -49,7 +55,7 @@ impl JsonSessionPersistenceStore {
                 )
             })?;
 
-        let db = match tokio::fs::File::open(&db_filename).await {
+        let db: SerializedSessionDatabase = match tokio::fs::File::open(&db_filename).await {
             Ok(f) => {
                 let mut buf = Vec::new();
                 let mut rdr = tokio::io::BufReader::new(f);
@@ -63,10 +69,19 @@ impl JsonSessionPersistenceStore {
             }
         };
 
+        let initial_next_id = db
+            .torrents
+            .keys()
+            .copied()
+            .max()
+            .map(|max| max.saturating_add(1))
+            .unwrap_or(0);
+
         Ok(Self {
             db_filename,
             output_folder,
             db_content: tokio::sync::RwLock::new(db),
+            next_id: AtomicUsize::new(initial_next_id),
         })
     }
 
@@ -177,6 +192,8 @@ impl JsonSessionPersistenceStore {
             }
         }
 
+        self.next_id
+            .fetch_max(id.saturating_add(1), Ordering::Relaxed);
         self.db_content.write().await.torrents.insert(id, st);
         self.flush().await?;
 
@@ -247,16 +264,7 @@ impl BitVFactory for JsonSessionPersistenceStore {
 #[async_trait]
 impl SessionPersistenceStore for JsonSessionPersistenceStore {
     async fn next_id(&self) -> anyhow::Result<TorrentId> {
-        Ok(self
-            .db_content
-            .read()
-            .await
-            .torrents
-            .keys()
-            .copied()
-            .max()
-            .map(|max| max + 1)
-            .unwrap_or(0))
+        Ok(self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
     async fn delete(&self, id: TorrentId) -> anyhow::Result<()> {
@@ -336,5 +344,178 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
         torrent: &ManagedTorrentHandle,
     ) -> anyhow::Result<()> {
         self.update_db(id, torrent, false).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Session, SessionOptions};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    fn one_file_torrent_bytes(name: &str, seed: u8) -> Vec<u8> {
+        let piece = 16_384u64;
+        let length = 16_384u64;
+        let mut info = Vec::new();
+        info.extend_from_slice(
+            format!(
+                "d6:lengthi{length}e4:name{}:{name}12:piece lengthi{piece}e6:pieces20:",
+                name.len(),
+            )
+            .as_bytes(),
+        );
+        info.extend(std::iter::repeat_n(seed, 20));
+        info.push(b'e');
+        let mut torrent = b"d8:announce22:http://127.0.0.1:1/ann4:info".to_vec();
+        torrent.extend(info);
+        torrent.push(b'e');
+        torrent
+    }
+
+    #[tokio::test]
+    async fn next_id_is_atomic_and_monotonic_across_concurrent_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            JsonSessionPersistenceStore::new(dir.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let store = Arc::clone(&store);
+            handles.push(tokio::spawn(async move { store.next_id().await.unwrap() }));
+        }
+        let mut ids = Vec::with_capacity(32);
+        for handle in handles {
+            ids.push(handle.await.unwrap());
+        }
+        let unique: HashSet<TorrentId> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 32);
+        assert_eq!(*unique.iter().min().unwrap(), 0);
+        assert_eq!(*unique.iter().max().unwrap(), 31);
+    }
+
+    #[tokio::test]
+    async fn next_id_starts_after_max_persisted_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = SerializedSessionDatabase::default();
+        db.torrents.insert(
+            0,
+            SerializedTorrent {
+                info_hash: Id20::new([1u8; 20]),
+                torrent_bytes: Default::default(),
+                trackers: Default::default(),
+                output_folder: dir.path().to_path_buf(),
+                only_files: None,
+                is_paused: true,
+            },
+        );
+        db.torrents.insert(
+            5,
+            SerializedTorrent {
+                info_hash: Id20::new([2u8; 20]),
+                torrent_bytes: Default::default(),
+                trackers: Default::default(),
+                output_folder: dir.path().to_path_buf(),
+                only_files: None,
+                is_paused: true,
+            },
+        );
+        std::fs::write(
+            dir.path().join("session.json"),
+            serde_json::to_vec(&db).unwrap(),
+        )
+        .unwrap();
+
+        let store = JsonSessionPersistenceStore::new(dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(store.next_id().await.unwrap(), 6);
+        assert_eq!(store.next_id().await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_adds_with_json_persistence_never_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().join("downloads");
+        let persistence_dir = dir.path().join("persistence");
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        let session = Session::new_with_opts(
+            downloads.clone(),
+            SessionOptions {
+                disable_dht: true,
+                persistence: Some(crate::SessionPersistenceConfig::Json {
+                    folder: Some(persistence_dir.clone()),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let torrents: Vec<Vec<u8>> = (0..12u8)
+            .map(|idx| one_file_torrent_bytes(&format!("episode-{idx:02}.mkv"), idx + 1))
+            .collect();
+
+        let mut tasks = Vec::new();
+        for (idx, bytes) in torrents.iter().cloned().enumerate() {
+            let session = Arc::clone(&session);
+            let out = downloads.join(format!("show-{idx:02}"));
+            tasks.push(tokio::spawn(async move {
+                session
+                    .add_torrent(
+                        AddTorrent::from_bytes(bytes),
+                        Some(AddTorrentOptions {
+                            paused: true,
+                            overwrite: true,
+                            output_folder: Some(out.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .unwrap()
+            }));
+        }
+
+        let mut added_ids = HashSet::new();
+        for task in tasks {
+            match task.await.unwrap() {
+                AddTorrentResponse::Added(id, _) => {
+                    assert!(added_ids.insert(id), "duplicate id {id} assigned");
+                }
+                AddTorrentResponse::AlreadyManaged(id, _) => {
+                    panic!("distinct torrent was erroneously reported as AlreadyManaged({id})");
+                }
+                AddTorrentResponse::ListOnly(_) => panic!("unexpected ListOnly response"),
+            }
+        }
+        assert_eq!(added_ids.len(), torrents.len());
+
+        // Re-adding an already-managed torrent still returns AlreadyManaged with its original ID.
+        let dup = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrents[0].clone()),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    overwrite: true,
+                    output_folder: Some(downloads.join("show-00").to_string_lossy().into_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(dup, AddTorrentResponse::AlreadyManaged(_, _)));
+
+        // Persisted session.json holds all 12 distinct torrents.
+        let persisted: SerializedSessionDatabase = serde_json::from_slice(
+            &std::fs::read(persistence_dir.join("session.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.torrents.len(), torrents.len());
+
+        session.stop().await;
     }
 }

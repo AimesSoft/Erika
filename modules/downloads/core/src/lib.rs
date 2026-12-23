@@ -14,7 +14,7 @@ use erika_downloads_protocol::downloads::{
     self, AddProblem, AddSheet, DataSize, DownloadNotice, DownloadTab, DownloadTask, DownloadVideo,
     PreviewFile, SavePlace, State, field_index,
 };
-use erika_torrent::{Preview, Task, TaskFile, TaskState};
+use erika_torrent::{AddOutcome, Preview, Task, TaskFile, TaskState};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,7 @@ enum Done {
     /// A torrent read for the sheet: originating session, which reading, from what, and it.
     Read(Option<String>, u64, String, erika_torrent::Result<Preview>),
     /// A task added, for the originating session and the pending row it replaces.
-    Added(Option<String>, u64, erika_torrent::Result<usize>),
+    Added(Option<String>, u64, erika_torrent::Result<AddOutcome>),
 }
 
 /// Per-session state and sheet preview runtime isolated from the primary session.
@@ -995,18 +995,37 @@ impl DownloadsEngine {
                         self.starting = false;
                     }
                     self.pending.retain(|pending| pending.key != key);
-                    let notice = match result {
-                        Ok(_) => DownloadNotice::Added,
-                        Err(detail) => DownloadNotice::Failed { detail },
+                    self.read_tasks();
+                    let (notice, show_completed) = match result {
+                        Ok(AddOutcome::Added(_)) => (DownloadNotice::Added, false),
+                        Ok(AddOutcome::AlreadyExists { id, finished }) => {
+                            let is_finished = finished
+                                || self.tasks.iter().any(|task| {
+                                    task.id == id
+                                        && (task.finished
+                                            || self.finished.contains(&task.info_hash))
+                                });
+                            if is_finished {
+                                (DownloadNotice::AlreadyCompleted, true)
+                            } else {
+                                (DownloadNotice::AlreadyExists, false)
+                            }
+                        }
+                        Err(detail) => (DownloadNotice::Failed { detail }, false),
+                    };
+                    let apply = |this: &mut Self| {
+                        if show_completed {
+                            this.state.tab = DownloadTab::Completed;
+                        }
+                        this.notify(notice);
                     };
                     match session {
-                        None => self.notify(notice),
+                        None => apply(self),
                         Some(sid) if self.remote_sessions.contains_key(&sid) => {
-                            self.with_session(Some(&sid), |this| this.notify(notice));
+                            self.with_session(Some(&sid), apply);
                         }
                         Some(_) => {}
                     }
-                    self.read_tasks();
                 }
             }
         }
@@ -1753,5 +1772,69 @@ mod tests {
             engine.state.notice,
             Some(DownloadNotice::Failed { .. })
         ));
+    }
+
+    #[test]
+    fn duplicate_add_outcomes_distinguish_new_active_and_completed_tasks() {
+        let mut engine = DownloadsEngine::default();
+        engine.place = PathBuf::from("/downloads/Erika");
+        let hash_done = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        engine.tasks = vec![
+            sample_task(0, "1111111111111111111111111111111111111111", &engine.place.join("A"), false, 10),
+            sample_task(1, hash_done, &engine.place.join("B"), false, 0),
+        ];
+        engine.finished.insert(hash_done.into());
+
+        // 1) Newly added task -> Added notice, stays on Active tab.
+        engine.state.tab = DownloadTab::Active;
+        engine.inbox.lock().unwrap().push(Done::Added(
+            None,
+            1,
+            Ok(AddOutcome::Added(2)),
+        ));
+        assert!(engine.take_done());
+        assert_eq!(engine.state.notice, Some(DownloadNotice::Added));
+        assert_eq!(engine.state.tab, DownloadTab::Active);
+
+        // 2) Existing active task -> AlreadyExists notice, stays on Active tab.
+        engine.inbox.lock().unwrap().push(Done::Added(
+            None,
+            2,
+            Ok(AddOutcome::AlreadyExists {
+                id: 0,
+                finished: false,
+            }),
+        ));
+        assert!(engine.take_done());
+        assert_eq!(engine.state.notice, Some(DownloadNotice::AlreadyExists));
+        assert_eq!(engine.state.tab, DownloadTab::Active);
+
+        // 3) Existing completed task (reported finished by librqbit) -> AlreadyCompleted & switches tab.
+        engine.inbox.lock().unwrap().push(Done::Added(
+            None,
+            3,
+            Ok(AddOutcome::AlreadyExists {
+                id: 0,
+                finished: true,
+            }),
+        ));
+        assert!(engine.take_done());
+        assert_eq!(engine.state.notice, Some(DownloadNotice::AlreadyCompleted));
+        assert_eq!(engine.state.tab, DownloadTab::Completed);
+
+        // 4) Existing task still initializing after restart (`finished: false`),
+        //    but already recorded in `self.finished` -> AlreadyCompleted & switches tab.
+        engine.state.tab = DownloadTab::Active;
+        engine.inbox.lock().unwrap().push(Done::Added(
+            None,
+            4,
+            Ok(AddOutcome::AlreadyExists {
+                id: 1,
+                finished: false,
+            }),
+        ));
+        assert!(engine.take_done());
+        assert_eq!(engine.state.notice, Some(DownloadNotice::AlreadyCompleted));
+        assert_eq!(engine.state.tab, DownloadTab::Completed);
     }
 }

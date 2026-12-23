@@ -60,3 +60,25 @@ fragmentation was fixed:
 Covered by unit tests in `src/chunk_tracker.rs`, `src/peer_connection.rs`, and
 `src/torrent_state/live/live_tests.rs`.
 
+## Atomic ID allocation for concurrent torrent additions
+
+`JsonSessionPersistenceStore::next_id()` previously scanned
+`db_content.torrents.keys().max() + 1` without reserving the returned ID.
+Because `Session::add_torrent_internal` called `p.next_id().await` before
+acquiring `self.db.write()` and only wrote to persistence after releasing the
+lock, two distinct torrents added concurrently received the same ID; the second
+hit `*eid == id` in `self.db.write()` and was silently dropped as
+`AddTorrentResponse::AlreadyManaged` with the first torrent's handle.
+
+- `src/session_persistence/json.rs`: `JsonSessionPersistenceStore` now keeps an
+  `AtomicUsize` `next_id` initialized from `max(persisted_ids) + 1` (or `0`),
+  advances it atomically in `next_id()`, and updates it with `fetch_max(id + 1)`
+  when `update_db` stores an explicit ID.
+- `src/session.rs`: `Session::add_torrent_internal` now returns
+  `AlreadyManaged` only when `info_hash` matches. An explicit `preferred_id`
+  collision with a different torrent fails with an error, and an auto-assigned
+  ID collision with an existing slot advances past the occupied ID under the
+  write lock instead of misclassifying a distinct torrent as `AlreadyManaged`.
+
+Covered by unit tests in `src/session_persistence/json.rs`.
+

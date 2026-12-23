@@ -80,6 +80,24 @@ pub struct Task {
     pub error: Option<String>,
 }
 
+/// Outcome of adding a torrent to the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddOutcome {
+    /// A new download task was created.
+    Added(usize),
+    /// A task with the same info hash is already managed by the session.
+    AlreadyExists { id: usize, finished: bool },
+}
+
+impl AddOutcome {
+    /// The librqbit task identifier.
+    pub fn id(self) -> usize {
+        match self {
+            Self::Added(id) | Self::AlreadyExists { id, .. } => id,
+        }
+    }
+}
+
 /// A torrent read before it is added: what it would download.
 #[derive(Clone, Debug)]
 pub struct Preview {
@@ -169,10 +187,10 @@ mod unavailable {
     pub fn preview_file(_path: &Path) -> Result<Preview> {
         none()
     }
-    pub fn add(_preview: &Preview, _folder: &Path, _own_folder: bool) -> Result<usize> {
+    pub fn add(_preview: &Preview, _folder: &Path, _own_folder: bool) -> Result<AddOutcome> {
         none()
     }
-    pub fn add_link(_link: &str, _folder: &Path, _own_folder: bool) -> Result<usize> {
+    pub fn add_link(_link: &str, _folder: &Path, _own_folder: bool) -> Result<AddOutcome> {
         none()
     }
     pub fn tasks() -> Vec<Task> {
