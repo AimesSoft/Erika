@@ -140,17 +140,33 @@ impl Client {
         year: Option<u16>,
         page: u32,
     ) -> Result<tmdb::SearchPage> {
+        self.search_with_language(kind, query, year, page, &self.language)
+            .await
+    }
+    pub async fn search_with_language(
+        &self,
+        kind: Kind,
+        query: &str,
+        year: Option<u16>,
+        page: u32,
+        language: &str,
+    ) -> Result<tmdb::SearchPage> {
         if !matches!(kind, Kind::Tv | Kind::Movie)
             || query.trim().is_empty()
             || query.len() > 512
             || !(1..=500).contains(&page)
+            || language.is_empty()
+            || language.len() > 16
+            || !language
+                .bytes()
+                .all(|c| c.is_ascii_alphabetic() || c == b'-')
         {
             return Err(Error::invalid("搜索参数不正确"));
         }
         let mut params = vec![
             ("kind", kind.as_str().into()),
             ("query", query.trim().into()),
-            ("language", self.language.clone()),
+            ("language", language.into()),
             ("page", page.to_string()),
         ];
         if let Some(year) = year {

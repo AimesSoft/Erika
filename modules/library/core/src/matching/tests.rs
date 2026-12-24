@@ -481,3 +481,194 @@ fn a_name_from_another_season_requires_an_explicit_override() {
     assert!(s.view().ready);
     assert!(s.view().rows[0].destination.starts_with("S00E01"));
 }
+
+#[test]
+fn directory_season_subfolders_match_single_season_series_by_absolute_episode_number() {
+    let mut e = fixture(&[
+        "Season 2/[Anime Time] Fullmetal Alchemist - 014.mkv",
+        "Season 2/[Anime Time] Fullmetal Alchemist - 015.mkv",
+        "Season 4/[Anime Time] Fullmetal Alchemist - 051.mkv",
+    ]);
+    let single_season_work = tmdb::parse_work(
+        Kind::Tv,
+        37863,
+        &json!({
+            "id": 37863,
+            "name": "钢之炼金术师",
+            "original_name": "鋼の錬金術師",
+            "first_air_date": "2003-10-04",
+            "seasons": [
+                {"id": 378630, "season_number": 0, "name": "特别篇"},
+                {"id": 378631, "season_number": 1, "name": "第 1 季", "air_date": "2003-10-04"}
+            ]
+        }),
+    )
+    .unwrap();
+    let s1 = tmdb::parse_season(
+        &single_season_work,
+        1,
+        &json!({
+            "id": 378631,
+            "season_number": 1,
+            "name": "第 1 季",
+            "episodes": (1..=51)
+                .map(|n| json!({
+                    "id": 3786300 + n,
+                    "season_number": 1,
+                    "episode_number": n,
+                    "name": format!("第 {n} 话")
+                }))
+                .collect::<Vec<_>>()
+        }),
+    )
+    .unwrap();
+    let s = e.session.as_mut().unwrap();
+    assert!(s.videos.iter().all(|v| v.hints.season_from_directory));
+    s.selected = Some(single_season_work.node.clone());
+    s.work = Some(single_season_work.clone());
+    s.selected_season = s1.node.id.0.clone();
+    s.season = Some(s1.clone());
+
+    let view = s.view();
+    assert!(view.ready, "directory Season 2-4 with absolute 014/015/051 should match S01");
+    assert_eq!(view.bad_count, 0);
+    assert!(view.rows[0].destination.starts_with("S01E14"));
+    assert!(view.rows[1].destination.starts_with("S01E15"));
+    assert!(view.rows[2].destination.starts_with("S01E51"));
+
+    // Explicit `S02E01` in filename must still be rejected on the same single-season work.
+    let mut explicit = fixture(&["Season 2/Fullmetal Alchemist S02E01.mkv"]);
+    let es = explicit.session.as_mut().unwrap();
+    assert!(!es.videos[0].hints.season_from_directory);
+    es.selected = Some(single_season_work.node.clone());
+    es.work = Some(single_season_work);
+    es.selected_season = s1.node.id.0.clone();
+    es.season = Some(s1);
+    assert!(!es.view().ready);
+    assert!(matches!(
+        &es.view().rows[0].note,
+        MatchNote::Invalid { reason } if reason.contains("S02")
+    ));
+}
+
+#[test]
+fn danmaku_bridge_batch_binds_whole_season_preserves_manual_and_caches_for_later_episodes() {
+    use erika_library_protocol::library::Engine;
+    let mut e = fixture(&[
+        "Season 1/[Anime Time] Fullmetal Alchemist - 001.mkv",
+        "Season 2/[Anime Time] Fullmetal Alchemist - 015.mkv",
+        "Season 4/[Anime Time] Fullmetal Alchemist - 051.mkv",
+    ]);
+    let single_season_work = tmdb::parse_work(
+        Kind::Tv,
+        37863,
+        &json!({
+            "id": 37863,
+            "name": "钢之炼金术师",
+            "original_name": "鋼の錬金術師",
+            "first_air_date": "2003-10-04",
+            "seasons": [
+                {"id": 378631, "season_number": 1, "name": "第 1 季", "air_date": "2003-10-04"}
+            ]
+        }),
+    )
+    .unwrap();
+    let s1 = tmdb::parse_season(
+        &single_season_work,
+        1,
+        &json!({
+            "id": 378631,
+            "season_number": 1,
+            "name": "第 1 季",
+            "episodes": (1..=51)
+                .map(|n| json!({
+                    "id": 3786300 + n,
+                    "season_number": 1,
+                    "episode_number": n,
+                    "name": format!("第 {n} 话")
+                }))
+                .collect::<Vec<_>>()
+        }),
+    )
+    .unwrap();
+    let f1 = e.session.as_ref().unwrap().videos[0].file.unwrap();
+    let f15 = e.session.as_ref().unwrap().videos[1].file.unwrap();
+    let f51 = e.session.as_ref().unwrap().videos[2].file.unwrap();
+
+    // Give ep15 a manual danmaku binding before confirming content.
+    let manual_f15 = e
+        .db
+        .catalog_set_danmaku(&DanmakuBinding {
+            file: f15,
+            reference: ProviderRef {
+                provider: Provider::Dandanplay,
+                scope: String::new(),
+                kind: Kind::Episode,
+                id: "88888888".into(),
+            },
+            media: None,
+            manual: true,
+            fingerprint_verified: false,
+            shift_seconds: 0.0,
+            user_shift_seconds: 0.5,
+            revision: 0,
+            display: None,
+        })
+        .unwrap();
+
+    let s = e.session.as_mut().unwrap();
+    s.selected = Some(single_season_work.node.clone());
+    s.work = Some(single_season_work);
+    s.selected_season = s1.node.id.0.clone();
+    s.season = Some(s1.clone());
+    e.match_confirm().unwrap();
+    assert!(e.session.is_none());
+
+    // Deliver the background dandanplay bridge result for S01.
+    let bridge = erika_dandanplay::catalog::DandanplayBridge {
+        reference: ProviderRef {
+            provider: Provider::Dandanplay,
+            scope: String::new(),
+            kind: Kind::Subject,
+            id: "136".into(),
+        },
+        details: erika_dandanplay::catalog::Details {
+            anime_id: 136,
+            anime_title: "钢之炼金术师".into(),
+            episodes: (1..=51)
+                .map(|n| erika_dandanplay::catalog::Episode {
+                    episode_id: 1360000 + n,
+                    episode_number: n.to_string(),
+                    episode_title: format!("第 {n} 话"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    };
+    e.inbox
+        .lock()
+        .unwrap()
+        .push(crate::Done::DanmakuBridge(s1.node.id.clone(), Some(bridge)));
+    e.wake();
+
+    assert_eq!(
+        e.db.catalog_danmaku(f1).unwrap().unwrap().reference.id,
+        "1360001"
+    );
+    assert_eq!(
+        e.db.catalog_danmaku(f51).unwrap().unwrap().reference.id,
+        "1360051"
+    );
+    // Manual danmaku binding on ep15 is untouched.
+    assert_eq!(e.db.catalog_danmaku(f15).unwrap().unwrap(), manual_f15);
+    // ProviderLink persisted on S01 for future reuse.
+    assert!(
+        e.db.catalog_links(&s1.node.id)
+            .unwrap()
+            .iter()
+            .any(|l| l.reference.provider == Provider::Dandanplay && l.reference.id == "136")
+    );
+    // Cached bridge is ready for any newly bound episodes without re-querying.
+    assert!(e.danmaku_bridge_cache.get(&s1.node.id).is_some_and(Option::is_some));
+}

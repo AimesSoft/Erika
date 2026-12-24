@@ -33,6 +33,7 @@ pub mod account_sync;
 mod account_sync_contract;
 pub mod catalog;
 pub mod catalog_context;
+pub mod catalog_danmaku;
 mod catalog_identity;
 pub mod catalog_images;
 mod catalog_mark;

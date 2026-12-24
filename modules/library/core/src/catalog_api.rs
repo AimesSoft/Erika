@@ -630,6 +630,12 @@ impl LibraryEngine {
         };
         match result {
             Ok(job) => {
+                if may_change
+                    && job.state == "bound"
+                    && let Some(file) = job.file
+                {
+                    self.trigger_danmaku_bridge_for_files([file], false);
+                }
                 may_change && !matches!(job.state.as_str(), "stale" | "failed" | "cancelled")
             }
             Err(e) => {

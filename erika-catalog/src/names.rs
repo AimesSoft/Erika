@@ -9,6 +9,10 @@ pub struct NameHints {
     pub titles: Vec<String>,
     pub year: Option<u16>,
     pub season: Option<u32>,
+    /// True when `season` was inherited from a parent directory (e.g. `Season 2/`)
+    /// rather than written explicitly in the video filename (`S02E15`).
+    #[serde(default)]
+    pub season_from_directory: bool,
     pub episodes: Vec<u32>,
     pub absolute: Option<u32>,
     pub special_label: Option<String>,
@@ -285,8 +289,9 @@ pub fn sequel_base(title: &str) -> Option<(String, Option<u32>)> {
 pub fn with_directory(name: &str, directory: &str) -> NameHints {
     let mut hints = parse(name);
     let directory = parse(directory);
-    if hints.season.is_none() {
+    if hints.season.is_none() && directory.season.is_some() {
         hints.season = directory.season;
+        hints.season_from_directory = true;
     }
     if hints.year.is_none() {
         hints.year = directory.year;
@@ -376,16 +381,19 @@ mod tests {
     fn file_position_wins_over_directory() {
         let h = with_directory("Show S00E01.mkv", "Show Season 2");
         assert_eq!(h.season, Some(0));
-        assert_eq!(
-            with_directory("Show - 03.mkv", "Show Season 2").season,
-            Some(2)
-        );
+        assert!(!h.season_from_directory);
+        let from_dir = with_directory("Show - 03.mkv", "Show Season 2");
+        assert_eq!(from_dir.season, Some(2));
+        assert!(from_dir.season_from_directory);
+        assert_eq!(from_dir.absolute, Some(3));
         let h = parse("[ANi] 侦探已经死了 第二季 - 01 [1080P].mp4");
         assert_eq!(h.season, Some(2));
+        assert!(!h.season_from_directory);
         assert_eq!(h.episodes, [1]);
         assert_eq!(h.titles[0], "侦探已经死了");
         let h = with_directory("[LoliHouse] Show - 04 [WebRip].mkv", "青之芦苇 第二季");
         assert_eq!(h.season, Some(2));
+        assert!(h.season_from_directory);
         assert!(h.titles.iter().any(|t| t == "青之芦苇"));
     }
     #[test]

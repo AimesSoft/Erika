@@ -381,6 +381,7 @@ impl ErikaEngine {
             .catalog_apply(&nodes, &[], &[binding], &[])
             .map_err(command_error)?;
         self.match_revision += 1;
+        self.danmaku_bridge_attempted.retain(|(f, _)| *f != file);
         self.show_catalog(file).map_err(command_error)?;
         self.state.matching.open = false;
         self.notify(Notice::Matched { title: item.title });

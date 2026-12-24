@@ -223,11 +223,13 @@ impl LibraryEngine {
             .catalog_apply_selection(&plan.addresses, &plan.nodes, &plan.bindings)
         {
             Ok(_) => {
+                let bound_files: Vec<_> = plan.bindings.iter().map(|b| b.file).collect();
                 self.notify(crate::LibraryNotice::Matched {
-                    count: plan.bindings.len() as i64,
+                    count: bound_files.len() as i64,
                     title,
                 });
                 self.session = None;
+                self.trigger_danmaku_bridge_for_files(bound_files, true);
                 crate::library::emit::files_changed();
             }
             Err(error) => {

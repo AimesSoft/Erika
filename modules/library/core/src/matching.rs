@@ -222,15 +222,19 @@ impl Session {
         }
         let season = self.season.as_ref().ok_or("请选择季并等候分集载入")?;
         if !self.set.contains_key(&video.key)
-            && video
-                .hints
-                .season
-                .is_some_and(|s| Some(s) != season.node.season_number)
+            && let Some(hint_season) = video.hints.season
+            && Some(hint_season) != season.node.season_number
         {
-            return Err(format!(
-                "文件名属于 S{:02}，与所选季不同",
-                video.hints.season.unwrap()
-            ));
+            let allow_directory_season_fallback = video.hints.season_from_directory
+                && hint_season > 0
+                && season.node.season_number.is_some_and(|n| n > 0)
+                && !work
+                    .seasons
+                    .iter()
+                    .any(|s| s.season_number == Some(hint_season));
+            if !allow_directory_season_fallback {
+                return Err(format!("文件名属于 S{hint_season:02}，与所选季不同"));
+            }
         }
         if value.is_empty() {
             return Err("请指定实际分集；特别篇标签不能代替季和集号".into());

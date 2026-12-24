@@ -373,7 +373,8 @@ pub async fn search_work(
     }
     let mut pages = Vec::new();
     let mut last_error = None;
-    for title in queries.into_iter().take(4) {
+    let query_list: Vec<&String> = queries.into_iter().take(4).collect();
+    for title in &query_list {
         let mut title_pages = Vec::new();
         let mut title_error = None;
         for kind in &kinds {
@@ -411,7 +412,102 @@ pub async fn search_work(
     if search.accepted.is_none() && complete {
         search.accepted = continuing(client, hints, &search.candidates).await?;
     }
+    if search.accepted.is_none() && complete {
+        search.accepted =
+            verify_english_search(client, hints, &kinds, &query_list, &search.candidates).await?;
+    }
     Ok(search)
+}
+
+fn has_ascii_alphabetic(text: &str) -> bool {
+    text.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// When the client queries TMDB in a non-English locale (such as `zh-CN`), a
+/// foreign-language show (e.g. `ja`) returns localized Chinese and original
+/// Japanese titles that cannot literally match an English filename title like
+/// `Fullmetal Alchemist (2003)`. Re-verify using TMDB's `en-US` search while
+/// enforcing the exact same completeness, year, title equality and uniqueness
+/// rules.
+async fn verify_english_search(
+    client: &Client,
+    hints: &NameHints,
+    kinds: &[Kind],
+    queries: &[&String],
+    candidates: &[MediaNode],
+) -> Result<Option<ProviderRef>> {
+    if client.language.to_ascii_lowercase().starts_with("en") {
+        return Ok(None);
+    }
+    let Some(year) = hints.year else {
+        return Ok(None);
+    };
+    let year_prefix = format!("{year}-");
+    let has_verifiable_candidate = candidates.iter().any(|node| {
+        !node.original_language.eq_ignore_ascii_case("en")
+            && (node.date.starts_with(&year_prefix)
+                || (node.kind == Kind::Tv
+                    && node
+                        .date
+                        .get(..4)
+                        .and_then(|y| y.parse::<u16>().ok())
+                        .is_none_or(|y| y < year)))
+    });
+    if !has_verifiable_candidate {
+        return Ok(None);
+    }
+    let latin_queries: Vec<&String> = queries
+        .iter()
+        .copied()
+        .filter(|q| has_ascii_alphabetic(q))
+        .collect();
+    if latin_queries.is_empty() {
+        return Ok(None);
+    }
+    let mut en_pages = Vec::new();
+    let mut had_error = false;
+    for title in latin_queries {
+        let mut title_pages = Vec::new();
+        let mut title_error = false;
+        for kind in kinds {
+            match client
+                .search_with_language(*kind, title, hints.year, 1, "en-US")
+                .await
+            {
+                Ok(page) => title_pages.push(page),
+                Err(_) => {
+                    title_error = true;
+                    had_error = true;
+                }
+            }
+        }
+        let title_complete = !title_error
+            && !title_pages.is_empty()
+            && title_pages
+                .iter()
+                .all(|p| p.page == 1 && p.total_pages <= 1);
+        if title_complete {
+            let mut probe = combine_search(hints, title_pages.clone(), true);
+            if probe.accepted.is_none() {
+                probe.accepted = continuing(client, hints, &probe.candidates).await?;
+            }
+            if probe.accepted.is_some() {
+                return Ok(probe.accepted);
+            }
+        }
+        en_pages.extend(title_pages);
+    }
+    let en_complete = !had_error
+        && !en_pages.is_empty()
+        && en_pages.iter().all(|p| p.page == 1 && p.total_pages <= 1);
+    if !en_complete {
+        return Ok(None);
+    }
+    let mut search = combine_search(hints, en_pages, true);
+    if search.accepted.is_none() {
+        search.accepted = continuing(client, hints, &search.candidates).await?;
+    }
+    Ok(search.accepted)
 }
 
 fn base_titles(hints: &NameHints) -> Vec<(String, String)> {
@@ -778,12 +874,45 @@ pub async fn locate(
             reason: "作品已找到，季集位置仍需确认".into(),
         });
     };
+    let mut number = number;
     if !work.seasons.iter().any(|s| s.season_number == Some(number)) {
-        return Ok(Resolution::Pending {
-            candidates: vec![work.node],
-            recognition,
-            reason: "作品没有指定的季".into(),
-        });
+        let regular: Vec<_> = work
+            .seasons
+            .iter()
+            .filter(|s| s.season_number.is_some_and(|n| n > 0))
+            .collect();
+        let combined_later_cour = regular.len() == 1
+            && premiere_days
+                .zip(parse_days(&regular[0].date))
+                .is_some_and(|(entry, season)| entry - season > 120);
+        // Long-running single-season anime (e.g. 51-episode shows organized
+        // into `Season 2/`..`Season 4/` folders with absolute filenames like
+        // `- 015`) have only one regular TMDB season. Map onto that sole
+        // regular season only when `season` came strictly from the directory
+        // (never explicit `S02E15`/`S02E01`), the filename uses an absolute
+        // episode number past the first cour (>= 13) so relative `Season 2/01`
+        // cannot be misbound as `S01E01`, and no later-cour conflict exists.
+        let directory_absolute_fallback = !special
+            && hints.season_from_directory
+            && recognition
+                .as_ref()
+                .and_then(|r| r.season_number)
+                .is_none()
+            && numbers.len() == 1
+            && hints.absolute == Some(numbers[0])
+            && numbers[0] >= 13
+            && regular.len() == 1
+            && !combined_later_cour
+            && regular[0].season_number.is_some_and(|sole| number > sole);
+        if directory_absolute_fallback {
+            number = regular[0].season_number.unwrap();
+        } else {
+            return Ok(Resolution::Pending {
+                candidates: vec![work.node],
+                recognition,
+                reason: "作品没有指定的季".into(),
+            });
+        }
     }
     let season = client.season(&work, number).await?;
     let items: Option<Vec<_>> = numbers
@@ -1176,5 +1305,236 @@ mod tests {
         assert_eq!(mfb.nodes.len(), 1);
         assert_eq!(mfb.root.kind, Kind::Movie);
         assert_eq!(mfb.items[0].media, mfb.root.id);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_mock_metadata(
+        handler: impl Fn(&str) -> (u16, serde_json::Value) + Send + Sync + 'static,
+    ) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let handler = Arc::clone(&handler);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf) else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, data) = handler(target);
+                    let body = json!({"schema_version": 1, "data": data}).to_string();
+                    let reason = if status == 200 { "OK" } else { "Not Found" };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+        format!("http://{addr}/metadata/v1/")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn english_title_verifies_against_en_us_search_only_when_exact_and_unique() {
+        let base = spawn_mock_metadata(|target| {
+            let url = url::Url::parse(&format!("http://mock{target}")).unwrap();
+            let path = url.path().strip_prefix("/metadata/v1/").unwrap_or("");
+            let param = |k: &str| {
+                url.query_pairs()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default()
+            };
+            match path {
+                "search" => {
+                    let kind = param("kind");
+                    let lang = param("language");
+                    let query = param("query");
+                    if kind == "movie" {
+                        return (200, json!({"page": 1, "total_pages": 1, "results": []}));
+                    }
+                    if query.contains("Ambiguous") {
+                        let name = if lang == "en-US" {
+                            "Ambiguous Show"
+                        } else {
+                            "歧义作品"
+                        };
+                        return (
+                            200,
+                            json!({
+                                "page": 1,
+                                "total_pages": 1,
+                                "results": [
+                                    {"id": 1001, "name": name, "original_name": "曖昧1", "original_language": "ja", "first_air_date": "2003-04-01"},
+                                    {"id": 1002, "name": name, "original_name": "曖昧2", "original_language": "ja", "first_air_date": "2003-10-01"}
+                                ]
+                            }),
+                        );
+                    }
+                    let name = if lang == "en-US" {
+                        "Fullmetal Alchemist"
+                    } else {
+                        "钢之炼金术师"
+                    };
+                    (
+                        200,
+                        json!({
+                            "page": 1,
+                            "total_pages": 1,
+                            "results": [{
+                                "id": 37863,
+                                "name": name,
+                                "original_name": "鋼の錬金術師",
+                                "original_language": "ja",
+                                "first_air_date": "2003-10-04"
+                            }]
+                        }),
+                    )
+                }
+                _ => (404, json!({})),
+            }
+        });
+        let client = Client::new(&base, "zh-CN").unwrap();
+
+        // Exact English title + matching year + unique candidate accepts tmdb/tv/37863,
+        // while keeping Chinese candidates for display.
+        let exact = crate::names::with_directory(
+            "[Anime Time] Fullmetal Alchemist - 001.mkv",
+            "Fullmetal Alchemist (2003)",
+        );
+        let found = futures_lite::future::block_on(search_work(&client, &exact, None)).unwrap();
+        assert_eq!(found.accepted.as_ref().map(|r| r.id.as_str()), Some("37863"));
+        assert_eq!(found.candidates[0].title, "钢之炼金术师");
+
+        // Partial/fuzzy English title must still be rejected even with 1 candidate.
+        let fuzzy = crate::names::parse("Fullmetal (2003) - 001.mkv");
+        let found_fuzzy =
+            futures_lite::future::block_on(search_work(&client, &fuzzy, None)).unwrap();
+        assert!(found_fuzzy.accepted.is_none());
+
+        // Multiple exact English matches in the same year must be rejected.
+        let ambiguous = crate::names::parse("Ambiguous Show (2003) - 01.mkv");
+        let found_ambiguous =
+            futures_lite::future::block_on(search_work(&client, &ambiguous, None)).unwrap();
+        assert!(found_ambiguous.accepted.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn directory_season_with_absolute_episode_maps_to_sole_regular_season_safely() {
+        let base = spawn_mock_metadata(|target| {
+            let url = url::Url::parse(&format!("http://mock{target}")).unwrap();
+            let path = url.path().strip_prefix("/metadata/v1/").unwrap_or("");
+            match path {
+                "tmdb/tv/37863/episode_groups" => (200, json!({"id": 37863, "results": []})),
+                "tmdb/tv/37863/images" => (
+                    200,
+                    json!({"id": 37863, "posters": [], "backdrops": [], "logos": []}),
+                ),
+                "tmdb/tv/37863/seasons/1" => {
+                    let episodes: Vec<_> = (1..=51)
+                        .map(|n| {
+                            json!({
+                                "id": 3786300 + n,
+                                "name": format!("第 {n} 话"),
+                                "season_number": 1,
+                                "episode_number": n,
+                                "show_id": 37863
+                            })
+                        })
+                        .collect();
+                    (
+                        200,
+                        json!({
+                            "id": 378631,
+                            "name": "第 1 季",
+                            "season_number": 1,
+                            "episodes": episodes
+                        }),
+                    )
+                }
+                _ => (404, json!({})),
+            }
+        });
+        let client = Client::new(&base, "zh-CN").unwrap();
+        let work = tmdb::parse_work(
+            Kind::Tv,
+            37863,
+            &json!({
+                "id": 37863,
+                "name": "钢之炼金术师",
+                "original_name": "鋼の錬金術師",
+                "original_language": "ja",
+                "first_air_date": "2003-10-04",
+                "seasons": [
+                    {"id": 378630, "season_number": 0, "name": "特别篇"},
+                    {"id": 378631, "season_number": 1, "name": "第 1 季", "air_date": "2003-10-04", "episode_count": 51}
+                ]
+            }),
+        )
+        .unwrap();
+
+        // Directory `Season 2` + absolute episode `015` maps to S01E15.
+        let dir_abs = crate::names::with_directory(
+            "[Anime Time] Fullmetal Alchemist - 015 - The Ishbal Massacre.mkv",
+            "Fullmetal Alchemist (2003) Season 2",
+        );
+        assert!(dir_abs.season_from_directory);
+        let res = futures_lite::future::block_on(locate(&client, work.clone(), &dir_abs, None, "test"))
+            .unwrap();
+        let Resolution::Bound { result } = res else {
+            panic!("expected S01E15 bound, got {res:?}");
+        };
+        let bound_ep = result
+            .season
+            .as_ref()
+            .unwrap()
+            .episodes
+            .iter()
+            .find(|e| e.id == result.items[0].media)
+            .unwrap();
+        assert_eq!(bound_ep.season_number, Some(1));
+        assert_eq!(bound_ep.episode_number, Some(15));
+
+        // Explicit `S02E01` or `S02E15` in filename must still be rejected.
+        for explicit in [
+            "Fullmetal Alchemist S02E01.mkv",
+            "Fullmetal Alchemist S02E15.mkv",
+        ] {
+            let h = crate::names::with_directory(explicit, "Fullmetal Alchemist (2003) Season 2");
+            assert!(!h.season_from_directory);
+            let res =
+                futures_lite::future::block_on(locate(&client, work.clone(), &h, None, "test"))
+                    .unwrap();
+            assert!(
+                matches!(res, Resolution::Pending { reason, .. } if reason.contains("没有指定的季")),
+                "{explicit} must not map onto S01"
+            );
+        }
+
+        // `Season 2` + low relative-looking episode `01` must NOT misbind onto S01E01.
+        let low_rel = crate::names::with_directory(
+            "[Sub] Fullmetal Alchemist - 01.mkv",
+            "Fullmetal Alchemist (2003) Season 2",
+        );
+        let res_low =
+            futures_lite::future::block_on(locate(&client, work, &low_rel, None, "test")).unwrap();
+        assert!(
+            matches!(res_low, Resolution::Pending { reason, .. } if reason.contains("没有指定的季")),
+            "Season 2/01 must not misbind onto S01E01"
+        );
     }
 }

@@ -59,6 +59,10 @@ enum Done {
     Match(i64, String, Matched),
     Picker(Option<String>, matching::Reply),
     Catalog(catalog_api::Reply),
+    DanmakuBridge(
+        erika_catalog::MediaId,
+        Option<erika_dandanplay::catalog::DandanplayBridge>,
+    ),
 }
 
 /// Per-session state and browsing/matching/dialog runtime isolated from the primary session.
@@ -175,6 +179,12 @@ pub struct LibraryEngine {
     extra_dirty_fields: BTreeSet<usize>,
     active_session: Option<String>,
     remote_folders_stale: bool,
+    /// Seasons/movies currently running a background TMDB → dandanplay bridge.
+    danmaku_bridge_in_flight: HashSet<erika_catalog::MediaId>,
+    /// Cached bridge results for the current session so subsequent episodes in
+    /// the same season get `danmaku_binding` immediately with zero extra requests.
+    danmaku_bridge_cache:
+        HashMap<erika_catalog::MediaId, Option<erika_dandanplay::catalog::DandanplayBridge>>,
 }
 
 /// Run `work` on another thread, handing what it sends to the engine,
@@ -581,6 +591,8 @@ impl LibraryEngine {
             extra_dirty_fields: BTreeSet::new(),
             active_session: None,
             remote_folders_stale: false,
+            danmaku_bridge_in_flight: HashSet::new(),
+            danmaku_bridge_cache: HashMap::new(),
         };
         engine.load_recent_only();
         engine.dirty = dirty::DirtyTracker::new(&engine.state);
@@ -1893,6 +1905,11 @@ impl LibraryEngine {
                                 ) {
                                     Ok(finished) => {
                                         changed = true;
+                                        if finished.state == "bound"
+                                            && let Some(file) = finished.file
+                                        {
+                                            self.trigger_danmaku_bridge_for_files([file], false);
+                                        }
                                         if finished.state == "retry" && finished.next_attempt > 0 {
                                             self.record_retry_at(id, finished.next_attempt);
                                         }
@@ -1931,6 +1948,18 @@ impl LibraryEngine {
                     Done::Catalog(reply) => {
                         changed |= self.take_api(reply);
                     }
+                    Done::DanmakuBridge(target, bridged) => {
+                        self.danmaku_bridge_in_flight.remove(&target);
+                        if let Some(bridged) = bridged {
+                            let written = self.apply_danmaku_bridge(&target, &bridged);
+                            self.danmaku_bridge_cache.insert(target, Some(bridged));
+                            if written > 0 {
+                                changed = true;
+                            }
+                        } else {
+                            self.danmaku_bridge_cache.insert(target, None);
+                        }
+                    }
                 }
             }
         }
@@ -1944,6 +1973,89 @@ impl LibraryEngine {
             self.load_status();
         }
         true
+    }
+
+    fn apply_danmaku_bridge(
+        &self,
+        target: &erika_catalog::MediaId,
+        bridged: &erika_dandanplay::catalog::DandanplayBridge,
+    ) -> usize {
+        erika_store::catalog_danmaku::apply_danmaku_batch(
+            &self.db,
+            target,
+            &bridged.reference,
+            None,
+            |file, rev, media| {
+                erika_dandanplay::catalog::danmaku_binding_for_media(
+                    file,
+                    rev,
+                    media,
+                    &bridged.details,
+                )
+            },
+        )
+    }
+
+    /// Asynchronously bridge TMDB seasons/movies to dandanplay once per target
+    /// (deduplicating concurrent runs and reusing the session's cached
+    /// `DandanplayBridge` for subsequent episodes) to batch-populate missing
+    /// `danmaku_binding` rows without fetching comment tracks upfront.
+    pub(crate) fn trigger_danmaku_bridge_for_files(
+        &mut self,
+        files: impl IntoIterator<Item = erika_store::FileId>,
+        force_retry_miss: bool,
+    ) {
+        if erika_dandanplay::token().is_none() {
+            return;
+        }
+        let mut seen_targets = HashSet::new();
+        let mut plans = Vec::new();
+        for file in files {
+            if let Some(plan) = erika_store::catalog_danmaku::bridge_target_for_file(&self.db, file)
+                && seen_targets.insert(plan.target.clone())
+            {
+                plans.push(plan);
+            }
+        }
+        for plan in plans {
+            if let Some(cached) = self.danmaku_bridge_cache.get(&plan.target).cloned() {
+                match cached {
+                    Some(bridged) => {
+                        let _ = self.apply_danmaku_bridge(&plan.target, &bridged);
+                        continue;
+                    }
+                    None if !force_retry_miss => continue,
+                    None => {
+                        self.danmaku_bridge_cache.remove(&plan.target);
+                    }
+                }
+            }
+            if !self.danmaku_bridge_in_flight.insert(plan.target.clone()) {
+                continue;
+            }
+            let titles = erika_dandanplay::catalog::bridge_titles(&plan.work, plan.season.as_ref());
+            let target = plan.target.clone();
+            let inbox = Arc::clone(&self.inbox);
+            let waker = bern::wake::waker();
+            erika_catalog::client::spawn(async move {
+                let bridged = erika_dandanplay::catalog::resolve_dandanplay_bridge(
+                    &plan.work_ref,
+                    &titles,
+                    plan.season_number,
+                    &plan.premiere_date,
+                    plan.bangumi_subject,
+                    plan.existing_dandanplay_id.as_deref(),
+                )
+                .await;
+                inbox
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(Done::DanmakuBridge(target, bridged));
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+        }
     }
 
     /// Capture both the address identity and the binding revision before any
@@ -1991,6 +2103,7 @@ impl LibraryEngine {
                     .all(|n| n.parent == content.items[0].parent)
             {
                 hints.season = content.items[0].season_number;
+                hints.season_from_directory = false;
                 hints.episodes = content
                     .items
                     .iter()

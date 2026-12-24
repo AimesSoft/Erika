@@ -478,14 +478,13 @@ pub async fn resolve_file(
     } else {
         None
     };
-    // When dandanplay is signed out or has not indexed a newly released fansub
-    // hash yet, anime filenames rarely carry a 4-digit year. Query public
-    // Bangumi anime entries for an exact, unique title match to supply
-    // authoritative multilingual titles and premiere date while keeping TMDB
-    // strict year + uniqueness verification intact.
+    // When dandanplay is signed out or has not indexed a fansub hash yet,
+    // query public Bangumi anime entries for an exact, unique title match
+    // (disambiguated by `hints.year` when present) to supply authoritative
+    // multilingual titles and premiere date while keeping TMDB strict year +
+    // uniqueness verification intact.
     if known.is_none()
         && recognition.is_none()
-        && hints.year.is_none()
         && kind.is_none()
         && !client.is_loopback()
         && !hints.titles.is_empty()
@@ -596,6 +595,12 @@ pub(crate) fn recognition_from_bangumi_subjects(
             {
                 matched.push(subject);
             }
+        }
+        if let Some(target_year) = hints.year {
+            matched.retain(|subject| {
+                erika_catalog::resolve::earliest_premiere([subject.date.as_str()])
+                    .is_some_and(|(year, _)| year == target_year)
+            });
         }
         (matched.len() == 1).then(|| matched[0])
     };
@@ -876,19 +881,178 @@ fn classify_dandanplay_bridge(
 
 const DANDANPLAY_BRIDGE_SCAN_LIMIT: usize = 30;
 
-/// Bridge a TMDB work/season (optionally already linked to a Bangumi subject)
-/// to its unique dandanplay subject using authenticated dandanplay search.
-pub async fn bridge_dandanplay(
+/// Resolved TMDB → dandanplay bridge along with the full dandanplay episode list
+/// so callers can persist `ProviderLink` and batch-create `DanmakuBinding`s
+/// without issuing a redundant details request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DandanplayBridge {
+    pub reference: ProviderRef,
+    pub details: Details,
+}
+
+fn is_generic_season_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "specials"
+            | "special"
+            | "ova"
+            | "oad"
+            | "ona"
+            | "sp"
+            | "extra"
+            | "extras"
+            | "特别篇"
+            | "特別篇"
+            | "特典"
+            | "番外"
+            | "番外篇"
+    ) {
+        return true;
+    }
+    for prefix in ["season", "series", "part", "cour"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('s')
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix('第') {
+        let rest = rest.trim();
+        for suffix in ["季", "期", "部分", "部", "章", "クール"] {
+            if let Some(mid) = rest.strip_suffix(suffix) {
+                let mid = mid.trim();
+                if !mid.is_empty()
+                    && mid.chars().all(|c| {
+                        c.is_ascii_digit()
+                            || matches!(
+                                c,
+                                '零' | '〇'
+                                    | '一'
+                                    | '二'
+                                    | '两'
+                                    | '三'
+                                    | '四'
+                                    | '五'
+                                    | '六'
+                                    | '七'
+                                    | '八'
+                                    | '九'
+                                    | '十'
+                                    | '百'
+                            )
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Ordered titles to search dandanplay for a TMDB work/season: distinctive arc
+/// season title first (skipping generic labels like "第 1 季"), then original
+/// title and localized title.
+pub fn bridge_titles(
+    work: &erika_catalog::MediaNode,
+    season: Option<&erika_catalog::MediaNode>,
+) -> Vec<String> {
+    let mut titles = Vec::new();
+    let mut push = |value: &str| {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && !titles.iter().any(|t| t == trimmed) {
+            titles.push(trimmed.to_string());
+        }
+    };
+    if let Some(season) = season
+        && !is_generic_season_title(&season.title)
+    {
+        push(&season.title);
+    }
+    push(&work.original_title);
+    push(&work.title);
+    titles
+}
+
+async fn fetch_details_with_fallback(id: &str) -> Result<Details> {
+    match details(id, true).await {
+        Ok(d) => Ok(d),
+        Err(_) => details(id, false).await,
+    }
+}
+
+fn classify_dandanplay_subject(
     work_ref: &ProviderRef,
     titles: &[String],
+    season_number: Option<u32>,
+    premiere_date: &str,
+    expected_bgm: Option<&str>,
+    d: &Details,
+) -> Option<BridgeMatch> {
+    let bgm_match = expected_bgm.is_some_and(|expected| {
+        d.bangumi_ref().is_some_and(|r| r.id == expected)
+    });
+    if bgm_match {
+        return Some(BridgeMatch::Verified);
+    }
+    let tmdb_refs = d.tmdb_refs();
+    if tmdb_refs.contains(work_ref) {
+        return premiere_matches(premiere_date, d).then_some(BridgeMatch::Verified);
+    }
+    if expected_bgm.is_none()
+        && tmdb_refs.is_empty()
+        && strict_premiere_matches(premiere_date, d)
+        && super::bangumi::title_matches_query(&detail_titles(d), titles, season_number)
+    {
+        return Some(BridgeMatch::UnlinkedTmdbFallback);
+    }
+    None
+}
+
+/// Resolve a TMDB work/season to its unique dandanplay subject and full
+/// episode list, reusing an existing persisted `dandanplay` subject ID when
+/// present (only 1 details request). Requires a signed-in dandanplay account.
+pub async fn resolve_dandanplay_bridge(
+    work_ref: &ProviderRef,
+    titles: &[String],
+    season_number: Option<u32>,
     premiere_date: &str,
     bangumi_subject: Option<i64>,
-) -> Option<ProviderRef> {
+    existing_dandanplay_id: Option<&str>,
+) -> Option<DandanplayBridge> {
     let token = super::token()?;
+    if let Some(ddp_id) = existing_dandanplay_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(d) = fetch_details_with_fallback(ddp_id).await
+        && d.anime_id > 0
+        && premiere_matches(premiere_date, &d)
+    {
+        return Some(DandanplayBridge {
+            reference: ProviderRef {
+                provider: Provider::Dandanplay,
+                scope: String::new(),
+                kind: Kind::Subject,
+                id: d.anime_id.to_string(),
+            },
+            details: d,
+        });
+    }
     let expected_bgm = bangumi_subject
         .filter(|id| *id > 0)
         .map(|id| id.to_string());
     let mut seen_ids = std::collections::HashSet::new();
+    let mut fallback_candidates: Vec<DandanplayBridge> = Vec::new();
     for query_text in dandanplay_search_queries(titles) {
         let query = format!("?keyword={}", super::encode(&query_text));
         let Ok(reply) = read_from::<super::SearchReply>(
@@ -904,39 +1068,154 @@ pub async fn bridge_dandanplay(
         if !reply.success {
             continue;
         }
-        let mut candidates = Vec::new();
+        let mut verified: Vec<DandanplayBridge> = Vec::new();
         for item in prioritize_dandanplay_items(reply.animes, titles, DANDANPLAY_BRIDGE_SCAN_LIMIT)
         {
             if !seen_ids.insert(item.anime_id) {
                 continue;
             }
             let id_str = item.anime_id.to_string();
-            let Ok(d) = details(&id_str, true).await else {
+            let Ok(d) = fetch_details_with_fallback(&id_str).await else {
                 continue;
             };
-            let bgm_match = expected_bgm.as_deref().is_some_and(|expected| {
-                d.bangumi_ref().is_some_and(|r| r.id == expected)
-            });
-            let tmdb_match = d.tmdb_refs().contains(work_ref);
-            if !bgm_match && !tmdb_match {
+            let Some(kind) = classify_dandanplay_subject(
+                work_ref,
+                titles,
+                season_number,
+                premiere_date,
+                expected_bgm.as_deref(),
+                &d,
+            ) else {
                 continue;
+            };
+            let bridge = DandanplayBridge {
+                reference: ProviderRef {
+                    provider: Provider::Dandanplay,
+                    scope: String::new(),
+                    kind: Kind::Subject,
+                    id: id_str,
+                },
+                details: d,
+            };
+            match kind {
+                BridgeMatch::Verified => verified.push(bridge),
+                BridgeMatch::UnlinkedTmdbFallback => fallback_candidates.push(bridge),
             }
-            if !bgm_match && !premiere_matches(premiere_date, &d) {
-                continue;
-            }
-            candidates.push(ProviderRef {
-                provider: Provider::Dandanplay,
-                scope: String::new(),
-                kind: Kind::Subject,
-                id: id_str,
-            });
         }
-        candidates.dedup();
-        if candidates.len() == 1 {
-            return candidates.pop();
+        verified.dedup_by(|a, b| a.reference == b.reference);
+        if verified.len() == 1 {
+            return verified.pop();
         }
     }
-    None
+    fallback_candidates.dedup_by(|a, b| a.reference == b.reference);
+    (fallback_candidates.len() == 1)
+        .then(|| fallback_candidates.pop())
+        .flatten()
+}
+
+fn find_dandanplay_episode_by_number(details: &Details, episode_number: u32) -> Option<&Episode> {
+    if episode_number == 0 {
+        return None;
+    }
+    let mut matches: Vec<&Episode> = Vec::new();
+    for ep in &details.episodes {
+        if ep.episode_id == 0 {
+            continue;
+        }
+        let label = ep.episode_number.trim();
+        if !label.is_empty()
+            && label.bytes().all(|b| b.is_ascii_digit())
+            && label.parse::<u32>().ok() == Some(episode_number)
+            && !matches.iter().any(|existing| existing.episode_id == ep.episode_id)
+        {
+            matches.push(ep);
+        }
+    }
+    (matches.len() == 1).then(|| matches[0])
+}
+
+fn find_dandanplay_movie_episode(details: &Details) -> Option<&Episode> {
+    let mut valid: Vec<&Episode> = Vec::new();
+    for ep in &details.episodes {
+        if ep.episode_id > 0 && !valid.iter().any(|existing| existing.episode_id == ep.episode_id) {
+            valid.push(ep);
+        }
+    }
+    if valid.len() == 1 {
+        return Some(valid[0]);
+    }
+    if let Some(ep) = find_dandanplay_episode_by_number(details, 1) {
+        return Some(ep);
+    }
+    let movie_labeled: Vec<&Episode> = valid
+        .into_iter()
+        .filter(|ep| {
+            let label = ep.episode_number.trim();
+            label.eq_ignore_ascii_case("movie") || label == "正片"
+        })
+        .collect();
+    (movie_labeled.len() == 1).then(|| movie_labeled[0])
+}
+
+/// Map a bound TMDB `Episode` (regular season only) or `Movie` onto an exact,
+/// unique dandanplay episode inside `details`, returning a non-manual
+/// `DanmakuBinding` (`fingerprint_verified: false`).
+pub fn danmaku_binding_for_media(
+    file: i64,
+    revision: u64,
+    media: &erika_catalog::MediaNode,
+    details: &Details,
+) -> Option<erika_catalog::DanmakuBinding> {
+    let ep = match media.kind {
+        Kind::Episode => {
+            if media.season_number == Some(0) {
+                return None;
+            }
+            let episode_number = media.episode_number.filter(|&n| n > 0)?;
+            find_dandanplay_episode_by_number(details, episode_number)?
+        }
+        Kind::Movie => find_dandanplay_movie_episode(details)?,
+        _ => return None,
+    };
+    let anime_title = details.anime_title.trim();
+    let ep_title = ep.episode_title.trim();
+    let ep_label = ep.episode_number.trim();
+    let display = (!anime_title.is_empty()).then(|| erika_catalog::DanmakuDisplay {
+        anime_title: anime_title.to_owned(),
+        episode_title: (!ep_title.is_empty()).then(|| ep_title.to_owned()),
+        season_number: media.season_number,
+        episode_number: media.episode_number,
+        episode_label: (!ep_label.is_empty()).then(|| ep_label.to_owned()),
+    });
+    Some(erika_catalog::DanmakuBinding {
+        file,
+        reference: ProviderRef {
+            provider: Provider::Dandanplay,
+            scope: String::new(),
+            kind: Kind::Episode,
+            id: ep.episode_id.to_string(),
+        },
+        media: Some(media.id.clone()),
+        manual: false,
+        fingerprint_verified: false,
+        shift_seconds: 0.0,
+        user_shift_seconds: 0.0,
+        revision,
+        display,
+    })
+}
+
+/// Bridge a TMDB work/season (optionally already linked to a Bangumi subject)
+/// to its unique dandanplay subject using authenticated dandanplay search.
+pub async fn bridge_dandanplay(
+    work_ref: &ProviderRef,
+    titles: &[String],
+    premiere_date: &str,
+    bangumi_subject: Option<i64>,
+) -> Option<ProviderRef> {
+    resolve_dandanplay_bridge(work_ref, titles, None, premiere_date, bangumi_subject, None)
+        .await
+        .map(|b| b.reference)
 }
 
 /// Bridge a TMDB work/season to its Bangumi subject using dandanplay first
@@ -1590,7 +1869,165 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            recognition_from_bangumi_subjects(&hints, &[frieren, duplicate]).is_none()
+            recognition_from_bangumi_subjects(&hints, &[frieren.clone(), duplicate]).is_none()
         );
+
+        // Year hint disambiguates identically titled remakes (e.g. 2003 FMA vs 2009 FA).
+        let fma_2003 = super::super::bangumi::Subject {
+            id: 315,
+            name: "鋼の錬金術師".into(),
+            name_cn: "钢之炼金术师".into(),
+            titles: vec!["钢之炼金术师".into(), "鋼の錬金術師".into()],
+            aliases: vec!["Fullmetal Alchemist".into()],
+            date: "2003-10-04".into(),
+            ..Default::default()
+        };
+        let fma_2009 = super::super::bangumi::Subject {
+            id: 1428,
+            name: "鋼の錬金術師 FULLMETAL ALCHEMIST".into(),
+            name_cn: "钢之炼金术师 FULLMETAL ALCHEMIST".into(),
+            titles: vec![
+                "钢之炼金术师 FULLMETAL ALCHEMIST".into(),
+                "鋼の錬金術師 FULLMETAL ALCHEMIST".into(),
+            ],
+            aliases: vec![
+                "Fullmetal Alchemist".into(),
+                "Fullmetal Alchemist: Brotherhood".into(),
+            ],
+            date: "2009-04-05".into(),
+            ..Default::default()
+        };
+        let fma_hints = erika_catalog::names::with_directory(
+            "[Anime Time] Fullmetal Alchemist - 015.mkv",
+            "Fullmetal Alchemist (2003) Season 2",
+        );
+        let rec_2003 =
+            recognition_from_bangumi_subjects(&fma_hints, &[fma_2003.clone(), fma_2009.clone()])
+                .expect("year=2003 disambiguates FMA 2003");
+        assert_eq!(rec_2003.bangumi_subject.unwrap().id, "315");
+        assert_eq!(rec_2003.year, Some(2003));
+        assert_eq!(rec_2003.titles, ["钢之炼金术师", "鋼の錬金術師"]);
+        assert_eq!(rec_2003.premiere_date, None);
+
+        // Wrong year must never force-bind across years.
+        let wrong_year = erika_catalog::names::parse("Fullmetal Alchemist (2005) - 01.mkv");
+        assert!(
+            recognition_from_bangumi_subjects(&wrong_year, &[fma_2003, fma_2009]).is_none()
+        );
+
+        // Sequel with show's first-air year still resolves authoritative show titles via S1.
+        let frieren_dir_s2 = erika_catalog::names::with_directory(
+            "Sousou no Frieren - 01.mkv",
+            "Sousou no Frieren (2023) Season 2",
+        );
+        let rec_seq =
+            recognition_from_bangumi_subjects(&frieren_dir_s2, &[frieren, frieren_s2])
+                .expect("S1 year=2023 resolves show titles for S2");
+        assert_eq!(rec_seq.year, Some(2023));
+        assert_eq!(rec_seq.premiere_date, None);
+        assert_eq!(rec_seq.titles, ["葬送的芙莉莲", "葬送のフリーレン"]);
+    }
+
+    #[test]
+    fn danmaku_binding_for_media_maps_regular_episodes_and_movies_without_guessing_specials() {
+        let details = Details {
+            anime_id: 136,
+            anime_title: "钢之炼金术师".into(),
+            episodes: vec![
+                Episode {
+                    episode_id: 1360001,
+                    episode_number: "1".into(),
+                    episode_title: "挑战太阳的人".into(),
+                    ..Default::default()
+                },
+                Episode {
+                    episode_id: 1360015,
+                    episode_number: "15".into(),
+                    episode_title: "伊修巴尔大屠杀".into(),
+                    ..Default::default()
+                },
+                Episode {
+                    episode_id: 1369001,
+                    episode_number: "S1".into(),
+                    episode_title: "特典".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let work_ref = ProviderRef::tmdb(Kind::Tv, 37863).unwrap();
+        let work_id = erika_catalog::MediaId::for_ref(&work_ref);
+        let s1_id = erika_catalog::MediaId::for_ref(&ProviderRef::tmdb(Kind::Season, 378631).unwrap());
+        let ep15 = erika_catalog::MediaNode {
+            id: erika_catalog::MediaId::for_ref(&ProviderRef::tmdb(Kind::Episode, 3786315).unwrap()),
+            kind: Kind::Episode,
+            parent: Some(s1_id.clone()),
+            root: work_id.clone(),
+            season_number: Some(1),
+            episode_number: Some(15),
+            original_label: "S01E15".into(),
+            title: "伊修巴尔大屠杀".into(),
+            original_title: String::new(),
+            overview: String::new(),
+            date: String::new(),
+            original_language: "ja".into(),
+            runtime_minutes: None,
+            reference: Some(ProviderRef::tmdb(Kind::Episode, 3786315).unwrap()),
+            artwork: Default::default(),
+            revision: 0,
+        };
+        let binding = danmaku_binding_for_media(7, 2, &ep15, &details).unwrap();
+        assert_eq!(binding.file, 7);
+        assert_eq!(binding.revision, 2);
+        assert_eq!(binding.reference.provider, Provider::Dandanplay);
+        assert_eq!(binding.reference.id, "1360015");
+        assert!(!binding.manual);
+        assert!(!binding.fingerprint_verified);
+        assert_eq!(binding.media.as_ref(), Some(&ep15.id));
+        assert_eq!(
+            binding.display.as_ref().unwrap().anime_title,
+            "钢之炼金术师"
+        );
+
+        // Season 0 special must never map to regular episode 1.
+        let mut s0_ep1 = ep15.clone();
+        s0_ep1.season_number = Some(0);
+        s0_ep1.episode_number = Some(1);
+        assert!(danmaku_binding_for_media(7, 0, &s0_ep1, &details).is_none());
+
+        // Movie maps to sole episode entry.
+        let movie_details = Details {
+            anime_id: 500,
+            anime_title: "香巴拉的征服者".into(),
+            episodes: vec![Episode {
+                episode_id: 5000001,
+                episode_number: "Movie".into(),
+                episode_title: "正片".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let movie_ref = ProviderRef::tmdb(Kind::Movie, 1000).unwrap();
+        let movie_id = erika_catalog::MediaId::for_ref(&movie_ref);
+        let movie_node = erika_catalog::MediaNode {
+            id: movie_id.clone(),
+            kind: Kind::Movie,
+            parent: None,
+            root: movie_id,
+            season_number: None,
+            episode_number: None,
+            original_label: String::new(),
+            title: "香巴拉的征服者".into(),
+            original_title: String::new(),
+            overview: String::new(),
+            date: "2005-07-23".into(),
+            original_language: "ja".into(),
+            runtime_minutes: None,
+            reference: Some(movie_ref),
+            artwork: Default::default(),
+            revision: 0,
+        };
+        let movie_binding = danmaku_binding_for_media(9, 0, &movie_node, &movie_details).unwrap();
+        assert_eq!(movie_binding.reference.id, "5000001");
     }
 }

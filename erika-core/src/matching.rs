@@ -296,6 +296,160 @@ mod tests {
         assert_eq!(e.state.player.episode, 2);
         assert!(!e.state.matching.open);
     }
+
+    #[test]
+    fn playback_missing_danmaku_bridge_binds_file_and_activates_online_danmaku() {
+        let mut e = ErikaEngine::default();
+        e.state.playing = true;
+        e.state.video = true;
+        e.state.features.danmaku = true;
+        e.state.preferences.auto_match = true;
+        let work_ref = erika_catalog::ProviderRef::tmdb(erika_catalog::Kind::Tv, 37863).unwrap();
+        let work_id = erika_catalog::MediaId::for_ref(&work_ref);
+        let s1_ref = erika_catalog::ProviderRef::tmdb(erika_catalog::Kind::Season, 378631).unwrap();
+        let s1_id = erika_catalog::MediaId::for_ref(&s1_ref);
+        let ep15_ref =
+            erika_catalog::ProviderRef::tmdb(erika_catalog::Kind::Episode, 3786315).unwrap();
+        let ep15_id = erika_catalog::MediaId::for_ref(&ep15_ref);
+        let work = erika_catalog::MediaNode {
+            id: work_id.clone(),
+            kind: erika_catalog::Kind::Tv,
+            parent: None,
+            root: work_id.clone(),
+            season_number: None,
+            episode_number: None,
+            original_label: String::new(),
+            title: "钢之炼金术师".into(),
+            original_title: "鋼の錬金術師".into(),
+            overview: String::new(),
+            date: "2003-10-04".into(),
+            original_language: "ja".into(),
+            runtime_minutes: None,
+            reference: Some(work_ref),
+            artwork: Default::default(),
+            revision: 0,
+        };
+        let season = erika_catalog::MediaNode {
+            id: s1_id.clone(),
+            kind: erika_catalog::Kind::Season,
+            parent: Some(work_id.clone()),
+            root: work_id.clone(),
+            season_number: Some(1),
+            episode_number: None,
+            original_label: String::new(),
+            title: "第 1 季".into(),
+            original_title: String::new(),
+            overview: String::new(),
+            date: "2003-10-04".into(),
+            original_language: "ja".into(),
+            runtime_minutes: None,
+            reference: Some(s1_ref),
+            artwork: Default::default(),
+            revision: 0,
+        };
+        let ep15 = erika_catalog::MediaNode {
+            id: ep15_id.clone(),
+            kind: erika_catalog::Kind::Episode,
+            parent: Some(s1_id.clone()),
+            root: work_id,
+            season_number: Some(1),
+            episode_number: Some(15),
+            original_label: "S01E15".into(),
+            title: "伊修巴尔大屠杀".into(),
+            original_title: String::new(),
+            overview: String::new(),
+            date: "2004-01-17".into(),
+            original_language: "ja".into(),
+            runtime_minutes: None,
+            reference: Some(ep15_ref),
+            artwork: Default::default(),
+            revision: 0,
+        };
+        let fp = Fingerprint {
+            md5: "22222222222222222222222222222222".into(),
+            size: 456,
+        };
+        let file = e
+            .db
+            .opened("file:///fma/Season%202/fma-015.mkv", Some(&fp))
+            .unwrap();
+        e.db.catalog_apply(
+            &[work, season, ep15],
+            &[],
+            &[erika_catalog::FileBinding {
+                file,
+                revision: 0,
+                decision: erika_catalog::Decision::Manual,
+                items: vec![erika_catalog::BindingItem {
+                    media: ep15_id,
+                    start_seconds: None,
+                    end_seconds: None,
+                }],
+                evidence: "manual:tmdb-library".into(),
+            }],
+            &[],
+        )
+        .unwrap();
+        e.file = Some(file);
+
+        // Before bridge: TMDB content is decided, danmaku is missing.
+        assert!(e.show_catalog(file).unwrap());
+        assert!(e.episode_playing.is_none());
+        assert!(e.db.catalog_danmaku(file).unwrap().is_none());
+        // Bridge target is discovered cleanly for playback fallback.
+        let plan = erika_store::catalog_danmaku::bridge_target_for_file(&e.db, file).unwrap();
+        assert_eq!(plan.target, s1_id);
+
+        // Deliver cached/bridged dandanplay subject; playback binds and triggers danmaku load.
+        let bridge = erika_dandanplay::catalog::DandanplayBridge {
+            reference: erika_catalog::ProviderRef {
+                provider: erika_catalog::Provider::Dandanplay,
+                scope: String::new(),
+                kind: erika_catalog::Kind::Subject,
+                id: "136".into(),
+            },
+            details: erika_dandanplay::catalog::Details {
+                anime_id: 136,
+                anime_title: "钢之炼金术师".into(),
+                episodes: vec![erika_dandanplay::catalog::Episode {
+                    episode_id: 1360015,
+                    episode_number: "15".into(),
+                    episode_title: "伊修巴尔大屠杀".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        // Pre-seed cache so `fetch_online_danmaku` completes locally without network/token.
+        super::danmaku_cache::put(
+            1360015,
+            None,
+            r#"[{"t":1.0,"m":"hi","c":16777215,"type":1}]"#,
+            1,
+        );
+        e.danmaku_bridge_in_flight.insert(s1_id.clone());
+        e.found.lock().unwrap().push(Found::DanmakuBridge {
+            revision: e.match_revision,
+            file,
+            target: s1_id.clone(),
+            bridged: Some(bridge),
+        });
+        e.take_found();
+
+        assert!(!e.danmaku_bridge_in_flight.contains(&s1_id));
+        assert_eq!(
+            e.db.catalog_danmaku(file).unwrap().unwrap().reference.id,
+            "1360015"
+        );
+        assert_eq!(e.episode_playing, Some(1360015));
+        assert!(
+            e.db.catalog_links(&s1_id)
+                .unwrap()
+                .iter()
+                .any(|l| l.reference.provider == erika_catalog::Provider::Dandanplay
+                    && l.reference.id == "136")
+        );
+    }
 }
 
 pub(super) enum Found {
@@ -355,6 +509,12 @@ pub(super) enum Found {
         file: FileId,
         episode: i64,
         result: Result<(String, usize), String>,
+    },
+    DanmakuBridge {
+        revision: u64,
+        file: FileId,
+        target: erika_catalog::MediaId,
+        bridged: Option<erika_dandanplay::catalog::DandanplayBridge>,
     },
 }
 
@@ -603,7 +763,9 @@ impl ErikaEngine {
                     }))
         });
         let mut fetch_id = None;
-        if let Some(danmaku) = self.db.catalog_danmaku(file)? {
+        let danmaku = self.db.catalog_danmaku(file)?;
+        let has_danmaku = danmaku.is_some();
+        if let Some(danmaku) = danmaku {
             let changed = self
                 .danmaku_binding
                 .as_ref()
@@ -622,11 +784,66 @@ impl ErikaEngine {
             self.reset_file_danmaku();
             self.apply_danmaku();
         }
+        let blocked = binding
+            .as_ref()
+            .is_some_and(|b| b.decision == erika_catalog::Decision::Blocked);
         self.read_playing_content(clock, binding)?;
         if let Some(id) = fetch_id {
             self.fetch_online_danmaku(id);
+        } else if !has_danmaku
+            && decided
+            && !blocked
+            && allow_online_fetch
+            && self.state.preferences.auto_match
+            && self.state.features.danmaku
+            && erika_dandanplay::token().is_some()
+        {
+            self.schedule_missing_danmaku_bridge(file);
         }
         Ok(decided)
+    }
+
+    fn schedule_missing_danmaku_bridge(&mut self, file: FileId) {
+        let Some(plan) = erika_store::catalog_danmaku::bridge_target_for_file(&self.db, file)
+        else {
+            return;
+        };
+        if self.danmaku_bridge_in_flight.contains(&plan.target)
+            || !self
+                .danmaku_bridge_attempted
+                .insert((file, plan.target.clone()))
+        {
+            return;
+        }
+        self.danmaku_bridge_in_flight.insert(plan.target.clone());
+        let titles = erika_dandanplay::catalog::bridge_titles(&plan.work, plan.season.as_ref());
+        let revision = self.match_revision;
+        let target = plan.target.clone();
+        let inbox = self.found.clone();
+        let waker = bern::wake::waker();
+        erika_catalog::client::spawn(async move {
+            let bridged = erika_dandanplay::catalog::resolve_dandanplay_bridge(
+                &plan.work_ref,
+                &titles,
+                plan.season_number,
+                &plan.premiere_date,
+                plan.bangumi_subject,
+                plan.existing_dandanplay_id.as_deref(),
+            )
+            .await;
+            inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Found::DanmakuBridge {
+                    revision,
+                    file,
+                    target,
+                    bridged,
+                });
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
     }
 
     pub(super) fn online_danmaku_remote(&self, source: Option<&MediaSource>) -> Option<String> {
@@ -948,6 +1165,40 @@ impl ErikaEngine {
                         danmaku_cache::put(episode, remote.as_deref(), json, count);
                     }
                     self.on_preload_comments_finished(episode, result);
+                }
+                Found::DanmakuBridge {
+                    revision,
+                    file,
+                    target,
+                    bridged,
+                } => {
+                    self.danmaku_bridge_in_flight.remove(&target);
+                    if let Some(bridged) = bridged {
+                        let written = erika_store::catalog_danmaku::apply_danmaku_batch(
+                            &self.db,
+                            &target,
+                            &bridged.reference,
+                            Some(file),
+                            |f, rev, media| {
+                                erika_dandanplay::catalog::danmaku_binding_for_media(
+                                    f,
+                                    rev,
+                                    media,
+                                    &bridged.details,
+                                )
+                            },
+                        );
+                        if written > 0
+                            && revision == self.match_revision
+                            && self.file == Some(file)
+                            && self.state.playing
+                            && let Err(error) = self.show_catalog(file)
+                        {
+                            self.notify(Notice::OperationFailed {
+                                reason: error.message,
+                            });
+                        }
+                    }
                 }
                 Found::Search { revision, result } => {
                     if revision != self.search_revision {
