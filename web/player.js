@@ -5,6 +5,7 @@ const nameTrack = (track) => ({
   id: track.id,
   name: [track.name || track.language, track.codec?.toUpperCase()].filter(Boolean).join(' · ') || `Track ${track.id}`,
   external: false,
+  language: track.language || '',
 });
 const MAX_TEXT = 64 * 1024 * 1024;
 const MAX_FONT_BYTES = 32 * 1024 * 1024;
@@ -354,10 +355,30 @@ export class BrowserPlayer {
       const p = await this.ensure();
       const info = await p.open(this.files.get(url) ?? served(url), {
         hardwareDecode: this.hardware && !this.forceSoftwareDecode,
+        preferredAudioLanguages: this.preferredAudioLanguages ?? [],
+        preferredSubtitleLanguages: this.preferredSubtitleLanguages ?? [],
       });
       if (epoch !== this.epoch) return;
       this.info = info;
       this.subtitleSelected = info.subtitleTrack;
+      if (Array.isArray(this.initialExternalSubtitles) && this.initialExternalSubtitles.length) {
+        let firstExternalId = null;
+        for (const sub of this.initialExternalSubtitles) {
+          if (epoch !== this.epoch || !sub?.url) break;
+          try {
+            const text = await this.text(sub.url);
+            if (epoch !== this.epoch) return;
+            const id = this.nextExternalSubtitleId++;
+            const name = sub.title || this.files.get(sub.url)?.name || decodeURIComponent(new URL(sub.url).pathname.split('/').at(-1));
+            this.external.set(id, { name, text, language: sub.language || '' });
+            if (firstExternalId === null) {
+              firstExternalId = id;
+              await p.addSubtitle(text);
+              this.subtitleSelected = id;
+            }
+          } catch {}
+        }
+      }
       p.setVolume(this.volume);
       p.setMuted(this.muted);
       for (const [name, data] of this.customFonts) {
@@ -607,6 +628,15 @@ export class BrowserPlayer {
       }
       if (typeof message.forceSoftwareDecode === 'boolean') {
         this.forceSoftwareDecode = message.forceSoftwareDecode;
+      }
+      if (Array.isArray(message.preferredAudioLanguages)) {
+        this.preferredAudioLanguages = message.preferredAudioLanguages;
+      }
+      if (Array.isArray(message.preferredSubtitleLanguages)) {
+        this.preferredSubtitleLanguages = message.preferredSubtitleLanguages;
+      }
+      if (Array.isArray(message.externalSubtitles)) {
+        this.initialExternalSubtitles = message.externalSubtitles;
       }
       this.updateDebugHud();
       return;

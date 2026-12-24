@@ -571,10 +571,24 @@ impl Kernel for Web {
             RendererBackend::Auto | RendererBackend::PlatformNative => "auto",
         };
         let force_software = config.decode_backend == DecodeBackend::Software;
+        let external_subtitles: Vec<Value> = config
+            .external_subtitles
+            .iter()
+            .map(|sub| {
+                json!({
+                    "url": sub.url,
+                    "title": sub.title,
+                    "language": sub.language,
+                })
+            })
+            .collect();
         self.send(json!({
             "op": "engineConfig",
             "renderer": renderer,
             "forceSoftwareDecode": force_software,
+            "preferredAudioLanguages": config.preferred_audio_languages,
+            "preferredSubtitleLanguages": config.preferred_subtitle_languages,
+            "externalSubtitles": external_subtitles,
         }));
     }
     fn select_audio(&self, value: i64) {
@@ -801,6 +815,11 @@ impl Kernel for Web {
                                 id: t["id"].as_i64()?,
                                 name: t["name"].as_str()?.into(),
                                 external: t["external"].as_bool().unwrap_or(false),
+                                language: t["language"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string),
                             })
                         })
                         .collect()

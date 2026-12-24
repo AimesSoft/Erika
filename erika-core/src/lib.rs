@@ -33,6 +33,7 @@ mod runtime_logs;
 mod search;
 mod session_scope;
 mod state_sync;
+mod subtitles;
 #[cfg(feature = "bern-module-sync")]
 mod sync_restore;
 
@@ -76,6 +77,9 @@ pub struct ErikaEngine {
     source: Option<MediaSource>,
     source_headers: Vec<(String, String)>,
     subtitle_font_bytes: Option<Vec<u8>>,
+    audio_track_languages: std::collections::HashMap<i64, Option<String>>,
+    subtitle_track_languages: std::collections::HashMap<i64, Option<String>>,
+    active_work_pref_key: Option<String>,
     observed_kernel_muted: Option<bool>,
     observed_kernel_debug_hud: Option<bool>,
     export_inbox: Arc<std::sync::Mutex<Vec<player::ExportDone>>>,
@@ -354,6 +358,9 @@ impl Default for ErikaEngine {
             source: None,
             source_headers: Vec::new(),
             subtitle_font_bytes: None,
+            audio_track_languages: std::collections::HashMap::new(),
+            subtitle_track_languages: std::collections::HashMap::new(),
+            active_work_pref_key: None,
             observed_kernel_muted: None,
             observed_kernel_debug_hud: None,
             export_inbox: Arc::default(),

@@ -15,6 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// One external sidecar subtitle passed into the kernel when opening media.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InitialExternalSubtitle {
+    pub url: String,
+    pub title: Option<String>,
+    pub language: Option<String>,
+}
+
 /// Engine-level playback/network/renderer configuration pushed to the kernel.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaybackEngineConfig {
@@ -25,7 +33,9 @@ pub struct PlaybackEngineConfig {
     pub http_proxy: Option<String>,
     pub http_read_ahead_bytes: Option<u64>,
     pub http_back_buffer_bytes: Option<u64>,
+    pub preferred_audio_languages: Vec<String>,
     pub preferred_subtitle_languages: Vec<String>,
+    pub external_subtitles: Vec<InitialExternalSubtitle>,
 }
 
 /// Subtitle rendering style payload sent to the kernel.
@@ -342,6 +352,7 @@ pub struct Track {
     pub id: i64,
     pub name: String,
     pub external: bool,
+    pub language: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

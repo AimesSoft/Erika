@@ -156,6 +156,79 @@ pub(crate) fn preferred_subtitle_languages(language: &InterfaceLanguage) -> Vec<
     }
 }
 
+fn is_english_locale(ui_languages: &[String]) -> bool {
+    ui_languages.first().is_some_and(|tag| {
+        let lower = tag.trim().to_ascii_lowercase();
+        lower == "en" || lower.starts_with("en-") || lower.starts_with("en_")
+    })
+}
+
+/// Resolve ordered BCP-47 language preferences for automatic audio selection.
+///
+/// - Under non-English locales: cataloged works prefer their `original_language`
+///   first (e.g. `ja` for Japanese anime), followed by UI languages; uncataloged
+///   files append `ja` after UI languages so EN+JA dual-audio anime defaults to
+///   Japanese while Chinese audio still beats Japanese.
+/// - Under English locales: prefer English first, then `original_language`.
+/// - Any per-work manual override is always prepended at highest priority.
+pub(crate) fn preferred_audio_languages(
+    language: &InterfaceLanguage,
+    original_language: Option<&str>,
+    manual_override: Option<&str>,
+) -> Vec<String> {
+    let ui_langs = preferred_subtitle_languages(language);
+    let mut out = Vec::new();
+    if let Some(manual) = manual_override {
+        push_unique_language(&mut out, manual);
+    }
+    let orig = original_language
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if is_english_locale(&ui_langs) {
+        for tag in &ui_langs {
+            push_unique_language(&mut out, tag);
+        }
+        if let Some(orig) = orig {
+            push_unique_language(&mut out, orig);
+        }
+    } else if let Some(orig) = orig {
+        push_unique_language(&mut out, orig);
+        for tag in &ui_langs {
+            push_unique_language(&mut out, tag);
+        }
+    } else {
+        for tag in &ui_langs {
+            push_unique_language(&mut out, tag);
+        }
+        push_unique_language(&mut out, "ja");
+    }
+    out
+}
+
+pub(crate) fn preferred_subtitle_languages_with_override(
+    language: &InterfaceLanguage,
+    manual_override: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(manual) = manual_override {
+        push_unique_language(&mut out, manual);
+    }
+    for tag in preferred_subtitle_languages(language) {
+        push_unique_language(&mut out, &tag);
+    }
+    out
+}
+
+fn parent_dir_key(url: &str) -> Option<String> {
+    let stripped = url.split(['?', '#']).next()?;
+    let trimmed = stripped.trim_end_matches('/');
+    let (parent, leaf) = trimmed.rsplit_once('/')?;
+    if parent.is_empty() || leaf.is_empty() {
+        return None;
+    }
+    Some(parent.to_string())
+}
+
 fn valid_proxy_host(host: &str) -> bool {
     if host.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
@@ -1021,10 +1094,31 @@ impl ErikaEngine {
                 self.state.duration = 0.0;
                 self.sync_remaining();
                 clear_tracks(&mut self.state.player);
+                self.audio_track_languages.clear();
+                self.subtitle_track_languages.clear();
+                let logical = self.logical_source.as_ref().unwrap_or(&source);
+                let (work_pref_key, original_language) = self.work_track_context(logical);
+                self.active_work_pref_key = work_pref_key.clone();
+                let manual_audio = work_pref_key
+                    .as_deref()
+                    .and_then(|key| self.db.setting(&format!("track_pref.audio.{key}")));
+                let manual_subtitle = work_pref_key
+                    .as_deref()
+                    .and_then(|key| self.db.setting(&format!("track_pref.subtitle.{key}")));
+                let mut sidecars = crate::subtitles::discover_sidecars(&source.url);
+                if sidecars.is_empty() && logical.url != source.url {
+                    sidecars = crate::subtitles::discover_sidecars(&logical.url);
+                }
+                let open_config = self.engine_config_for_open(
+                    original_language.as_deref(),
+                    manual_audio.as_deref(),
+                    manual_subtitle.as_deref(),
+                    sidecars,
+                );
                 self.observed_kernel_muted = None;
                 self.observed_kernel_debug_hud = None;
                 kernel.set_hardware_decode(self.state.preferences.hardware_decode);
-                kernel.set_engine_config(&self.engine_config());
+                kernel.set_engine_config(&open_config);
                 kernel.set_debug_hud(self.state.player.debug_hud);
                 kernel.set_muted(self.state.player.muted);
                 kernel.set_rate(self.rate());
@@ -1580,10 +1674,20 @@ impl ErikaEngine {
         let mut tracks_changed = false;
         if !tracks_equal(&player.subtitle_tracks, &playback.subtitle_tracks) {
             player.subtitle_tracks = media_tracks(&playback.subtitle_tracks);
+            self.subtitle_track_languages = playback
+                .subtitle_tracks
+                .iter()
+                .map(|track| (track.id, track.language.clone()))
+                .collect();
             tracks_changed = true;
         }
         if !tracks_equal(&player.audio_tracks, &playback.audio_tracks) {
             player.audio_tracks = media_tracks(&playback.audio_tracks);
+            self.audio_track_languages = playback
+                .audio_tracks
+                .iter()
+                .map(|track| (track.id, track.language.clone()))
+                .collect();
             tracks_changed = true;
         }
         let subtitle_track = playback.subtitle_track.unwrap_or(-1);
@@ -1659,6 +1763,27 @@ impl ErikaEngine {
         }
         self.state.player.subtitle_track = id.max(-1);
         name_tracks(&mut self.state.player);
+        if id >= 0 {
+            if let Some(work_key) = self.active_work_pref_key.as_deref()
+                && let Some(track) = self
+                    .state
+                    .player
+                    .subtitle_tracks
+                    .iter()
+                    .find(|track| track.id == id)
+            {
+                let meta_lang = self
+                    .subtitle_track_languages
+                    .get(&id)
+                    .and_then(|lang| lang.as_deref());
+                if let Some(lang) =
+                    crate::subtitles::normalize_track_language(meta_lang, &track.name)
+                {
+                    self.db
+                        .set_setting(&format!("track_pref.subtitle.{work_key}"), Some(&lang));
+                }
+            }
+        }
         if self.state.video
             && let Some(kernel) = self.kernel()
         {
@@ -1682,6 +1807,23 @@ impl ErikaEngine {
         }
         self.state.player.audio_track = id;
         name_tracks(&mut self.state.player);
+        if let Some(work_key) = self.active_work_pref_key.as_deref()
+            && let Some(track) = self
+                .state
+                .player
+                .audio_tracks
+                .iter()
+                .find(|track| track.id == id)
+        {
+            let meta_lang = self
+                .audio_track_languages
+                .get(&id)
+                .and_then(|lang| lang.as_deref());
+            if let Some(lang) = crate::subtitles::normalize_track_language(meta_lang, &track.name) {
+                self.db
+                    .set_setting(&format!("track_pref.audio.{work_key}"), Some(&lang));
+            }
+        }
         if self.state.video
             && let Some(kernel) = self.kernel()
         {
@@ -1754,7 +1896,40 @@ impl ErikaEngine {
         Ok(())
     }
 
+    fn work_track_context(&self, source: &MediaSource) -> (Option<String>, Option<String>) {
+        let media_id = self.media_playing.clone().or_else(|| {
+            let file = self.file?;
+            let binding = self.db.catalog_binding(file).ok().flatten()?;
+            binding.items.first().map(|item| item.media.clone())
+        });
+        if let Some(media_id) = media_id
+            && let Ok(Some(node)) = self.db.catalog_node(&media_id)
+        {
+            let root = self
+                .db
+                .catalog_node(&node.root)
+                .ok()
+                .flatten()
+                .unwrap_or(node);
+            let orig = (!root.original_language.trim().is_empty())
+                .then(|| root.original_language.trim().to_string());
+            return (Some(format!("work:{}", root.id.0)), orig);
+        }
+        let dir_key = parent_dir_key(&source.url).map(|dir| format!("dir:{dir}"));
+        (dir_key, None)
+    }
+
     pub(crate) fn engine_config(&self) -> PlaybackEngineConfig {
+        self.engine_config_for_open(None, None, None, Vec::new())
+    }
+
+    pub(crate) fn engine_config_for_open(
+        &self,
+        original_language: Option<&str>,
+        manual_audio: Option<&str>,
+        manual_subtitle: Option<&str>,
+        external_subtitles: Vec<crate::kernel::InitialExternalSubtitle>,
+    ) -> PlaybackEngineConfig {
         let prefs = &self.state.preferences;
         let gpu_adapter_luid = prefs.gpu_adapter.trim().parse::<u64>().unwrap_or(0);
         let http_proxy = (!prefs.http_proxy.trim().is_empty()).then(|| prefs.http_proxy.clone());
@@ -1770,7 +1945,16 @@ impl ErikaEngine {
             http_proxy,
             http_read_ahead_bytes,
             http_back_buffer_bytes,
-            preferred_subtitle_languages: preferred_subtitle_languages(&prefs.language),
+            preferred_audio_languages: preferred_audio_languages(
+                &prefs.language,
+                original_language,
+                manual_audio,
+            ),
+            preferred_subtitle_languages: preferred_subtitle_languages_with_override(
+                &prefs.language,
+                manual_subtitle,
+            ),
+            external_subtitles,
         }
     }
 
@@ -2359,6 +2543,7 @@ pub(crate) mod tests {
         pub(crate) playback: Mutex<Playback>,
         pub(crate) opens: Mutex<Vec<(String, f64, Vec<(String, String)>)>>,
         pub(crate) entries: Mutex<Vec<Option<bern::Entry>>>,
+        pub(crate) engine_config: Mutex<PlaybackEngineConfig>,
         results: Mutex<Vec<crate::kernel::OperationResult>>,
     }
 
@@ -2413,6 +2598,9 @@ pub(crate) mod tests {
         }
         fn set_rate(&self, rate: f64) {
             self.call(format!("rate {rate}"))
+        }
+        fn set_engine_config(&self, config: &PlaybackEngineConfig) {
+            *self.engine_config.lock().unwrap() = config.clone();
         }
         fn select_audio(&self, id: i64) {
             self.call(format!("audio {id}"))
@@ -2613,12 +2801,14 @@ pub(crate) mod tests {
                 id: 3,
                 name: "简体中文 · ASS".into(),
                 external: false,
+                language: Some("chi".into()),
             }],
             subtitle_track: Some(3),
             audio_tracks: vec![Track {
                 id: 1,
                 name: "JPN · OPUS".into(),
                 external: false,
+                language: Some("jpn".into()),
             }],
             audio_track: Some(1),
             video: "HEVC · 1080p".into(),
@@ -4263,12 +4453,14 @@ pub(crate) mod tests {
                 id: 1,
                 name: "简中".into(),
                 external: false,
+                language: Some("chi".into()),
             }],
             subtitle_track: Some(1),
             audio_tracks: vec![Track {
                 id: 2,
                 name: "JPN".into(),
                 external: false,
+                language: Some("jpn".into()),
             }],
             audio_track: Some(2),
             video: "HEVC · 1080p".into(),
@@ -4471,11 +4663,13 @@ pub(crate) mod tests {
                     id: 1,
                     name: "内封".into(),
                     external: false,
+                    language: None,
                 },
                 Track {
                     id: 1000,
                     name: "外挂.ass".into(),
                     external: true,
+                    language: None,
                 },
             ],
             subtitle_track: Some(1000),
@@ -4699,5 +4893,117 @@ pub(crate) mod tests {
         push_unique_language(&mut system, "C.UTF-8");
         push_unique_language(&mut system, "en_US@euro");
         assert_eq!(system, vec!["zh-CN".to_string(), "en-US".to_string()]);
+    }
+
+    #[test]
+    fn preferred_audio_languages_follows_locale_original_language_and_manual_override() {
+        // Non-English UI + cataloged Japanese anime -> Japanese first, then UI languages.
+        assert_eq!(
+            preferred_audio_languages(&InterfaceLanguage::Chinese, Some("ja"), None),
+            vec!["ja", "zh-Hans", "zh"]
+        );
+        // Non-English UI + uncataloged dual-audio anime -> UI languages, then Japanese fallback.
+        assert_eq!(
+            preferred_audio_languages(&InterfaceLanguage::Chinese, None, None),
+            vec!["zh-Hans", "zh", "ja"]
+        );
+        // Non-English UI + cataloged Chinese donghua -> Chinese first.
+        assert_eq!(
+            preferred_audio_languages(&InterfaceLanguage::Chinese, Some("zh"), None),
+            vec!["zh", "zh-Hans"]
+        );
+        // English UI + Japanese anime -> English first, then Japanese.
+        assert_eq!(
+            preferred_audio_languages(&InterfaceLanguage::English, Some("ja"), None),
+            vec!["en", "ja"]
+        );
+        // Manual per-work override always wins at rank 0.
+        assert_eq!(
+            preferred_audio_languages(&InterfaceLanguage::Chinese, Some("ja"), Some("en")),
+            vec!["en", "ja", "zh-Hans", "zh"]
+        );
+    }
+
+    #[test]
+    fn manual_audio_and_subtitle_selection_persists_for_next_episode_of_same_work() {
+        let kernel = Arc::new(FakeKernel::default());
+        let mut e = ErikaEngine::default();
+        e.db = erika_store::Db::in_memory();
+        e.kernel = Some(kernel.clone());
+        e.state.preferences.language = InterfaceLanguage::Chinese;
+        e.state.preferences.auto_match = false;
+
+        let dir = std::env::temp_dir().join(format!(
+            "erika-track-mem-{}-{}",
+            std::process::id(),
+            erika_store::now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ep1 = dir.join("Show - 01.mkv");
+        let ep2 = dir.join("Show - 02.mkv");
+        std::fs::write(&ep1, b"video1").unwrap();
+        std::fs::write(&ep2, b"video2").unwrap();
+        std::fs::write(dir.join("Show - 02.ass"), b"[Script Info]\n").unwrap();
+
+        e.open_file(MediaSource::file(&ep1)).unwrap();
+        *kernel.playback.lock().unwrap() = Playback {
+            loaded: true,
+            playing: true,
+            position: 5.0,
+            duration: Some(120.0),
+            audio_tracks: vec![
+                Track {
+                    id: 1,
+                    name: "English · AAC".into(),
+                    external: false,
+                    language: Some("eng".into()),
+                },
+                Track {
+                    id: 2,
+                    name: "Japanese · AAC".into(),
+                    external: false,
+                    language: Some("jpn".into()),
+                },
+            ],
+            audio_track: Some(2),
+            subtitle_tracks: vec![
+                Track {
+                    id: 3,
+                    name: "简体中文 · ASS".into(),
+                    external: false,
+                    language: Some("chi".into()),
+                },
+                Track {
+                    id: 4,
+                    name: "繁體中文 · ASS".into(),
+                    external: false,
+                    language: Some("chi".into()),
+                },
+            ],
+            subtitle_track: Some(3),
+            ..Playback::default()
+        };
+        e.player_tick().unwrap();
+
+        // User manually switches to English audio and Traditional Chinese subtitles.
+        e.select_audio_track(1).unwrap();
+        e.select_subtitle_track(4).unwrap();
+
+        // Opening episode 2 in the same folder/work carries the remembered
+        // preferences AND discovers episode 2's sidecar `.ass` subtitle.
+        e.open_file(MediaSource::file(&ep2)).unwrap();
+        let cfg = kernel.engine_config.lock().unwrap().clone();
+        assert_eq!(cfg.preferred_audio_languages.first().map(String::as_str), Some("en"));
+        assert_eq!(
+            cfg.preferred_subtitle_languages.first().map(String::as_str),
+            Some("zh-Hant")
+        );
+        assert_eq!(cfg.external_subtitles.len(), 1);
+        assert_eq!(
+            cfg.external_subtitles[0].title.as_deref(),
+            Some("Show - 02.ass")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

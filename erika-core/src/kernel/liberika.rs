@@ -1417,6 +1417,7 @@ impl Session {
                     id: track.id,
                     name: track_name(track, index),
                     external: track.source == TrackSource::External || track.can_remove,
+                    language: track.language.clone(),
                 })
                 .collect()
         };
@@ -2181,11 +2182,31 @@ impl Worker {
                 session.own_track = None;
                 session.presenter.clear_danmaku();
                 session.rendered_at_open = session.presenter.stats().rendered_video_frames;
+                let external_subtitles: Vec<liberika::ExternalSubtitleSource> = self
+                    .settings
+                    .engine
+                    .external_subtitles
+                    .iter()
+                    .map(|sub| {
+                        let mut src = liberika::ExternalSubtitleSource::new(sub.url.clone());
+                        if let Some(title) = &sub.title {
+                            src = src.with_title(title.clone());
+                        }
+                        if let Some(language) = &sub.language {
+                            src = src.with_language(language.clone());
+                        }
+                        src
+                    })
+                    .collect();
                 let media = MediaRequest::new(url.clone())
                     .with_start_position((start > 0.0).then(|| Duration::from_secs_f64(start)))
+                    .with_preferred_audio_languages(
+                        self.settings.engine.preferred_audio_languages.clone(),
+                    )
                     .with_preferred_subtitle_languages(
                         self.settings.engine.preferred_subtitle_languages.clone(),
                     )
+                    .with_external_subtitles(external_subtitles)
                     .with_http_headers(headers)
                     .map_http_proxy(self.settings.engine.http_proxy.clone())
                     .map_http_read_ahead_bytes(self.settings.engine.http_read_ahead_bytes)
