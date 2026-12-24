@@ -422,6 +422,62 @@ impl ErikaEngine {
         player.filter_name = filter_name;
         player.filter_supports_custom = caps.supports_post_process;
         player.picture_plugin_count = picture_plugin_count;
+        self.sync_enhancement_page();
+    }
+
+    pub(crate) fn set_enhancement_page(&mut self, page: String) {
+        if self.state.player.enhancement_page == page
+            && (page.is_empty() || !self.state.player.active_enhancements.is_empty())
+        {
+            return;
+        }
+        self.state.player.enhancement_page = page;
+        self.sync_enhancement_page();
+    }
+
+    pub(crate) fn sync_enhancement_page(&mut self) {
+        let player = &mut self.state.player;
+        let page = player.enhancement_page.as_str();
+        if page.is_empty() {
+            player.enhancement_page_title.clear();
+            player.active_enhancements.clear();
+            player.active_enhancement_is_filter = false;
+            return;
+        }
+        if let Some(group) = player
+            .enhancement_groups
+            .iter()
+            .find(|group| group.page_key == page)
+        {
+            player.enhancement_page_title = group.name.clone();
+            player.active_enhancements = player
+                .enhancements
+                .iter()
+                .filter(|item| item.page_key == page)
+                .cloned()
+                .collect();
+            player.active_enhancement_is_filter = false;
+            return;
+        }
+        if let Some(group) = player
+            .filter_groups
+            .iter()
+            .find(|group| group.page_key == page)
+        {
+            player.enhancement_page_title = group.name.clone();
+            player.active_enhancements = player
+                .filters
+                .iter()
+                .filter(|item| item.page_key == page)
+                .cloned()
+                .collect();
+            player.active_enhancement_is_filter = true;
+            return;
+        }
+        player.enhancement_page.clear();
+        player.enhancement_page_title.clear();
+        player.active_enhancements.clear();
+        player.active_enhancement_is_filter = false;
     }
 
     pub(crate) fn resolve_upscaler_target(&self) -> UpscalerTarget {
@@ -607,5 +663,66 @@ mod tests {
         engine.plugins.started = true;
         engine.refresh_enhancements();
         assert_eq!(engine.state.player.filter, OFF_ID);
+    }
+
+    #[test]
+    fn enhancement_subpage_populates_only_matching_group_options() {
+        use crate::kernel::KernelUpscalerDescriptor;
+
+        let mut engine = ErikaEngine::default();
+        let mut modes = Vec::new();
+        for idx in 0..7 {
+            modes.push(KernelUpscalerDescriptor {
+                id: format!("artcnn_{idx}"),
+                name: format!("ArtCNN {idx}"),
+                group_id: "artcnn".into(),
+                group_name: "ArtCNN".into(),
+            });
+        }
+        for id in ["anime4k_s", "anime4k_m", "anime4k_l"] {
+            modes.push(KernelUpscalerDescriptor {
+                id: id.into(),
+                name: id.into(),
+                group_id: "anime4k".into(),
+                group_name: "Anime4K".into(),
+            });
+        }
+        for id in ["anime4k_s_dn", "anime4k_m_dn"] {
+            modes.push(KernelUpscalerDescriptor {
+                id: id.into(),
+                name: id.into(),
+                group_id: "anime4k_denoise".into(),
+                group_name: "Anime4K Denoise".into(),
+            });
+        }
+        engine.kernel_capabilities = KernelUpscalerCapabilities {
+            modes,
+            supports_custom_network: true,
+            supports_post_process: true,
+        };
+        engine.refresh_enhancements();
+
+        engine.set_enhancement_page("u:anime4k".into());
+        assert_eq!(engine.state.player.enhancement_page, "u:anime4k");
+        assert_eq!(engine.state.player.enhancement_page_title, "Anime4K");
+        assert!(!engine.state.player.active_enhancement_is_filter);
+        let ids: Vec<&str> = engine
+            .state
+            .player
+            .active_enhancements
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["anime4k_s", "anime4k_m", "anime4k_l"]);
+
+        engine.set_enhancement_page("u:anime4k_denoise".into());
+        assert_eq!(engine.state.player.enhancement_page_title, "Anime4K 降噪");
+        assert_eq!(engine.state.player.active_enhancements.len(), 2);
+
+        // Non-existent group resets cleanly back to the root page.
+        engine.set_enhancement_page("u:plugin:missing".into());
+        assert!(engine.state.player.enhancement_page.is_empty());
+        assert!(engine.state.player.enhancement_page_title.is_empty());
+        assert!(engine.state.player.active_enhancements.is_empty());
     }
 }

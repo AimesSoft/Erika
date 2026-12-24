@@ -20,8 +20,6 @@ pub struct PlayerDraft {
     pub tracks_open: bool,
     pub rate_open: bool,
     pub enhancement_open: bool,
-    /// Sub-page key inside the enhancement popover / Picture tab (`""` = root).
-    pub enhancement_page: String,
     pub danmaku_open: bool,
     pub composer_open: bool,
     /// The television's danmaku field, in place of the seek bar.
@@ -45,16 +43,12 @@ pub struct PlayerDraft {
 }
 
 #[component]
-pub fn player_enhancement_open_watcher(#[session] draft: PlayerDraft) -> impl View {
+pub fn player_enhancement_open_watcher(
+    app: erika::Client,
+    #[session] draft: PlayerDraft,
+) -> impl View {
     ui! {
-        Watch(value: draft.enhancement_open) => draft.enhancement_page.set("")
-    }
-}
-
-#[component]
-pub fn player_tab_watcher(app: erika::Client, #[session] draft: PlayerDraft) -> impl View {
-    ui! {
-        Watch(value: app.player.tab) => draft.enhancement_page.set("")
+        Watch(value: draft.enhancement_open) => app.set_enhancement_page("")
     }
 }
 
@@ -75,8 +69,7 @@ pub fn player(
 ) -> impl View {
     ui! {
         Stack(appearance: dark, tint: text.primary, variant: player_black) {
-            player_enhancement_open_watcher()
-            player_tab_watcher(app: app)
+            player_enhancement_open_watcher(app: app)
             // Every device has the desktop's layout at its own size: the title
             // and its actions along the top, a long seek bar, and the controls
             // along the bottom from both corners, so nothing has to be learned
@@ -630,12 +623,12 @@ pub fn player_tv_scene(
                 Shortcut(key: app.keys.seek_forward) => app.skip(10.0)
             }
             Shortcut(key: app.keys.play_pause) => app.toggle_pause()
-            if draft.enhancement_open && draft.enhancement_page != "" {
-                Shortcut(key: app.keys.back) => draft.enhancement_page.set("")
+            if draft.enhancement_open && app.player.enhancement_page != "" {
+                Shortcut(key: app.keys.back) => app.set_enhancement_page("")
             } else if draft.enhancement_open {
                 Shortcut(key: app.keys.back) => draft.enhancement_open.set(false)
-            } else if app.player.panel && app.player.tab == PlayerTab::Picture && draft.enhancement_page != "" {
-                Shortcut(key: app.keys.back) => draft.enhancement_page.set("")
+            } else if app.player.panel && app.player.tab == PlayerTab::Picture && app.player.enhancement_page != "" {
+                Shortcut(key: app.keys.back) => app.set_enhancement_page("")
             } else if app.player.panel {
                 Shortcut(key: app.keys.back) => app.player_panel(false)
             } else if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
@@ -752,8 +745,8 @@ pub fn player_overlays(app: erika::Client) -> impl View {
 #[component]
 pub fn player_top_back_shortcut(app: erika::Client, #[session] draft: PlayerDraft) -> impl View {
     ui! {
-        if draft.enhancement_open && draft.enhancement_page != "" {
-            Shortcut(key: app.keys.back) => draft.enhancement_page.set("")
+        if draft.enhancement_open && app.player.enhancement_page != "" {
+            Shortcut(key: app.keys.back) => app.set_enhancement_page("")
         } else if draft.enhancement_open {
             Shortcut(key: app.keys.back) => draft.enhancement_open.set(false)
         } else if draft.tracks_open {
@@ -766,8 +759,8 @@ pub fn player_top_back_shortcut(app: erika::Client, #[session] draft: PlayerDraf
             Shortcut(key: app.keys.back) => draft.composer_open.set(false)
         } else if draft.volume_open {
             Shortcut(key: app.keys.back) => draft.volume_open.set(false)
-        } else if app.player.panel && app.player.tab == PlayerTab::Picture && draft.enhancement_page != "" {
-            Shortcut(key: app.keys.back) => draft.enhancement_page.set("")
+        } else if app.player.panel && app.player.tab == PlayerTab::Picture && app.player.enhancement_page != "" {
+            Shortcut(key: app.keys.back) => app.set_enhancement_page("")
         } else if app.player.panel {
             Shortcut(key: app.keys.back) => app.player_panel(false)
         } else if !(build.modules.anime && app.features.anime) && !(build.modules.library && app.features.library) && !(build.modules.downloads && app.features.downloads) && !app.chat.enabled {
@@ -1330,23 +1323,11 @@ pub fn player_controls(
 }
 
 #[component]
-pub fn player_enhancement_subpage_header(
-    app: erika::Client,
-    #[session] draft: PlayerDraft,
-) -> impl View {
+pub fn player_enhancement_subpage_header(app: erika::Client) -> impl View {
     ui! {
         Row(gap: 6, align: center) {
-            IconButton(id: enhancement_back, icon: "chevron.left", label: tr! { "zh-Hans" => "返回", "en" => "Back" }, prominence: plain) => draft.enhancement_page.set("")
-            ForEach(items: app.player.enhancement_groups, key: id) |group| {
-                if group.page_key == draft.enhancement_page {
-                    Text(content: group.name, style: headline, lines: 1)
-                }
-            }
-            ForEach(items: app.player.filter_groups, key: id) |group| {
-                if group.page_key == draft.enhancement_page {
-                    Text(content: group.name, style: headline, lines: 1)
-                }
-            }
+            IconButton(id: enhancement_back, icon: "chevron.left", label: tr! { "zh-Hans" => "返回", "en" => "Back" }, prominence: plain) => app.set_enhancement_page("")
+            Text(content: app.player.enhancement_page_title, style: headline, lines: 1)
             Spacer
         }
     }
@@ -1356,10 +1337,9 @@ pub fn player_enhancement_subpage_header(
 pub fn player_enhancement_content(
     app: erika::Client,
     show_telemetry: bool,
-    #[session] draft: PlayerDraft,
 ) -> impl View {
     ui! {
-        if draft.enhancement_page == "" {
+        if app.player.enhancement_page == "" {
             Column(gap: 14, appear: settings_page_in) {
                 if app.player.enhancement_status.building || app.player.filter_status.building {
                     Row(gap: 8, padding_x: 4, align: center) {
@@ -1424,7 +1404,7 @@ pub fn player_enhancement_content(
                                             }
                                             Stack(variant: panel_secondary) { Label(title: tr! { "zh-Hans" => "展开", "en" => "Open" }, icon: "chevron.right", display: icon, style: caption) }
                                         }
-                                    } => draft.enhancement_page.set(group.page_key)
+                                    } => app.set_enhancement_page(group.page_key)
                                 }
                             }
                         }
@@ -1470,7 +1450,7 @@ pub fn player_enhancement_content(
                                                 }
                                                 Stack(variant: panel_secondary) { Label(title: tr! { "zh-Hans" => "展开", "en" => "Open" }, icon: "chevron.right", display: icon, style: caption) }
                                             }
-                                        } => draft.enhancement_page.set(group.page_key)
+                                        } => app.set_enhancement_page(group.page_key)
                                     }
                                 }
                             }
@@ -1496,8 +1476,19 @@ pub fn player_enhancement_content(
             Column(gap: 6, appear: settings_page_in) {
                 Stack(variant: row_group) {
                     Column(gap: 2, padding: 4) {
-                        ForEach(items: app.player.enhancements, key: id) |item| {
-                            if item.page_key == draft.enhancement_page {
+                        if app.player.active_enhancement_is_filter {
+                            ForEach(items: app.player.active_enhancements, key: id) |item| {
+                                Button(id: filter_item, label: item.name, variant: row) {
+                                    Row(gap: 10, height: 32, padding_x: 4, align: center) {
+                                        Text(content: item.name, lines: 1) Spacer
+                                        if app.player.filter == item.id {
+                                            Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) }
+                                        }
+                                    }
+                                } => app.set_filter(item.id)
+                            }
+                        } else {
+                            ForEach(items: app.player.active_enhancements, key: id) |item| {
                                 Button(id: enhancement_item, label: item.name, variant: row) {
                                     Row(gap: 10, height: 32, padding_x: 4, align: center) {
                                         Text(content: item.name, lines: 1) Spacer
@@ -1508,18 +1499,6 @@ pub fn player_enhancement_content(
                                 } => app.set_enhancement(item.id)
                             }
                         }
-                        ForEach(items: app.player.filters, key: id) |item| {
-                            if item.page_key == draft.enhancement_page {
-                                Button(id: filter_item, label: item.name, variant: row) {
-                                    Row(gap: 10, height: 32, padding_x: 4, align: center) {
-                                        Text(content: item.name, lines: 1) Spacer
-                                        if app.player.filter == item.id {
-                                            Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "已选", "en" => "Selected" }, icon: "checkmark", display: icon) }
-                                        }
-                                    }
-                                } => app.set_filter(item.id)
-                            }
-                        }
                     }
                 }
             }
@@ -1528,10 +1507,10 @@ pub fn player_enhancement_content(
 }
 
 #[component]
-pub fn player_enhancement_menu(app: erika::Client, #[session] draft: PlayerDraft) -> impl View {
+pub fn player_enhancement_menu(app: erika::Client) -> impl View {
     ui! {
         Column(gap: 12, width: 320, padding: 6) {
-            if draft.enhancement_page == "" {
+            if app.player.enhancement_page == "" {
                 Text(content: tr! { "zh-Hans" => "画质增强", "en" => "Enhancement" }, style: title3)
             } else {
                 player_enhancement_subpage_header(app: app)
@@ -2050,7 +2029,7 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                 Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                             } }
                         PlayerTab::Picture => { Column(gap: 10, padding_y: 4) {
-                                if draft.enhancement_page != "" {
+                                if app.player.enhancement_page != "" {
                                     player_enhancement_subpage_header(app: app)
                                 }
                                 player_enhancement_content(app: app, show_telemetry: true)

@@ -1554,6 +1554,15 @@ pub mod erika {
         pub has_filters: bool,
         pub filter_status: EnhancementStatus,
         pub filter_supports_custom: bool,
+        /// Current drill-down page key (`""` = root, `"u:<group>"`, or `"f:<group>"`).
+        pub enhancement_page: String,
+        /// Display title for the currently open enhancement or filter sub-page.
+        #[content]
+        pub enhancement_page_title: String,
+        /// Pre-filtered options for the currently open enhancement or filter sub-page.
+        pub active_enhancements: Vec<EnhancementOption>,
+        /// Whether `active_enhancements` represents post-process filters instead of upscalers.
+        pub active_enhancement_is_filter: bool,
         /// Number of enabled plugins supplying upscaler models or filters.
         pub picture_plugin_count: i64,
         pub volume: f64,
@@ -2464,6 +2473,8 @@ pub mod erika {
         fn select_audio_track(&mut self, id: i64) -> Result<(), CommandError>;
         fn set_enhancement(&mut self, value: String) -> Result<(), CommandError>;
         fn set_filter(&mut self, value: String) -> Result<(), CommandError>;
+        /// Open or exit an upscaler/filter drill-down sub-page (`""` = root).
+        fn set_enhancement_page(&mut self, page: String) -> Result<(), CommandError>;
         /// Open Settings › Plugins filtered to the Picture category.
         fn open_picture_plugins(&mut self) -> Result<(), CommandError>;
         fn set_subtitle_supersampling(&mut self, enabled: bool) -> Result<(), CommandError>;

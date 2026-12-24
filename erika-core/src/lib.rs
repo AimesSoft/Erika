@@ -791,6 +791,7 @@ mod commands_inner {
         fn select_audio_track(&mut self, id: i64) -> Result<(), CommandError>;
         fn set_enhancement(&mut self, value: String) -> Result<(), CommandError>;
         fn set_filter(&mut self, value: String) -> Result<(), CommandError>;
+        fn set_enhancement_page(&mut self, page: String) -> Result<(), CommandError>;
         fn open_picture_plugins(&mut self) -> Result<(), CommandError>;
         fn set_subtitle_supersampling(&mut self, enabled: bool) -> Result<(), CommandError>;
         fn set_player_number(&mut self, key: String, value: f64) -> Result<(), CommandError>;
@@ -1721,6 +1722,11 @@ impl erika::Commands for ErikaEngine {
     fn set_filter(&mut self, value: String) -> Result<(), CommandError> {
         self.with_current_session(|this| {
             commands_inner::ErikaCommandsInner::set_filter(this, value)
+        })
+    }
+    fn set_enhancement_page(&mut self, page: String) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            commands_inner::ErikaCommandsInner::set_enhancement_page(this, page)
         })
     }
     fn open_picture_plugins(&mut self) -> Result<(), CommandError> {
@@ -3226,6 +3232,9 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
         self.require_playing()?;
         self.state.player.panel = visible;
         self.normalize_player_tab();
+        if !visible {
+            self.set_enhancement_page(String::new());
+        }
         Ok(())
     }
     fn player_tab(&mut self, tab: PlayerTab) -> Result<(), CommandError> {
@@ -3233,6 +3242,7 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
         self.state.player.tab = tab;
         self.normalize_player_tab();
         self.state.player.panel = true;
+        self.set_enhancement_page(String::new());
         Ok(())
     }
     fn select_subtitle_track(&mut self, id: i64) -> Result<(), CommandError> {
@@ -3255,6 +3265,10 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
         self.state.player.filter = id;
         self.refresh_enhancements();
         self.apply_filter();
+        Ok(())
+    }
+    fn set_enhancement_page(&mut self, page: String) -> Result<(), CommandError> {
+        ErikaEngine::set_enhancement_page(self, page);
         Ok(())
     }
     fn open_picture_plugins(&mut self) -> Result<(), CommandError> {
