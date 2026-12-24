@@ -737,9 +737,9 @@ pub fn player_overlays(app: erika::Client) -> impl View {
                     Stack(variant: player_ambient) {
                         Stack(variant: player_overlay) {
                             if app.paused {
-                                Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "暂停", "en" => "Pause" }, icon: "pause.fill", display: icon, font_size: 44) }
+                                Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "暂停", "en" => "Pause" }, icon: "play.fill", display: icon, font_size: 44) }
                             } else {
-                                Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "play.fill", display: icon, font_size: 44) }
+                                Stack(variant: player_text) { Label(title: tr! { "zh-Hans" => "播放", "en" => "Play" }, icon: "pause.fill", display: icon, font_size: 44) }
                             }
                         }
                     }
