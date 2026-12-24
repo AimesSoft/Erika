@@ -983,6 +983,9 @@ impl ErikaEngine {
     pub(super) fn reset_player(&mut self, episode: Option<i64>) {
         self.state.player.episode = episode.unwrap_or(1);
         self.state.player.episodes = episode.is_some();
+        if !self.state.player.episodes && self.state.player.tab == PlayerTab::Playlist {
+            self.state.player.tab = PlayerTab::Playback;
+        }
         self.state.player.panel = false;
         self.state.player.feedback = false;
         self.state.player.subtitle_file.clear();

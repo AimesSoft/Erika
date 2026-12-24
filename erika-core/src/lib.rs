@@ -509,6 +509,18 @@ impl ErikaEngine {
             Err(CommandError::new("nothing_playing", "nothing is playing"))
         }
     }
+
+    fn normalize_player_tab(&mut self) {
+        if !self.state.features.danmaku && self.state.player.tab == PlayerTab::Danmaku {
+            self.state.player.tab = PlayerTab::Subtitles;
+        }
+        if !self.state.features.enhance && self.state.player.tab == PlayerTab::Picture {
+            self.state.player.tab = PlayerTab::Subtitles;
+        }
+        if !self.state.player.episodes && self.state.player.tab == PlayerTab::Playlist {
+            self.state.player.tab = PlayerTab::Playback;
+        }
+    }
 }
 
 mod commands_inner {
@@ -3171,6 +3183,9 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
         player.episode_list.clear();
         player.episode_list.shrink_to_fit();
         player.episodes = false;
+        if player.tab == PlayerTab::Playlist {
+            player.tab = PlayerTab::Playback;
+        }
         player.has_previous = false;
         player.has_next = false;
         player.queue_index = 1;
@@ -3287,17 +3302,13 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
     fn player_panel(&mut self, visible: bool) -> Result<(), CommandError> {
         self.require_playing()?;
         self.state.player.panel = visible;
-        if !self.state.features.danmaku && self.state.player.tab == PlayerTab::Danmaku {
-            self.state.player.tab = PlayerTab::Subtitles;
-        }
-        if !self.state.features.enhance && self.state.player.tab == PlayerTab::Picture {
-            self.state.player.tab = PlayerTab::Subtitles;
-        }
+        self.normalize_player_tab();
         Ok(())
     }
     fn player_tab(&mut self, tab: PlayerTab) -> Result<(), CommandError> {
         self.require_playing()?;
         self.state.player.tab = tab;
+        self.normalize_player_tab();
         self.state.player.panel = true;
         Ok(())
     }

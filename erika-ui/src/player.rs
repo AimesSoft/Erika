@@ -1772,46 +1772,88 @@ pub fn player_danmaku_colors(app: erika::Client, #[session] draft: PlayerDraft) 
 }
 
 #[component]
-pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl View {
+pub fn player_panel_tabs(app: erika::Client) -> impl View {
     ui! {
-        Column(gap: 0, width: 320) {
-            // Keep navigation visible while long track lists scroll.
-            Text(content: tr! { "zh-Hans" => "播放设置", "en" => "Playback settings" }, style: title3)
-            Canvas(height: 12)
-            // `.c-seg`: 34 points tall, whatever the platform's control.
-            Row(height: 34, align: center) {
-                // The picture page holds the enhance module's upscaling
-                // alone, and the danmaku page the danmaku module's.
+        // `.c-seg`: 34 points tall, whatever the platform's control.
+        Row(height: 34, align: center) {
+            // The picture page holds the enhance module's upscaling
+            // alone, the danmaku page the danmaku module's, and the
+            // playlist page only appears when there are multiple items.
+            if app.player.episodes {
                 if (build.modules.danmaku && app.features.danmaku) && (build.modules.enhance && app.features.enhance) {
-                    Picker(id: tab, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
+                    Picker(id: tab_with_playlist, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
                         PickerOption(value: PlayerTab::Danmaku, label: tr! { "zh-Hans" => "弹幕", "en" => "Danmaku" })
                         PickerOption(value: PlayerTab::Subtitles, label: tr! { "zh-Hans" => "字幕", "en" => "Subtitles" })
                         PickerOption(value: PlayerTab::Picture, label: tr! { "zh-Hans" => "画面", "en" => "Picture" })
                         PickerOption(value: PlayerTab::Audio, label: tr! { "zh-Hans" => "音频", "en" => "Audio" })
+                        PickerOption(value: PlayerTab::Playlist, label: tr! { "zh-Hans" => "列表", "en" => "Queue" })
                         PickerOption(value: PlayerTab::Playback, label: tr! { "zh-Hans" => "播放", "en" => "Playback" })
                     } => app.player_tab(app.player.tab)
                 } else if (build.modules.danmaku && app.features.danmaku) {
-                    Picker(id: tab_without_picture, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
+                    Picker(id: tab_with_playlist_without_picture, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
                         PickerOption(value: PlayerTab::Danmaku, label: tr! { "zh-Hans" => "弹幕", "en" => "Danmaku" })
                         PickerOption(value: PlayerTab::Subtitles, label: tr! { "zh-Hans" => "字幕", "en" => "Subtitles" })
                         PickerOption(value: PlayerTab::Audio, label: tr! { "zh-Hans" => "音频", "en" => "Audio" })
+                        PickerOption(value: PlayerTab::Playlist, label: tr! { "zh-Hans" => "列表", "en" => "Queue" })
                         PickerOption(value: PlayerTab::Playback, label: tr! { "zh-Hans" => "播放", "en" => "Playback" })
                     } => app.player_tab(app.player.tab)
                 } else if (build.modules.enhance && app.features.enhance) {
-                    Picker(id: tab_without_danmaku, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
+                    Picker(id: tab_with_playlist_without_danmaku, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
                         PickerOption(value: PlayerTab::Subtitles, label: tr! { "zh-Hans" => "字幕", "en" => "Subtitles" })
                         PickerOption(value: PlayerTab::Picture, label: tr! { "zh-Hans" => "画面", "en" => "Picture" })
                         PickerOption(value: PlayerTab::Audio, label: tr! { "zh-Hans" => "音频", "en" => "Audio" })
+                        PickerOption(value: PlayerTab::Playlist, label: tr! { "zh-Hans" => "列表", "en" => "Queue" })
                         PickerOption(value: PlayerTab::Playback, label: tr! { "zh-Hans" => "播放", "en" => "Playback" })
                     } => app.player_tab(app.player.tab)
                 } else {
-                    Picker(id: tab_plain, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
+                    Picker(id: tab_with_playlist_plain, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
                         PickerOption(value: PlayerTab::Subtitles, label: tr! { "zh-Hans" => "字幕", "en" => "Subtitles" })
                         PickerOption(value: PlayerTab::Audio, label: tr! { "zh-Hans" => "音频", "en" => "Audio" })
+                        PickerOption(value: PlayerTab::Playlist, label: tr! { "zh-Hans" => "列表", "en" => "Queue" })
                         PickerOption(value: PlayerTab::Playback, label: tr! { "zh-Hans" => "播放", "en" => "Playback" })
                     } => app.player_tab(app.player.tab)
                 }
+            } else if (build.modules.danmaku && app.features.danmaku) && (build.modules.enhance && app.features.enhance) {
+                Picker(id: tab, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
+                    PickerOption(value: PlayerTab::Danmaku, label: tr! { "zh-Hans" => "弹幕", "en" => "Danmaku" })
+                    PickerOption(value: PlayerTab::Subtitles, label: tr! { "zh-Hans" => "字幕", "en" => "Subtitles" })
+                    PickerOption(value: PlayerTab::Picture, label: tr! { "zh-Hans" => "画面", "en" => "Picture" })
+                    PickerOption(value: PlayerTab::Audio, label: tr! { "zh-Hans" => "音频", "en" => "Audio" })
+                    PickerOption(value: PlayerTab::Playback, label: tr! { "zh-Hans" => "播放", "en" => "Playback" })
+                } => app.player_tab(app.player.tab)
+            } else if (build.modules.danmaku && app.features.danmaku) {
+                Picker(id: tab_without_picture, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
+                    PickerOption(value: PlayerTab::Danmaku, label: tr! { "zh-Hans" => "弹幕", "en" => "Danmaku" })
+                    PickerOption(value: PlayerTab::Subtitles, label: tr! { "zh-Hans" => "字幕", "en" => "Subtitles" })
+                    PickerOption(value: PlayerTab::Audio, label: tr! { "zh-Hans" => "音频", "en" => "Audio" })
+                    PickerOption(value: PlayerTab::Playback, label: tr! { "zh-Hans" => "播放", "en" => "Playback" })
+                } => app.player_tab(app.player.tab)
+            } else if (build.modules.enhance && app.features.enhance) {
+                Picker(id: tab_without_danmaku, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
+                    PickerOption(value: PlayerTab::Subtitles, label: tr! { "zh-Hans" => "字幕", "en" => "Subtitles" })
+                    PickerOption(value: PlayerTab::Picture, label: tr! { "zh-Hans" => "画面", "en" => "Picture" })
+                    PickerOption(value: PlayerTab::Audio, label: tr! { "zh-Hans" => "音频", "en" => "Audio" })
+                    PickerOption(value: PlayerTab::Playback, label: tr! { "zh-Hans" => "播放", "en" => "Playback" })
+                } => app.player_tab(app.player.tab)
+            } else {
+                Picker(id: tab_plain, label: tr! { "zh-Hans" => "播放设置分页", "en" => "Playback settings tab" }, label_hidden: true, selected: app.player.tab, style: segmented) {
+                    PickerOption(value: PlayerTab::Subtitles, label: tr! { "zh-Hans" => "字幕", "en" => "Subtitles" })
+                    PickerOption(value: PlayerTab::Audio, label: tr! { "zh-Hans" => "音频", "en" => "Audio" })
+                    PickerOption(value: PlayerTab::Playback, label: tr! { "zh-Hans" => "播放", "en" => "Playback" })
+                } => app.player_tab(app.player.tab)
             }
+        }
+    }
+}
+
+#[component]
+pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl View {
+    ui! {
+        Column(gap: 0, width: if window.short || window.compact || window.medium { 340 } else { 360 }) {
+            // Keep navigation visible while long track lists scroll.
+            Text(content: tr! { "zh-Hans" => "播放设置", "en" => "Playback settings" }, style: title3)
+            Canvas(height: 12)
+            player_panel_tabs(app: app)
             Canvas(height: 4)
             Stack(height: if window.short || window.compact || window.medium { 180 } else { 360 }) {
                 ScrollView {
@@ -2045,11 +2087,10 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
                                     Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
                                 }
                             } }
+                        PlayerTab::Playlist => { Column(gap: 0, appear: settings_page_in) {
+                                player_episodes(app: app)
+                            } }
                         PlayerTab::Playback => { Column(gap: 0, appear: settings_page_in) {
-                                if app.player.episodes {
-                                    player_episodes(app: app)
-                                    Canvas(height: 0.5) { Shape(kind: rect, fill: control.border, opacity: 0.55) }
-                                }
                                 Row(height: 34, padding_x: 4) { Stack(variant: panel_secondary) { Text(content: tr! { "zh-Hans" => "播放", "en" => "Playback" }, style: caption) } Spacer }
                                 if app.player.has_chapters {
                                     ForEach(items: app.player.chapters, key: id) |chapter| {
@@ -2140,12 +2181,9 @@ pub fn player_panel(app: erika::Client, #[session] draft: PlayerDraft) -> impl V
 #[component]
 pub fn player_episodes(app: erika::Client) -> impl View {
     ui! {
-        Column(gap: 8, padding_x: 4, padding_y: 8) {
-            Text(content: tr! { "zh-Hans" => "选集", "en" => "Episodes" }, style: headline)
-            Column(gap: 4) {
-                ForEach(items: app.player.episode_list, key: id) |episode| {
-                    Switch(id: episode, label: episode.name, checked: app.player.queue_index == episode.id, style: button) => app.select_episode(episode.id)
-                }
+        Column(gap: 4, padding_x: 4, padding_y: 8) {
+            ForEach(items: app.player.episode_list, key: id) |episode| {
+                Switch(id: episode, label: episode.name, checked: app.player.queue_index == episode.id, style: button) => app.select_episode(episode.id)
             }
         }
     }

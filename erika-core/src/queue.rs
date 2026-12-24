@@ -236,6 +236,9 @@ impl ErikaEngine {
         let player = &mut self.state.player;
         player.queue_index = index as i64 + 1;
         player.episodes = self.queue.len() > 1;
+        if !player.episodes && player.tab == PlayerTab::Playlist {
+            player.tab = PlayerTab::Playback;
+        }
         player.has_previous = index > 0;
         player.has_next = index + 1 < self.queue.len();
         player.episode_list = self

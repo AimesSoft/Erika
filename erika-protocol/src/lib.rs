@@ -1252,6 +1252,8 @@ pub mod erika {
         Picture,
         #[label(tr! { "zh-Hans" => "音频", "en" => "Audio" })]
         Audio,
+        #[label(tr! { "zh-Hans" => "列表", "en" => "Queue" })]
+        Playlist,
         #[label(tr! { "zh-Hans" => "播放", "en" => "Playback" })]
         Playback,
     }
