@@ -168,3 +168,12 @@ fn rejected_dispatch_drops_its_private_packet_and_wrong_player_cannot_take_it() 
     ));
     assert!(kernel.opens.lock().unwrap().is_empty());
 }
+
+#[test]
+fn android_fd_uri_omits_zero_length_and_preserves_known_length() {
+    assert_eq!(
+        format_android_fd_uri(42, 4096),
+        "fd://42?offset=0&length=4096"
+    );
+    assert_eq!(format_android_fd_uri(42, 0), "fd://42?offset=0");
+}

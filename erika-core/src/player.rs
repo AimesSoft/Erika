@@ -560,6 +560,7 @@ fn playable(url: &str, browser: bool) -> bool {
     url.starts_with("file:")
         || url.starts_with("http://")
         || url.starts_with("https://")
+        || (!browser && url.starts_with("content:"))
         || (browser && url.starts_with("blob:"))
 }
 
@@ -2446,6 +2447,25 @@ pub(crate) mod tests {
     use crate::kernel::Kernel;
     use erika::Commands;
     use std::sync::Mutex;
+
+    #[test]
+    fn android_content_urls_open_native_kernel_without_simulating() {
+        let url = "content://com.android.externalstorage.documents/tree/primary%3AAnime/document/primary%3AAnime%2F01.mp4";
+        assert!(playable(url, false));
+        assert!(!playable(url, true));
+
+        let kernel = Arc::new(FakeKernel::default());
+        let mut e = ErikaEngine::default();
+        e.kernel = Some(kernel.clone());
+        e.open_file(MediaSource::new(url)).unwrap();
+        assert!(
+            e.state.video,
+            "content:// must use the native kernel, not simulated playback"
+        );
+        let opens = kernel.opens.lock().unwrap();
+        assert_eq!(opens.len(), 1);
+        assert_eq!(opens[0].0, url);
+    }
 
     #[test]
     fn source_notes_classify_logical_addresses() {

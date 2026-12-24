@@ -598,13 +598,21 @@ impl Kernel for Liberika {
         .clamp(2, 8192) as u32;
         let height = (raw_height & !1).max(2);
 
+        #[cfg(target_os = "android")]
+        let (gif_uri, gif_fd_guard) = transfer_android_content_uri(&media.uri)
+            .map(|transferred| (transferred.uri, transferred.guard))
+            .map_err(|error| error.message)?;
+        #[cfg(not(target_os = "android"))]
+        let gif_uri = media.uri.clone();
+        let mut gif_input = media;
+        gif_input.uri = gif_uri.clone();
         let mut options = GifExportOptions::new(
-            media.uri.clone(),
+            gif_uri,
             output_path,
             Duration::from_secs_f64(start.max(0.0)),
             Duration::from_secs_f64(end.max(0.0)),
         );
-        options.input = media;
+        options.input = gif_input;
         options.frames_per_second = if high_quality { 15 } else { 10 };
         options.output_width = width;
         options.output_height = height;
@@ -615,9 +623,12 @@ impl Kernel for Liberika {
         };
         options.overwrite = true;
 
-        export_gif(&options)
+        let result = export_gif(&options)
             .map(|_| ())
-            .map_err(|error| gif_export_error_message(&error).to_owned())
+            .map_err(|error| gif_export_error_message(&error).to_owned());
+        #[cfg(target_os = "android")]
+        drop(gif_fd_guard);
+        result
     }
 
     fn export_diagnostics(&self, output_path: PathBuf) -> Result<String, String> {
@@ -1198,9 +1209,7 @@ impl Session {
                 if config.player.renderer == RendererBackendPreference::WgpuFallback
                     && message.contains("wgpu") =>
             {
-                eprintln!(
-                    "liberika: wgpu renderer unavailable ({message}), falling back to auto"
-                );
+                eprintln!("liberika: wgpu renderer unavailable ({message}), falling back to auto");
                 config.player.renderer = RendererBackendPreference::Auto;
                 PresenterRuntime::new(config)
                     .map_err(|error| CommandError::new("kernel_failed", error_message(&error)))?
@@ -1522,7 +1531,12 @@ impl Session {
 
     /// Save the picture with its subtitles (and optionally danmaku), `width`
     /// wide or as wide as the video, as a PNG at `path`.
-    fn capture(&mut self, path: &Path, width: Option<u32>, with_danmaku: bool) -> Result<(), String> {
+    fn capture(
+        &mut self,
+        path: &Path,
+        width: Option<u32>,
+        with_danmaku: bool,
+    ) -> Result<(), String> {
         let (video_width, video_height) = self.video_dimensions();
         let width = width.unwrap_or(video_width).clamp(1, 7680);
         let height = ((u64::from(width) * u64::from(video_height)) / u64::from(video_width))
@@ -1591,6 +1605,48 @@ fn error_message(error: &PlayerError) -> &'static str {
 
 fn failed(error: PlayerError) -> CommandError {
     CommandError::new("media_error", error_message(&error))
+}
+
+#[cfg(any(target_os = "android", test))]
+fn format_android_fd_uri(raw_fd: i32, len: u64) -> String {
+    if len > 0 {
+        format!("fd://{raw_fd}?offset=0&length={len}")
+    } else {
+        format!("fd://{raw_fd}?offset=0")
+    }
+}
+
+#[cfg(target_os = "android")]
+struct TransferredAndroidUri {
+    uri: String,
+    guard: Option<liberika::source::AndroidOwnedFdRegistration>,
+}
+
+/// Convert an Android SAF `content:` URI into a registered `fd://` URI for one
+/// synchronous liberika call. Dropping `guard` closes the descriptor if
+/// liberika fails before adopting it.
+#[cfg(target_os = "android")]
+fn transfer_android_content_uri(url: &str) -> Result<TransferredAndroidUri, CommandError> {
+    use std::os::fd::AsRawFd;
+    if !url.starts_with("content:") {
+        return Ok(TransferredAndroidUri {
+            uri: url.to_string(),
+            guard: None,
+        });
+    }
+    let source_file = bern::files::open(url)
+        .map_err(|_| CommandError::new("source_unavailable", "无法读取媒体来源"))?;
+    let len = source_file.len();
+    let file = source_file
+        .into_file()
+        .map_err(|_| CommandError::new("source_unavailable", "无法读取媒体来源"))?;
+    let raw_fd = file.as_raw_fd();
+    let guard = liberika::source::register_android_owned_fd(file)
+        .map_err(|_| CommandError::new("source_unavailable", "无法读取媒体来源"))?;
+    Ok(TransferredAndroidUri {
+        uri: format_android_fd_uri(raw_fd, len),
+        guard: Some(guard),
+    })
 }
 
 fn platform_surface(surface: &VideoSurface) -> Result<PlatformSurface, CommandError> {
@@ -2182,23 +2238,56 @@ impl Worker {
                 session.own_track = None;
                 session.presenter.clear_danmaku();
                 session.rendered_at_open = session.presenter.stats().rendered_video_frames;
-                let external_subtitles: Vec<liberika::ExternalSubtitleSource> = self
-                    .settings
-                    .engine
-                    .external_subtitles
-                    .iter()
-                    .map(|sub| {
-                        let mut src = liberika::ExternalSubtitleSource::new(sub.url.clone());
-                        if let Some(title) = &sub.title {
-                            src = src.with_title(title.clone());
+                #[cfg(target_os = "android")]
+                let (open_url, main_fd_guard) = match transfer_android_content_uri(&url) {
+                    Ok(transferred) => (transferred.uri, transferred.guard),
+                    Err(error) => {
+                        session.error = Some(error.message.clone());
+                        return Err(CommandError::new("load_failed", error.message));
+                    }
+                };
+                #[cfg(not(target_os = "android"))]
+                let open_url = url.clone();
+                #[cfg(target_os = "android")]
+                let mut subtitle_fd_guards = Vec::new();
+                let mut saved_external_subtitles =
+                    Vec::with_capacity(self.settings.engine.external_subtitles.len());
+                let mut external_subtitles =
+                    Vec::with_capacity(self.settings.engine.external_subtitles.len());
+                for sub in &self.settings.engine.external_subtitles {
+                    let mut saved = liberika::ExternalSubtitleSource::new(sub.url.clone());
+                    if let Some(title) = &sub.title {
+                        saved = saved.with_title(title.clone());
+                    }
+                    if let Some(language) = &sub.language {
+                        saved = saved.with_language(language.clone());
+                    }
+                    #[cfg(target_os = "android")]
+                    let open_sub_url = match transfer_android_content_uri(&sub.url) {
+                        Ok(transferred) => {
+                            if let Some(guard) = transferred.guard {
+                                subtitle_fd_guards.push(guard);
+                            }
+                            transferred.uri
                         }
-                        if let Some(language) = &sub.language {
-                            src = src.with_language(language.clone());
+                        Err(_) => {
+                            saved_external_subtitles.push(saved);
+                            continue;
                         }
-                        src
-                    })
-                    .collect();
-                let media = MediaRequest::new(url.clone())
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let open_sub_url = sub.url.clone();
+                    let mut src = liberika::ExternalSubtitleSource::new(open_sub_url);
+                    if let Some(title) = &sub.title {
+                        src = src.with_title(title.clone());
+                    }
+                    if let Some(language) = &sub.language {
+                        src = src.with_language(language.clone());
+                    }
+                    saved_external_subtitles.push(saved);
+                    external_subtitles.push(src);
+                }
+                let media = MediaRequest::new(open_url)
                     .with_start_position((start > 0.0).then(|| Duration::from_secs_f64(start)))
                     .with_preferred_audio_languages(
                         self.settings.engine.preferred_audio_languages.clone(),
@@ -2211,8 +2300,16 @@ impl Worker {
                     .map_http_proxy(self.settings.engine.http_proxy.clone())
                     .map_http_read_ahead_bytes(self.settings.engine.http_read_ahead_bytes)
                     .map_http_back_buffer_bytes(self.settings.engine.http_back_buffer_bytes);
-                let saved_media = media.clone();
-                if let Err(error) = session.presenter.open(media) {
+                let mut saved_media = media.clone();
+                saved_media.uri = url.clone();
+                saved_media.external_subtitles = saved_external_subtitles;
+                let open_result = session.presenter.open(media);
+                #[cfg(target_os = "android")]
+                {
+                    drop(subtitle_fd_guards);
+                    drop(main_fd_guard);
+                }
+                if let Err(error) = open_result {
                     let message = error_message(&error);
                     session.error = Some(message.into());
                     return Err(CommandError::new("load_failed", message));
@@ -2465,6 +2562,23 @@ impl Worker {
             Setting::AudioTrack(id) => session.presenter.select_audio_track(Some(id)),
             Setting::SubtitleTrack(id) => session.presenter.select_subtitle_track(id),
             Setting::AddSubtitle(url) => {
+                #[cfg(target_os = "android")]
+                let result = match transfer_android_content_uri(&url) {
+                    Ok(transferred) => {
+                        let fd_guard = transferred.guard;
+                        let added = session
+                            .presenter
+                            .add_external_subtitle(transferred.uri)
+                            .and_then(|track| {
+                                session.presenter.select_subtitle_track(Some(track.id))
+                            })
+                            .map_err(|error| error_message(&error).to_owned());
+                        drop(fd_guard);
+                        added
+                    }
+                    Err(error) => Err(error.message),
+                };
+                #[cfg(not(target_os = "android"))]
                 let result = session
                     .presenter
                     .add_external_subtitle(url.clone())
