@@ -1564,6 +1564,9 @@ impl ErikaEngine {
         if self.state.video {
             if let Some(kernel) = self.kernel() {
                 self.follow(kernel.playback());
+                if !self.state.playing {
+                    return;
+                }
                 while let Some((file, result)) = kernel.take_danmaku_result() {
                     match result {
                         Ok(count) => {
@@ -3764,7 +3767,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn real_queue_switches_sources_and_end_obeys_autoplay() {
+    fn real_queue_switches_sources_and_end_obeys_playback_end() {
         let (mut e, kernel) = with_kernel();
         let dir = std::env::temp_dir().join(format!("erika-queue-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3801,8 +3804,25 @@ pub(crate) mod tests {
         e.select_episode(3).unwrap();
         assert!(!e.state.player.has_next);
         assert!(e.change_episode(1).is_err());
-        e.set_preference("autoplay".into(), false).unwrap();
+
+        // Pause at end keeps player open and paused on the current episode.
+        e.set_playback_end(PlaybackEnd::Pause).unwrap();
         e.select_episode(1).unwrap();
+        *kernel.playback.lock().unwrap() = Playback {
+            source: Some(first.url.clone()),
+            loaded: true,
+            ended: true,
+            duration: Some(100.0),
+            position: 100.0,
+            ..Playback::default()
+        };
+        e.player_tick().unwrap();
+        assert!(e.state.playing);
+        assert_eq!(e.state.player.queue_index, 1);
+        assert!(e.state.paused);
+
+        // Exit at end closes the player completely.
+        e.set_playback_end(PlaybackEnd::Exit).unwrap();
         *kernel.playback.lock().unwrap() = Playback {
             source: Some(first.url),
             loaded: true,
@@ -3812,9 +3832,31 @@ pub(crate) mod tests {
             ..Playback::default()
         };
         e.player_tick().unwrap();
-        assert_eq!(e.state.player.queue_index, 1);
-        assert!(e.state.paused);
+        assert!(!e.state.playing);
+        assert!(!e.state.expanded);
+        assert!(e.queue.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn playback_end_restores_new_values_and_migrates_legacy_settings() {
+        let (mut e, _kernel) = with_kernel();
+        e.db.set_setting("autoplay", Some("false"));
+        e.restore_playback_preferences();
+        assert_eq!(e.state.preferences.playback_end, PlaybackEnd::Pause);
+
+        e.set_playback_end(PlaybackEnd::Next).unwrap();
+        assert_eq!(e.db.setting("autoplay"), None);
+        e.restore_playback_preferences();
+        assert_eq!(e.state.preferences.playback_end, PlaybackEnd::Next);
+
+        e.db.set_setting("playback.end", Some("Stop"));
+        e.restore_playback_preferences();
+        assert_eq!(e.state.preferences.playback_end, PlaybackEnd::Pause);
+
+        e.set_playback_end(PlaybackEnd::Exit).unwrap();
+        e.restore_playback_preferences();
+        assert_eq!(e.state.preferences.playback_end, PlaybackEnd::Exit);
     }
 
     #[test]

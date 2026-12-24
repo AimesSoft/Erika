@@ -6,7 +6,6 @@ impl ErikaEngine {
         use erika::Commands;
         for key in [
             "remember_position",
-            "autoplay",
             "hardware_decode",
             "show_danmaku",
             "auto_match",
@@ -247,8 +246,13 @@ impl ErikaEngine {
         self.state.player.filter = crate::enhance::normalize_id(
             self.db.setting("player.filter").as_deref().unwrap_or("off"),
         );
+        let legacy_autoplay_off = self.db.setting("autoplay").as_deref() == Some("false");
         self.state.preferences.playback_end = match self.db.setting("playback.end").as_deref() {
-            Some("Stop") => PlaybackEnd::Stop,
+            Some("Pause") | Some("Stop") => PlaybackEnd::Pause,
+            Some("Exit") => PlaybackEnd::Exit,
+            Some("Next") | None if legacy_autoplay_off => PlaybackEnd::Pause,
+            Some("Next") => PlaybackEnd::Next,
+            _ if legacy_autoplay_off => PlaybackEnd::Pause,
             _ => PlaybackEnd::Next,
         };
         self.state.preferences.player_back = match self.db.setting("playback.back").as_deref() {

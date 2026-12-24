@@ -591,7 +591,6 @@ pub fn settings_general(app: erika::Client) -> impl View {
             Watch(value: app.features.plugins) => app.visit_settings_page(SettingsPage::General)
             Section(title: tr! { "zh-Hans" => "启动", "en" => "Startup" }) {
                 Picker(id: startup, label: tr! { "zh-Hans" => "启动时打开", "en" => "Open at startup" }, selected: app.preferences.startup, style: menu) => app.set_startup(app.preferences.startup)
-                Picker(id: playback_end, label: tr! { "zh-Hans" => "播放结束后", "en" => "When playback ends" }, selected: app.preferences.playback_end, style: menu) => app.set_playback_end(app.preferences.playback_end)
             }
             Section(title: tr! { "zh-Hans" => "语言", "en" => "Language" }) {
                 Picker(id: language, label: tr! { "zh-Hans" => "界面语言", "en" => "Interface language" }, selected: app.preferences.language, style: menu) => app.set_language(app.preferences.language)
@@ -774,7 +773,7 @@ pub fn settings_player(app: erika::Client, #[session] draft: SettingsDraft) -> i
                 Picker(id: speed, label: tr! { "zh-Hans" => "默认倍速", "en" => "Default speed" }, selected: app.preferences.speed, style: menu) => app.set_speed(app.preferences.speed)
                 Switch(id: skip_segments, label: tr! { "zh-Hans" => "片头／片尾跳过提示", "en" => "Opening / ending skip hint" }, checked: app.player.skip_intro, style: switch) => app.set_skip_intro(app.player.skip_intro)
                 Switch(id: remember_position, label: tr! { "zh-Hans" => "记住播放位置", "en" => "Remember playback position" }, checked: app.preferences.remember_position, style: switch) => app.set_preference("remember_position", app.preferences.remember_position)
-                Switch(id: autoplay, label: tr! { "zh-Hans" => "自动连播下一集", "en" => "Automatically play next episode" }, checked: app.preferences.autoplay, style: switch) => app.set_preference("autoplay", app.preferences.autoplay)
+                Picker(id: playback_end, label: tr! { "zh-Hans" => "播完后操作", "en" => "After playback" }, selected: app.preferences.playback_end, style: menu) => app.set_playback_end(app.preferences.playback_end)
                 Picker(id: player_back, label: tr! { "zh-Hans" => "播放时返回", "en" => "Back while playing" }, selected: app.preferences.player_back, style: menu) => app.set_player_back(app.preferences.player_back)
             }
             Section(title: tr! { "zh-Hans" => "输出与渲染", "en" => "Output and Rendering" }) {

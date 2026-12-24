@@ -301,30 +301,37 @@ impl ErikaEngine {
     }
 
     pub(super) fn advance_at_end(&mut self) {
-        // EOF consumes the entire physical file, including every chapter. Do
-        // not reopen a later queue item that points back into that same file.
-        let next = self
-            .queue
-            .iter()
-            .enumerate()
-            .skip(self.state.player.queue_index.max(0) as usize)
-            .find(|(_, entry)| {
-                self.current_source()
-                    .is_none_or(|s| s.url != entry.source.url)
-            })
-            .map(|(index, _)| index as i64 + 1);
-        if let Some(next) = next.filter(|_| {
-            self.state.preferences.autoplay
-                && self.state.preferences.playback_end == PlaybackEnd::Next
-        }) {
-            if let Err(error) = self.play_queue(next, false) {
+        match self.state.preferences.playback_end {
+            PlaybackEnd::Pause => {
                 self.state.paused = true;
-                self.notify(Notice::OperationFailed {
-                    reason: error.message,
-                });
             }
-        } else {
-            self.state.paused = true;
+            PlaybackEnd::Exit => {
+                self.close_player_now();
+            }
+            PlaybackEnd::Next => {
+                // EOF consumes the entire physical file, including every chapter. Do
+                // not reopen a later queue item that points back into that same file.
+                let next = self
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .skip(self.state.player.queue_index.max(0) as usize)
+                    .find(|(_, entry)| {
+                        self.current_source()
+                            .is_none_or(|s| s.url != entry.source.url)
+                    })
+                    .map(|(index, _)| index as i64 + 1);
+                if let Some(next) = next {
+                    if let Err(error) = self.play_queue(next, false) {
+                        self.state.paused = true;
+                        self.notify(Notice::OperationFailed {
+                            reason: error.message,
+                        });
+                    }
+                } else {
+                    self.state.paused = true;
+                }
+            }
         }
     }
 }

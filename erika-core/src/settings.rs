@@ -165,7 +165,6 @@ pub fn default_preferences() -> Preferences {
         auto_updates: true,
         reduce_motion: false,
         remember_position: true,
-        autoplay: true,
         hardware_decode: true,
         show_danmaku: true,
         auto_match: true,

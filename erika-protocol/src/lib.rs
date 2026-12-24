@@ -91,10 +91,12 @@ pub mod erika {
 
     #[value]
     pub enum PlaybackEnd {
-        #[label(tr! { "zh-Hans" => "播放下一集", "en" => "Play next episode" })]
+        #[label(tr! { "zh-Hans" => "暂停", "en" => "Pause" })]
+        Pause,
+        #[label(tr! { "zh-Hans" => "退出播放", "en" => "Exit playback" })]
+        Exit,
+        #[label(tr! { "zh-Hans" => "自动连播下一集", "en" => "Auto-play next episode" })]
         Next,
-        #[label(tr! { "zh-Hans" => "停止播放", "en" => "Stop playback" })]
-        Stop,
     }
 
     #[value]
@@ -384,7 +386,6 @@ pub mod erika {
         pub auto_updates: bool,
         pub reduce_motion: bool,
         pub remember_position: bool,
-        pub autoplay: bool,
         pub hardware_decode: bool,
         pub show_danmaku: bool,
         pub auto_match: bool,
@@ -443,8 +444,6 @@ pub mod erika {
         Account,
         #[label(tr! { "zh-Hans" => "启动时打开", "en" => "Open at Startup" })]
         Startup,
-        #[label(tr! { "zh-Hans" => "播放结束后", "en" => "When Playback Ends" })]
-        PlaybackEnd,
         #[label(tr! { "zh-Hans" => "界面语言", "en" => "Interface Language" })]
         Language,
         #[label(tr! { "zh-Hans" => "自动检查更新", "en" => "Automatically Check for Updates" })]
@@ -463,8 +462,8 @@ pub mod erika {
         SkipIntro,
         #[label(tr! { "zh-Hans" => "记住播放位置", "en" => "Remember Playback Position" })]
         RememberPosition,
-        #[label(tr! { "zh-Hans" => "自动连播下一集", "en" => "Automatically Play Next Episode" })]
-        Autoplay,
+        #[label(tr! { "zh-Hans" => "播完后操作", "en" => "After Playback" })]
+        PlaybackEnd,
         #[label(tr! { "zh-Hans" => "播放时返回", "en" => "Back While Playing" })]
         PlayerBack,
         #[label(tr! { "zh-Hans" => "画框圆角", "en" => "Frame Corners" })]

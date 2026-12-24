@@ -32,13 +32,6 @@ pub(crate) fn settings(text: &str, features: &FeatureSelection) -> Vec<SettingRe
             true,
         ),
         (
-            I::PlaybackEnd,
-            P::General,
-            "播放结束后 when playback ends",
-            "播放下一集 停止播放 next stop",
-            true,
-        ),
-        (
             I::Language,
             P::General,
             "界面语言 interface language",
@@ -88,10 +81,10 @@ pub(crate) fn settings(text: &str, features: &FeatureSelection) -> Vec<SettingRe
             true,
         ),
         (
-            I::Autoplay,
+            I::PlaybackEnd,
             P::Player,
-            "自动连播下一集 automatically play next episode",
-            "autoplay",
+            "播完后操作 after playback",
+            "播放结束后 自动连播下一集 暂停 退出播放 when playback ends autoplay next pause exit stop",
             true,
         ),
         (

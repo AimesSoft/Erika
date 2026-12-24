@@ -2263,6 +2263,9 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
     fn set_playback_end(&mut self, value: PlaybackEnd) -> Result<(), CommandError> {
         self.db
             .set_setting("playback.end", Some(&format!("{value:?}")));
+        if self.db.setting("autoplay").is_some() {
+            self.db.set_setting("autoplay", None);
+        }
         self.state.preferences.playback_end = value;
         Ok(())
     }
@@ -2349,7 +2352,6 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
             "auto_updates" => self.state.preferences.auto_updates = value,
             "reduce_motion" => self.state.preferences.reduce_motion = value,
             "remember_position" => self.state.preferences.remember_position = value,
-            "autoplay" => self.state.preferences.autoplay = value,
             "hardware_decode" => {
                 self.state.preferences.hardware_decode = value;
                 if let Some(kernel) = self.kernel.as_ref() {
@@ -3142,86 +3144,7 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
     }
 
     fn close_player(&mut self) -> Result<(), CommandError> {
-        if self.state.playing {
-            self.save_history();
-            self.show_recents();
-        }
-        self.state.playing = false;
-        self.state.expanded = false;
-        self.state.paused = false;
-        self.state.player.arriving = false;
-        self.state.player.panel = false;
-        self.state.player.feedback = false;
-        self.feedback_remaining = 0.0;
-        self.cancel_pending_preload();
-        self.preloaded_danmaku = None;
-        self.unload();
-        self.plugins_new_video();
-        self.recycle_playback_plugins();
-        self.file = None;
-        self.still_path = None;
-        self.saved_at = 0.0;
-        self.episode_playing = None;
-        self.media_playing = None;
-        self.catalog_playback = Default::default();
-        self.danmaku_binding = None;
-        self.match_revision += 1;
-        self.search_revision += 1;
-        self.danmaku_sources.clear();
-        self.catalog_picker = Default::default();
-        self.match_details = None;
-        self.match_previews.clear();
-        self.match_preview_queue.clear();
-        self.match_preview_queue.shrink_to_fit();
-        self.match_previews_active = 0;
-        self.online_danmaku_count = 0;
-        self.queue.clear();
-        self.queue.shrink_to_fit();
-        self.state.matching = matching::initial();
-        self.progress_strip_filled = None;
-        let player = &mut self.state.player;
-        player.episode_list.clear();
-        player.episode_list.shrink_to_fit();
-        player.episodes = false;
-        if player.tab == PlayerTab::Playlist {
-            player.tab = PlayerTab::Playback;
-        }
-        player.has_previous = false;
-        player.has_next = false;
-        player.queue_index = 1;
-        player.subtitle_tracks.clear();
-        player.subtitle_tracks.shrink_to_fit();
-        player.audio_tracks.clear();
-        player.audio_tracks.shrink_to_fit();
-        player.subtitle_track = -1;
-        player.audio_track = -1;
-        player.subtitle_name.clear();
-        player.audio_name.clear();
-        player.video_info.clear();
-        player.subtitle_file.clear();
-        player.subtitle_delay = 0.0;
-        player.subtitle_delay_text = "0.0s".into();
-        player.subtitle_now.clear();
-        player.container_info.clear();
-        player.diagnostics_summary.clear();
-        player.danmaku_tracks.clear();
-        player.danmaku_tracks.shrink_to_fit();
-        player.has_danmaku_tracks = false;
-        player.danmaku_source.clear();
-        player.danmaku_count = 0;
-        player.sending_danmaku = false;
-        player.chapters.clear();
-        player.chapters.shrink_to_fit();
-        player.has_chapters = false;
-        player.current_chapter = -1;
-        player.skip_kind = SkipKind::None;
-        player.progress_strip.clear();
-        player.progress_strip.shrink_to_fit();
-        player.progress_strip_shown = false;
-        player.danmaku_density.clear();
-        player.danmaku_density.shrink_to_fit();
-        player.danmaku_density_shown = false;
-        self.db.shrink_memory();
+        self.close_player_now();
         Ok(())
     }
 
@@ -3798,6 +3721,89 @@ impl commands_inner::ErikaCommandsInner for ErikaEngine {
 }
 
 impl ErikaEngine {
+    pub(crate) fn close_player_now(&mut self) {
+        if self.state.playing {
+            self.save_history();
+            self.show_recents();
+        }
+        self.state.playing = false;
+        self.state.expanded = false;
+        self.state.paused = false;
+        self.state.player.arriving = false;
+        self.state.player.panel = false;
+        self.state.player.feedback = false;
+        self.feedback_remaining = 0.0;
+        self.cancel_pending_preload();
+        self.preloaded_danmaku = None;
+        self.unload();
+        self.plugins_new_video();
+        self.recycle_playback_plugins();
+        self.file = None;
+        self.still_path = None;
+        self.saved_at = 0.0;
+        self.episode_playing = None;
+        self.media_playing = None;
+        self.catalog_playback = Default::default();
+        self.danmaku_binding = None;
+        self.match_revision += 1;
+        self.search_revision += 1;
+        self.danmaku_sources.clear();
+        self.catalog_picker = Default::default();
+        self.match_details = None;
+        self.match_previews.clear();
+        self.match_preview_queue.clear();
+        self.match_preview_queue.shrink_to_fit();
+        self.match_previews_active = 0;
+        self.online_danmaku_count = 0;
+        self.queue.clear();
+        self.queue.shrink_to_fit();
+        self.state.matching = matching::initial();
+        self.progress_strip_filled = None;
+        let player = &mut self.state.player;
+        player.episode_list.clear();
+        player.episode_list.shrink_to_fit();
+        player.episodes = false;
+        if player.tab == PlayerTab::Playlist {
+            player.tab = PlayerTab::Playback;
+        }
+        player.has_previous = false;
+        player.has_next = false;
+        player.queue_index = 1;
+        player.subtitle_tracks.clear();
+        player.subtitle_tracks.shrink_to_fit();
+        player.audio_tracks.clear();
+        player.audio_tracks.shrink_to_fit();
+        player.subtitle_track = -1;
+        player.audio_track = -1;
+        player.subtitle_name.clear();
+        player.audio_name.clear();
+        player.video_info.clear();
+        player.subtitle_file.clear();
+        player.subtitle_delay = 0.0;
+        player.subtitle_delay_text = "0.0s".into();
+        player.subtitle_now.clear();
+        player.container_info.clear();
+        player.diagnostics_summary.clear();
+        player.danmaku_tracks.clear();
+        player.danmaku_tracks.shrink_to_fit();
+        player.has_danmaku_tracks = false;
+        player.danmaku_source.clear();
+        player.danmaku_count = 0;
+        player.sending_danmaku = false;
+        player.chapters.clear();
+        player.chapters.shrink_to_fit();
+        player.has_chapters = false;
+        player.current_chapter = -1;
+        player.skip_kind = SkipKind::None;
+        player.progress_strip.clear();
+        player.progress_strip.shrink_to_fit();
+        player.progress_strip_shown = false;
+        player.danmaku_density.clear();
+        player.danmaku_density.shrink_to_fit();
+        player.danmaku_density_shown = false;
+        self.db.shrink_memory();
+    }
+
     /// Play the web address `link` under `title`.
     pub(crate) fn play_link(&mut self, link: &str, title: String) {
         self.play_link_from(link, title, Vec::new(), bern::current_entry());
