@@ -1,4 +1,4 @@
-import { Player, AudioSession } from './liberika/index.js';
+import { Player, AudioSession, rankSubtitleTracks } from './liberika/index.js';
 import { hostFont } from './font.js';
 
 const nameTrack = (track) => ({
@@ -362,7 +362,11 @@ export class BrowserPlayer {
       this.info = info;
       this.subtitleSelected = info.subtitleTrack;
       if (Array.isArray(this.initialExternalSubtitles) && this.initialExternalSubtitles.length) {
-        let firstExternalId = null;
+        const candidates = [
+          ...(info.tracks
+            ?.filter(t => t.type === 'subtitle' && ['ass', 'ssa'].includes(t.codec))
+            .map(t => ({ ...t, external: false, preferred: false })) ?? []),
+        ];
         for (const sub of this.initialExternalSubtitles) {
           if (epoch !== this.epoch || !sub?.url) break;
           try {
@@ -370,13 +374,41 @@ export class BrowserPlayer {
             if (epoch !== this.epoch) return;
             const id = this.nextExternalSubtitleId++;
             const name = sub.title || this.files.get(sub.url)?.name || decodeURIComponent(new URL(sub.url).pathname.split('/').at(-1));
-            this.external.set(id, { name, text, language: sub.language || '' });
-            if (firstExternalId === null) {
-              firstExternalId = id;
-              await p.addSubtitle(text);
-              this.subtitleSelected = id;
-            }
+            const extMatch = String(name).match(/\.([a-z0-9]+)$/i);
+            const codec = extMatch ? extMatch[1].toLowerCase() : 'ass';
+            const entry = {
+              name,
+              text,
+              url: sub.url,
+              language: sub.language || '',
+              preferred: Boolean(sub.preferred),
+              codec,
+            };
+            this.external.set(id, entry);
+            candidates.push({
+              id,
+              type: 'subtitle',
+              name,
+              language: entry.language,
+              codec,
+              external: true,
+              preferred: entry.preferred,
+            });
           } catch {}
+        }
+        const ranked = rankSubtitleTracks(candidates, this.preferredSubtitleLanguages ?? []);
+        const best = ranked[0];
+        if (best && epoch === this.epoch) {
+          if (best.external) {
+            const ext = this.external.get(best.id);
+            if (ext) {
+              await p.addSubtitle(ext.text);
+              this.subtitleSelected = best.id;
+            }
+          } else if (best.id !== this.subtitleSelected) {
+            await p.selectSubtitle(best.id);
+            this.subtitleSelected = best.id;
+          }
         }
       }
       p.setVolume(this.volume);
@@ -518,7 +550,13 @@ export class BrowserPlayer {
       audioTracks: info?.tracks.filter(t => t.type === 'audio').map(nameTrack) ?? [],
       subtitleTracks: [
         ...(info?.tracks.filter(t => t.type === 'subtitle' && ['ass', 'ssa'].includes(t.codec)).map(nameTrack) ?? []),
-        ...Array.from(this.external, ([id, item]) => ({ id, name: item.name, external: true })),
+        ...Array.from(this.external, ([id, item]) => ({
+          id,
+          name: item.name,
+          external: true,
+          language: item.language || '',
+          url: item.url || '',
+        })),
       ],
       audioTrack: info ? p?.info?.audioTrack : null,
       subtitleTrack: this.subtitleSelected,
@@ -785,9 +823,16 @@ export class BrowserPlayer {
         const text = await this.text(message.url);
         if (epoch !== this.epoch) return;
         await p.addSubtitle(text);
-        const id = this.nextExternalSubtitleId++;
+        let id = null;
+        for (const [existingId, item] of this.external.entries()) {
+          if (item.url && item.url === message.url) {
+            id = existingId;
+            break;
+          }
+        }
+        if (id === null) id = this.nextExternalSubtitleId++;
         const name = this.files.get(message.url)?.name ?? decodeURIComponent(new URL(message.url).pathname.split('/').at(-1));
-        this.external.set(id, { name, text });
+        this.external.set(id, { name, text, url: message.url, language: '' });
         this.subtitleSelected = id;
         this.operations.push({ source: this.source, op: 'subtitle', url: message.url });
       } else if (op === 'removeSubtitle') {

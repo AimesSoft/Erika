@@ -579,6 +579,7 @@ impl Kernel for Web {
                     "url": sub.url,
                     "title": sub.title,
                     "language": sub.language,
+                    "preferred": sub.preferred,
                 })
             })
             .collect();
@@ -816,6 +817,11 @@ impl Kernel for Web {
                                 name: t["name"].as_str()?.into(),
                                 external: t["external"].as_bool().unwrap_or(false),
                                 language: t["language"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string),
+                                url: t["url"]
                                     .as_str()
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())

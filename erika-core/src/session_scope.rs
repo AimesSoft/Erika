@@ -39,6 +39,11 @@ pub(crate) struct RemoteSession {
     kernel_capabilities_inbox: Arc<Mutex<Option<kernel::KernelUpscalerCapabilities>>>,
     source: Option<MediaSource>,
     source_headers: Vec<(String, String)>,
+    audio_track_languages: std::collections::HashMap<i64, Option<String>>,
+    subtitle_track_languages: std::collections::HashMap<i64, Option<String>>,
+    subtitle_track_urls: std::collections::HashMap<i64, String>,
+    active_work_pref_key: Option<String>,
+    active_manual_subtitle_keys: Vec<String>,
     observed_kernel_muted: Option<bool>,
     observed_kernel_debug_hud: Option<bool>,
     export_inbox: Arc<Mutex<Vec<player::ExportDone>>>,
@@ -180,6 +185,11 @@ impl RemoteSession {
             kernel_capabilities_inbox: Arc::default(),
             source: None,
             source_headers: Vec::new(),
+            audio_track_languages: std::collections::HashMap::new(),
+            subtitle_track_languages: std::collections::HashMap::new(),
+            subtitle_track_urls: std::collections::HashMap::new(),
+            active_work_pref_key: None,
+            active_manual_subtitle_keys: Vec::new(),
             observed_kernel_muted: None,
             observed_kernel_debug_hud: None,
             export_inbox: Arc::default(),
@@ -303,6 +313,26 @@ impl RemoteSession {
         );
         std::mem::swap(&mut self.source, &mut engine.source);
         std::mem::swap(&mut self.source_headers, &mut engine.source_headers);
+        std::mem::swap(
+            &mut self.audio_track_languages,
+            &mut engine.audio_track_languages,
+        );
+        std::mem::swap(
+            &mut self.subtitle_track_languages,
+            &mut engine.subtitle_track_languages,
+        );
+        std::mem::swap(
+            &mut self.subtitle_track_urls,
+            &mut engine.subtitle_track_urls,
+        );
+        std::mem::swap(
+            &mut self.active_work_pref_key,
+            &mut engine.active_work_pref_key,
+        );
+        std::mem::swap(
+            &mut self.active_manual_subtitle_keys,
+            &mut engine.active_manual_subtitle_keys,
+        );
         std::mem::swap(
             &mut self.observed_kernel_muted,
             &mut engine.observed_kernel_muted,

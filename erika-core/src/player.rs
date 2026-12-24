@@ -1104,9 +1104,20 @@ impl ErikaEngine {
                 clear_tracks(&mut self.state.player);
                 self.audio_track_languages.clear();
                 self.subtitle_track_languages.clear();
-                let logical = self.logical_source.as_ref().unwrap_or(&source);
-                let (work_pref_key, original_language) = self.work_track_context(logical);
+                self.subtitle_track_urls.clear();
+                let logical = self.logical_source.as_ref().unwrap_or(&source).clone();
+                let (work_pref_key, original_language) = self.work_track_context(&logical);
                 self.active_work_pref_key = work_pref_key.clone();
+                let manual_keys = self.manual_subtitle_keys_for(&logical);
+                self.active_manual_subtitle_keys = manual_keys.clone();
+                let mut manual_record = self.load_manual_subtitles(&manual_keys);
+                if manual_record.prune_missing_local_files() {
+                    self.save_manual_subtitles(&manual_keys, &manual_record);
+                }
+                if let Some(selected_url) = manual_record.selected.as_deref() {
+                    self.state.player.subtitle_file =
+                        self.source_name(&MediaSource::new(selected_url.to_string()));
+                }
                 let manual_audio = work_pref_key
                     .as_deref()
                     .and_then(|key| self.db.setting(&format!("track_pref.audio.{key}")));
@@ -1117,11 +1128,13 @@ impl ErikaEngine {
                 if sidecars.is_empty() && logical.url != source.url {
                     sidecars = crate::subtitles::discover_sidecars(&logical.url);
                 }
+                let external_subtitles =
+                    crate::subtitles::merge_initial_subtitles(&manual_record, sidecars);
                 let open_config = self.engine_config_for_open(
                     original_language.as_deref(),
                     manual_audio.as_deref(),
                     manual_subtitle.as_deref(),
-                    sidecars,
+                    external_subtitles,
                 );
                 self.observed_kernel_muted = None;
                 self.observed_kernel_debug_hud = None;
@@ -1537,6 +1550,13 @@ impl ErikaEngine {
                         }
                     }
                     kernel::Operation::Subtitle(url) => {
+                        let keys = self.current_manual_subtitle_keys();
+                        if !keys.is_empty() {
+                            let mut record = self.load_manual_subtitles(&keys);
+                            if record.add_and_select(&url) {
+                                self.save_manual_subtitles(&keys, &record);
+                            }
+                        }
                         let file = self.source_name(&MediaSource::new(url));
                         self.state.player.subtitle_file = file.clone();
                         self.notify(Notice::SubtitleChosen { file });
@@ -1690,6 +1710,11 @@ impl ErikaEngine {
                 .iter()
                 .map(|track| (track.id, track.language.clone()))
                 .collect();
+            self.subtitle_track_urls = playback
+                .subtitle_tracks
+                .iter()
+                .filter_map(|track| track.url.as_ref().map(|url| (track.id, url.clone())))
+                .collect();
             tracks_changed = true;
         }
         if !tracks_equal(&player.audio_tracks, &playback.audio_tracks) {
@@ -1774,6 +1799,25 @@ impl ErikaEngine {
         }
         self.state.player.subtitle_track = id.max(-1);
         name_tracks(&mut self.state.player);
+        let manual_keys = self.current_manual_subtitle_keys();
+        if !manual_keys.is_empty() {
+            let mut record = self.load_manual_subtitles(&manual_keys);
+            if !record.is_empty() {
+                if id >= 0 {
+                    if let Some(url) = self.subtitle_track_urls.get(&id).cloned() {
+                        let normalized = crate::subtitles::canonical_subtitle_url(&url);
+                        record.selected = Some(normalized.clone());
+                        self.state.player.subtitle_file =
+                            self.source_name(&MediaSource::new(normalized));
+                    } else {
+                        record.selected = None;
+                    }
+                } else {
+                    record.selected = None;
+                }
+                self.save_manual_subtitles(&manual_keys, &record);
+            }
+        }
         if id >= 0 {
             if let Some(work_key) = self.active_work_pref_key.as_deref()
                 && let Some(track) = self
@@ -1928,6 +1972,58 @@ impl ErikaEngine {
         }
         let dir_key = parent_dir_key(&source.url).map(|dir| format!("dir:{dir}"));
         (dir_key, None)
+    }
+
+    fn manual_subtitle_keys_for(&self, logical: &MediaSource) -> Vec<String> {
+        let mut keys = Vec::with_capacity(2);
+        if let Some(file) = self.file {
+            keys.push(crate::subtitles::manual_subtitle_file_key(file));
+        }
+        let url = logical.url.trim();
+        if !url.is_empty() {
+            let url_key = crate::subtitles::manual_subtitle_url_key(url);
+            if !keys.contains(&url_key) {
+                keys.push(url_key);
+            }
+        }
+        keys
+    }
+
+    fn current_manual_subtitle_keys(&self) -> Vec<String> {
+        if let Some(logical) = self.current_source() {
+            let mut keys = self.manual_subtitle_keys_for(logical);
+            for existing in &self.active_manual_subtitle_keys {
+                if !keys.contains(existing) {
+                    keys.push(existing.clone());
+                }
+            }
+            keys
+        } else {
+            self.active_manual_subtitle_keys.clone()
+        }
+    }
+
+    fn load_manual_subtitles(&self, keys: &[String]) -> crate::subtitles::ManualSubtitlesRecord {
+        let mut combined = crate::subtitles::ManualSubtitlesRecord::default();
+        for key in keys {
+            if let Some(raw) = self.db.setting(key)
+                && let Some(parsed) = crate::subtitles::ManualSubtitlesRecord::parse(&raw)
+            {
+                combined.merge_from(parsed);
+            }
+        }
+        combined
+    }
+
+    fn save_manual_subtitles(
+        &self,
+        keys: &[String],
+        record: &crate::subtitles::ManualSubtitlesRecord,
+    ) {
+        let serialized = record.to_json();
+        for key in keys {
+            self.db.set_setting(key, serialized.as_deref());
+        }
     }
 
     pub(crate) fn engine_config(&self) -> PlaybackEngineConfig {
@@ -2161,12 +2257,23 @@ impl ErikaEngine {
                 .remove_subtitle(id)
                 .map_err(|reason| CommandError::new("cannot_remove_track", reason))?;
         }
+        let removed_url = self.subtitle_track_urls.remove(&id);
+        if let Some(url) = removed_url.as_deref() {
+            let manual_keys = self.current_manual_subtitle_keys();
+            if !manual_keys.is_empty() {
+                let mut record = self.load_manual_subtitles(&manual_keys);
+                if record.remove_url(url) {
+                    self.save_manual_subtitles(&manual_keys, &record);
+                }
+            }
+        }
         self.state
             .player
             .subtitle_tracks
             .retain(|track| track.id != id);
         if self.state.player.subtitle_track == id {
             self.state.player.subtitle_track = -1;
+            self.state.player.subtitle_file.clear();
         }
         name_tracks(&mut self.state.player);
         self.notify(Notice::SubtitleRemoved);
@@ -2574,6 +2681,7 @@ pub(crate) mod tests {
         pub(crate) opens: Mutex<Vec<(String, f64, Vec<(String, String)>)>>,
         pub(crate) entries: Mutex<Vec<Option<bern::Entry>>>,
         pub(crate) engine_config: Mutex<PlaybackEngineConfig>,
+        pub(crate) allow_remove_subtitle: Mutex<bool>,
         results: Mutex<Vec<crate::kernel::OperationResult>>,
     }
 
@@ -2640,6 +2748,14 @@ pub(crate) mod tests {
         }
         fn add_subtitle(&self, url: &str) {
             self.call(format!("add {url}"))
+        }
+        fn remove_subtitle(&self, id: i64) -> Result<(), String> {
+            if *self.allow_remove_subtitle.lock().unwrap() {
+                self.call(format!("remove_subtitle {id}"));
+                Ok(())
+            } else {
+                Err("unsupported".into())
+            }
         }
         fn set_subtitle_scale(&self, scale: f64) {
             self.call(format!("scale {scale}"))
@@ -2832,6 +2948,7 @@ pub(crate) mod tests {
                 name: "简体中文 · ASS".into(),
                 external: false,
                 language: Some("chi".into()),
+                url: None,
             }],
             subtitle_track: Some(3),
             audio_tracks: vec![Track {
@@ -2839,6 +2956,7 @@ pub(crate) mod tests {
                 name: "JPN · OPUS".into(),
                 external: false,
                 language: Some("jpn".into()),
+                url: None,
             }],
             audio_track: Some(1),
             video: "HEVC · 1080p".into(),
@@ -4523,6 +4641,7 @@ pub(crate) mod tests {
                 name: "简中".into(),
                 external: false,
                 language: Some("chi".into()),
+                url: None,
             }],
             subtitle_track: Some(1),
             audio_tracks: vec![Track {
@@ -4530,6 +4649,7 @@ pub(crate) mod tests {
                 name: "JPN".into(),
                 external: false,
                 language: Some("jpn".into()),
+                url: None,
             }],
             audio_track: Some(2),
             video: "HEVC · 1080p".into(),
@@ -4733,12 +4853,14 @@ pub(crate) mod tests {
                     name: "内封".into(),
                     external: false,
                     language: None,
+                    url: None,
                 },
                 Track {
                     id: 1000,
                     name: "外挂.ass".into(),
                     external: true,
                     language: None,
+                    url: Some("file:///Videos/外挂.ass".into()),
                 },
             ],
             subtitle_track: Some(1000),
@@ -5001,6 +5123,7 @@ pub(crate) mod tests {
         e.kernel = Some(kernel.clone());
         e.state.preferences.language = InterfaceLanguage::Chinese;
         e.state.preferences.auto_match = false;
+        e.state.features.danmaku = false;
 
         let dir = std::env::temp_dir().join(format!(
             "erika-track-mem-{}-{}",
@@ -5027,12 +5150,14 @@ pub(crate) mod tests {
                     name: "English · AAC".into(),
                     external: false,
                     language: Some("eng".into()),
+                    url: None,
                 },
                 Track {
                     id: 2,
                     name: "Japanese · AAC".into(),
                     external: false,
                     language: Some("jpn".into()),
+                    url: None,
                 },
             ],
             audio_track: Some(2),
@@ -5042,12 +5167,14 @@ pub(crate) mod tests {
                     name: "简体中文 · ASS".into(),
                     external: false,
                     language: Some("chi".into()),
+                    url: None,
                 },
                 Track {
                     id: 4,
                     name: "繁體中文 · ASS".into(),
                     external: false,
                     language: Some("chi".into()),
+                    url: None,
                 },
             ],
             subtitle_track: Some(3),
@@ -5074,5 +5201,141 @@ pub(crate) mod tests {
             Some("Show - 02.ass")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manually_attached_subtitles_persist_across_reopen_respect_selection_and_removal() {
+        let kernel = Arc::new(FakeKernel::default());
+        *kernel.allow_remove_subtitle.lock().unwrap() = true;
+        let mut e = ErikaEngine::default();
+        e.db = erika_store::Db::in_memory();
+        e.kernel = Some(kernel.clone());
+        e.state.preferences.language = InterfaceLanguage::Chinese;
+        e.state.preferences.auto_match = false;
+        e.state.features.danmaku = false;
+
+        let root = std::env::temp_dir().join(format!(
+            "erika-manual-sub-persist-{}-{}",
+            std::process::id(),
+            erika_store::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let video_dir = root.join("anime");
+        let other_dir = root.join("downloaded_subs");
+        std::fs::create_dir_all(&video_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let video = video_dir.join("ep01.mkv");
+        let sidecar = video_dir.join("ep01.sc.ass");
+        let sub_a = other_dir.join("custom_a.ass");
+        let sub_b = other_dir.join("custom_b.srt");
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(&sidecar, b"[Script Info]\n").unwrap();
+        std::fs::write(&sub_a, b"[Script Info]\n").unwrap();
+        std::fs::write(&sub_b, b"1\n00:00:01,000 --> 00:00:02,000\nhello\n").unwrap();
+
+        let video_src = MediaSource::file(&video);
+        let sub_a_url = MediaSource::file(&sub_a).url;
+        let sub_b_url = MediaSource::file(&sub_b).url;
+        let sidecar_url = MediaSource::file(&sidecar).url;
+
+        // 1. Open video and manually attach two external subtitles from another folder.
+        e.open_file(video_src.clone()).unwrap();
+        e.attach_subtitle(MediaSource::file(&sub_a)).unwrap();
+        kernel.results.lock().unwrap().push(crate::kernel::OperationResult {
+            source: Some(video_src.url.clone()),
+            operation: crate::kernel::Operation::Subtitle(sub_a_url.clone()),
+            result: Ok(()),
+        });
+        e.attach_subtitle(MediaSource::file(&sub_b)).unwrap();
+        kernel.results.lock().unwrap().push(crate::kernel::OperationResult {
+            source: Some(video_src.url.clone()),
+            operation: crate::kernel::Operation::Subtitle(sub_b_url.clone()),
+            result: Ok(()),
+        });
+        e.player_tick().unwrap();
+
+        // Exit playback and reopen: both manual subtitles + sidecar are restored,
+        // and the last attached subtitle (`sub_b`) is promoted as `preferred = true`.
+        e.close_player().unwrap();
+        e.open_file(video_src.clone()).unwrap();
+        let cfg = kernel.engine_config.lock().unwrap().clone();
+        assert_eq!(cfg.external_subtitles.len(), 3);
+        assert_eq!(cfg.external_subtitles[0].url, sub_b_url);
+        assert!(cfg.external_subtitles[0].preferred);
+        assert!(cfg.external_subtitles.iter().any(|s| s.url == sub_a_url && !s.preferred));
+        assert!(cfg.external_subtitles.iter().any(|s| s.url == sidecar_url && !s.preferred));
+        assert_eq!(e.state.player.subtitle_file, "custom_b.srt");
+
+        // 2. Kernel reports the loaded tracks; user switches selection to `sub_a`.
+        *kernel.playback.lock().unwrap() = Playback {
+            source: Some(video_src.url.clone()),
+            loaded: true,
+            playing: true,
+            position: 5.0,
+            duration: Some(120.0),
+            subtitle_tracks: vec![
+                Track {
+                    id: 1,
+                    name: "简体中文 · ASS".into(),
+                    external: false,
+                    language: Some("chi".into()),
+                    url: None,
+                },
+                Track {
+                    id: 1_000_001,
+                    name: "custom_b.srt".into(),
+                    external: true,
+                    language: None,
+                    url: Some(sub_b_url.clone()),
+                },
+                Track {
+                    id: 1_000_002,
+                    name: "custom_a.ass".into(),
+                    external: true,
+                    language: None,
+                    url: Some(sub_a_url.clone()),
+                },
+            ],
+            subtitle_track: Some(1_000_001),
+            ..Playback::default()
+        };
+        e.player_tick().unwrap();
+        e.select_subtitle_track(1_000_002).unwrap();
+
+        e.close_player().unwrap();
+        e.open_file(video_src.clone()).unwrap();
+        let cfg = kernel.engine_config.lock().unwrap().clone();
+        assert_eq!(cfg.external_subtitles[0].url, sub_a_url);
+        assert!(cfg.external_subtitles[0].preferred);
+
+        // 3. User switches to embedded subtitle: manual subtitles stay attached,
+        //    but none is marked `preferred` on reopen.
+        e.player_tick().unwrap();
+        e.select_subtitle_track(1).unwrap();
+        e.close_player().unwrap();
+        e.open_file(video_src.clone()).unwrap();
+        let cfg = kernel.engine_config.lock().unwrap().clone();
+        assert_eq!(cfg.external_subtitles.len(), 3);
+        assert!(cfg.external_subtitles.iter().all(|s| !s.preferred));
+
+        // 4. User removes `sub_a` via `remove_subtitle_track`: it must not come back.
+        e.player_tick().unwrap();
+        e.remove_subtitle_track(1_000_002).unwrap();
+        e.close_player().unwrap();
+        e.open_file(video_src.clone()).unwrap();
+        let cfg = kernel.engine_config.lock().unwrap().clone();
+        assert!(!cfg.external_subtitles.iter().any(|s| s.url == sub_a_url));
+        assert!(cfg.external_subtitles.iter().any(|s| s.url == sub_b_url));
+
+        // 5. Deleting `sub_b` on disk silently prunes it on reopen.
+        std::fs::remove_file(&sub_b).unwrap();
+        e.close_player().unwrap();
+        e.open_file(video_src).unwrap();
+        let cfg = kernel.engine_config.lock().unwrap().clone();
+        assert_eq!(cfg.external_subtitles.len(), 1);
+        assert_eq!(cfg.external_subtitles[0].url, sidecar_url);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

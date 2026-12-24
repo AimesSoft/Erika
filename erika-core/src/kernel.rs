@@ -21,6 +21,9 @@ pub struct InitialExternalSubtitle {
     pub url: String,
     pub title: Option<String>,
     pub language: Option<String>,
+    /// Explicitly chosen by the user for this video; takes precedence over
+    /// language-ranked candidates on open.
+    pub preferred: bool,
 }
 
 /// Engine-level playback/network/renderer configuration pushed to the kernel.
@@ -353,6 +356,7 @@ pub struct Track {
     pub name: String,
     pub external: bool,
     pub language: Option<String>,
+    pub url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

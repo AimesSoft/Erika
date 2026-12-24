@@ -8,6 +8,7 @@
 //! pollute language selection.
 
 use crate::kernel::InitialExternalSubtitle;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -128,6 +129,7 @@ pub(crate) fn discover_sidecars_for_path(video_path: &Path) -> Vec<InitialExtern
             url: c.url,
             title: Some(c.title),
             language: c.language,
+            preferred: false,
         })
         .collect()
 }
@@ -181,7 +183,7 @@ fn collect_matching_in_dir(
         } else {
             continue;
         };
-        let url = bern::resources::file_url(&path);
+        let url = canonical_file_url(&path);
         if seen_urls.insert(url.clone()) {
             out.push(Candidate {
                 tier,
@@ -221,7 +223,7 @@ fn collect_all_in_episode_dir(
             continue;
         }
         let sub_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name);
-        let url = bern::resources::file_url(&path);
+        let url = canonical_file_url(&path);
         if seen_urls.insert(url.clone()) {
             out.push(Candidate {
                 tier,
@@ -355,6 +357,250 @@ pub(crate) fn normalize_track_language(
     infer_language_from_label(track_name)
 }
 
+const MAX_MANUAL_SUBTITLES_PER_VIDEO: usize = 16;
+
+/// Persisted manual external subtitles attached to one specific video.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ManualSubtitlesRecord {
+    #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub selected: Option<String>,
+}
+
+/// Whether `url` can survive closing and reopening playback.
+/// Browser `blob:` URLs are tied to a single page lifecycle and are skipped.
+pub(crate) fn is_persistable_subtitle_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("blob:")
+}
+
+/// Normalize a subtitle or media URL so symlinked `file:` paths match their
+/// canonical `MediaSource::file` representation across save, restore, and removal.
+pub(crate) fn canonical_subtitle_url(url: &str) -> String {
+    let trimmed = url.trim();
+    #[cfg(not(target_arch = "wasm32"))]
+    if trimmed.starts_with("file:")
+        && let Some(path) = bern::files::file_path(trimmed)
+    {
+        return canonical_file_url(&path);
+    }
+    trimmed.to_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn canonical_file_url(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    bern::resources::file_url(&canonical)
+}
+
+pub(crate) fn manual_subtitle_file_key(file: erika_store::FileId) -> String {
+    format!("manual_subtitles.file:{file}")
+}
+
+pub(crate) fn manual_subtitle_url_key(url: &str) -> String {
+    let normalized = canonical_subtitle_url(url);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in normalized.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("manual_subtitles.url:{hash:016x}")
+}
+
+fn subtitle_display_title_from_url(url: &str) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = bern::files::file_path(url)
+        && let Some(name) = path.file_name().and_then(|s| s.to_str())
+        && !name.trim().is_empty()
+    {
+        return Some(name.to_string());
+    }
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let last = without_query.rsplit(['/', '\\']).next()?;
+    let decoded = percent_decode_utf8(last);
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn subtitle_url_exists_locally(url: &str) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = url;
+        true
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !url.starts_with("file:") {
+            return true;
+        }
+        bern::files::file_path(url).is_some_and(|path| path.is_file())
+    }
+}
+
+impl ManualSubtitlesRecord {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let mut parsed: Self = serde_json::from_str(raw).ok()?;
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::with_capacity(parsed.urls.len());
+        for url in parsed.urls {
+            let normalized = canonical_subtitle_url(&url);
+            if is_persistable_subtitle_url(&normalized) && seen.insert(normalized.clone()) {
+                deduped.push(normalized);
+            }
+        }
+        parsed.urls = deduped;
+        parsed.selected = parsed
+            .selected
+            .map(|url| canonical_subtitle_url(&url))
+            .filter(|url| is_persistable_subtitle_url(url));
+        Some(parsed)
+    }
+
+    pub(crate) fn to_json(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        serde_json::to_string(self).ok()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.urls.is_empty() && self.selected.is_none()
+    }
+
+    pub(crate) fn add_and_select(&mut self, url: &str) -> bool {
+        let normalized = canonical_subtitle_url(url);
+        if !is_persistable_subtitle_url(&normalized) {
+            return false;
+        }
+        if !self.urls.iter().any(|existing| existing == &normalized) {
+            if self.urls.len() >= MAX_MANUAL_SUBTITLES_PER_VIDEO {
+                self.urls.remove(0);
+            }
+            self.urls.push(normalized.clone());
+        }
+        self.selected = Some(normalized);
+        true
+    }
+
+    pub(crate) fn remove_url(&mut self, url: &str) -> bool {
+        let normalized = canonical_subtitle_url(url);
+        let before_len = self.urls.len();
+        self.urls.retain(|existing| existing != &normalized);
+        let removed_selected = self.selected.as_deref() == Some(normalized.as_str());
+        if removed_selected {
+            self.selected = None;
+        }
+        self.urls.len() != before_len || removed_selected
+    }
+
+    /// Removes `file:` URLs whose backing files no longer exist on disk.
+    /// Returns `true` if the record was modified.
+    pub(crate) fn prune_missing_local_files(&mut self) -> bool {
+        let before_len = self.urls.len();
+        self.urls.retain(|url| subtitle_url_exists_locally(url));
+        let mut changed = self.urls.len() != before_len;
+        if let Some(selected) = self.selected.as_deref()
+            && !subtitle_url_exists_locally(selected)
+        {
+            self.selected = None;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Merge another record (e.g. legacy URL-keyed record) into `self`, keeping
+    /// `self.selected` when present.
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        for url in other.urls {
+            if !self.urls.iter().any(|existing| existing == &url)
+                && self.urls.len() < MAX_MANUAL_SUBTITLES_PER_VIDEO
+            {
+                self.urls.push(url);
+            }
+        }
+        if self.selected.is_none() {
+            self.selected = other.selected;
+        }
+    }
+}
+
+/// Combine persisted manual subtitles with auto-discovered sidecar subtitles,
+/// deduplicating by URL and marking the user's last selected external subtitle
+/// as `preferred = true` ahead of all other candidates.
+pub(crate) fn merge_initial_subtitles(
+    manual: &ManualSubtitlesRecord,
+    sidecars: Vec<InitialExternalSubtitle>,
+) -> Vec<InitialExternalSubtitle> {
+    let selected = manual.selected.as_deref().map(canonical_subtitle_url);
+    let mut merged = Vec::with_capacity(manual.urls.len() + sidecars.len());
+    let mut seen = HashSet::new();
+
+    for url in &manual.urls {
+        let normalized = canonical_subtitle_url(url);
+        if !is_persistable_subtitle_url(&normalized) || !seen.insert(normalized.clone()) {
+            continue;
+        }
+        // If this manual URL also appears among discovered sidecars, keep the
+        // sidecar's richer title/language metadata while honoring `preferred`.
+        let sidecar_meta = sidecars
+            .iter()
+            .find(|s| canonical_subtitle_url(&s.url) == normalized);
+        merged.push(InitialExternalSubtitle {
+            url: normalized.clone(),
+            title: sidecar_meta
+                .and_then(|s| s.title.clone())
+                .or_else(|| subtitle_display_title_from_url(&normalized)),
+            language: sidecar_meta.and_then(|s| s.language.clone()),
+            preferred: selected.as_deref() == Some(normalized.as_str()),
+        });
+    }
+
+    for mut sidecar in sidecars {
+        sidecar.url = canonical_subtitle_url(&sidecar.url);
+        if !seen.insert(sidecar.url.clone()) {
+            continue;
+        }
+        if selected.as_deref() == Some(sidecar.url.as_str()) {
+            sidecar.preferred = true;
+        }
+        merged.push(sidecar);
+    }
+
+    // Keep any explicitly preferred subtitle first while preserving relative
+    // order among non-preferred items.
+    merged.sort_by_key(|sub| !sub.preferred);
+    merged
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -414,5 +660,62 @@ mod tests {
         assert_eq!(normalize_track_language(Some("chi"), "简体中文 · ASS").as_deref(), Some("zh-Hans"));
         assert_eq!(normalize_track_language(Some("chi"), "繁體中文 · ASS").as_deref(), Some("zh-Hant"));
         assert_eq!(normalize_track_language(None, "Japanese · AAC").as_deref(), Some("ja"));
+    }
+
+    #[test]
+    fn manual_subtitles_merge_dedup_prefer_selected_and_prune_missing_files() {
+        let root = std::env::temp_dir().join(format!(
+            "erika-manual-subs-{}-{}",
+            std::process::id(),
+            erika_store::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let kept = root.join("custom_zh.ass");
+        let deleted = root.join("gone.srt");
+        let sidecar = root.join("ep01.sc.ass");
+        std::fs::write(&kept, b"[Script Info]\n").unwrap();
+        std::fs::write(&deleted, b"1\n00:00:01,000 --> 00:00:02,000\nhi\n").unwrap();
+        std::fs::write(&sidecar, b"[Script Info]\n").unwrap();
+
+        let kept_url = canonical_file_url(&kept);
+        let deleted_url = canonical_file_url(&deleted);
+        let sidecar_url = canonical_file_url(&sidecar);
+
+        let mut record = ManualSubtitlesRecord::default();
+        assert!(!record.add_and_select("blob:https://example.invalid/tmp-sub"));
+        assert!(record.add_and_select(&kept_url));
+        assert!(record.add_and_select(&deleted_url));
+        assert!(record.add_and_select(&sidecar_url));
+        // Re-selecting `kept` deduplicates and updates `selected`.
+        assert!(record.add_and_select(&kept_url));
+        assert_eq!(record.urls.len(), 3);
+        assert_eq!(record.selected.as_deref(), Some(kept_url.as_str()));
+
+        // Remove `deleted` from disk and verify silent pruning.
+        std::fs::remove_file(&deleted).unwrap();
+        assert!(record.prune_missing_local_files());
+        assert_eq!(record.urls, vec![kept_url.clone(), sidecar_url.clone()]);
+
+        let merged = merge_initial_subtitles(
+            &record,
+            vec![InitialExternalSubtitle {
+                url: sidecar_url.clone(),
+                title: Some("ep01.sc.ass".into()),
+                language: Some("zh-Hans".into()),
+                preferred: false,
+            }],
+        );
+        // Deduplicated: 2 entries total, `kept` promoted first with `preferred = true`,
+        // `sidecar` retains its sidecar language metadata without duplication.
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].url, kept_url);
+        assert_eq!(merged[0].title.as_deref(), Some("custom_zh.ass"));
+        assert!(merged[0].preferred);
+        assert_eq!(merged[1].url, sidecar_url);
+        assert_eq!(merged[1].language.as_deref(), Some("zh-Hans"));
+        assert!(!merged[1].preferred);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

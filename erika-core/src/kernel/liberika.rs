@@ -1171,6 +1171,7 @@ struct Session {
     buffering: bool,
     error: Option<String>,
     tracks: Vec<TrackInfo>,
+    external_subtitle_urls: HashMap<i64, String>,
     selection: TrackSelection,
     decoder: Option<VideoDecoderEvent>,
     diagnostics_summary: String,
@@ -1248,6 +1249,7 @@ impl Session {
             buffering: false,
             error: None,
             tracks: Vec::new(),
+            external_subtitle_urls: HashMap::new(),
             selection: TrackSelection::default(),
             decoder: None,
             diagnostics_summary: String::new(),
@@ -1422,11 +1424,23 @@ impl Session {
                 .iter()
                 .filter(|track| track.kind == kind)
                 .enumerate()
-                .map(|(index, track)| Track {
-                    id: track.id,
-                    name: track_name(track, index),
-                    external: track.source == TrackSource::External || track.can_remove,
-                    language: track.language.clone(),
+                .map(|(index, track)| {
+                    let external = track.source == TrackSource::External || track.can_remove;
+                    let url = if external {
+                        self.external_subtitle_urls
+                            .get(&track.id)
+                            .cloned()
+                            .or_else(|| track.uri.clone())
+                    } else {
+                        None
+                    };
+                    Track {
+                        id: track.id,
+                        name: track_name(track, index),
+                        external,
+                        language: track.language.clone(),
+                        url,
+                    }
                 })
                 .collect()
         };
@@ -2058,6 +2072,7 @@ impl Worker {
                         .remove_subtitle_track(id)
                         .map_err(|error| error_message(&error).to_owned());
                     if result.is_ok() {
+                        session.external_subtitle_urls.remove(&id);
                         session.tracks = session.presenter.tracks();
                         session.selection = session.presenter.track_selection();
                         self.report(true);
@@ -2228,6 +2243,7 @@ impl Worker {
                 session.error = None;
                 session.buffering = false;
                 session.tracks.clear();
+                session.external_subtitle_urls.clear();
                 session.selection = TrackSelection::default();
                 session.decoder = None;
                 session.diagnostics_summary.clear();
@@ -2254,8 +2270,11 @@ impl Worker {
                     Vec::with_capacity(self.settings.engine.external_subtitles.len());
                 let mut external_subtitles =
                     Vec::with_capacity(self.settings.engine.external_subtitles.len());
+                let mut open_to_original_sub_urls: Vec<(String, String)> =
+                    Vec::with_capacity(self.settings.engine.external_subtitles.len());
                 for sub in &self.settings.engine.external_subtitles {
-                    let mut saved = liberika::ExternalSubtitleSource::new(sub.url.clone());
+                    let mut saved = liberika::ExternalSubtitleSource::new(sub.url.clone())
+                        .with_preferred(sub.preferred);
                     if let Some(title) = &sub.title {
                         saved = saved.with_title(title.clone());
                     }
@@ -2277,13 +2296,15 @@ impl Worker {
                     };
                     #[cfg(not(target_os = "android"))]
                     let open_sub_url = sub.url.clone();
-                    let mut src = liberika::ExternalSubtitleSource::new(open_sub_url);
+                    let mut src = liberika::ExternalSubtitleSource::new(open_sub_url.clone())
+                        .with_preferred(sub.preferred);
                     if let Some(title) = &sub.title {
                         src = src.with_title(title.clone());
                     }
                     if let Some(language) = &sub.language {
                         src = src.with_language(language.clone());
                     }
+                    open_to_original_sub_urls.push((open_sub_url, sub.url.clone()));
                     saved_external_subtitles.push(saved);
                     external_subtitles.push(src);
                 }
@@ -2319,6 +2340,18 @@ impl Worker {
                 session.loaded_at = Instant::now();
                 session.media_request = Some(saved_media);
                 session.tracks = session.presenter.tracks();
+                for track in &session.tracks {
+                    if track.kind == TrackKind::Subtitle && track.source == TrackSource::External {
+                        if let Some(opened_uri) = track.uri.as_deref() {
+                            let original = open_to_original_sub_urls
+                                .iter()
+                                .find(|(opened, _)| opened == opened_uri)
+                                .map(|(_, orig)| orig.clone())
+                                .unwrap_or_else(|| opened_uri.to_string());
+                            session.external_subtitle_urls.insert(track.id, original);
+                        }
+                    }
+                }
                 session.chapters = session
                     .presenter
                     .player()
@@ -2570,6 +2603,7 @@ impl Worker {
                             .presenter
                             .add_external_subtitle(transferred.uri)
                             .and_then(|track| {
+                                session.external_subtitle_urls.insert(track.id, url.clone());
                                 session.presenter.select_subtitle_track(Some(track.id))
                             })
                             .map_err(|error| error_message(&error).to_owned());
@@ -2582,7 +2616,10 @@ impl Worker {
                 let result = session
                     .presenter
                     .add_external_subtitle(url.clone())
-                    .and_then(|track| session.presenter.select_subtitle_track(Some(track.id)))
+                    .and_then(|track| {
+                        session.external_subtitle_urls.insert(track.id, url.clone());
+                        session.presenter.select_subtitle_track(Some(track.id))
+                    })
                     .map_err(|error| error_message(&error).to_owned());
                 self.results.lock().unwrap().push(OperationResult {
                     source: session.source.clone(),
