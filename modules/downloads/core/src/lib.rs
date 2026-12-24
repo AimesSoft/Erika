@@ -25,6 +25,11 @@ const PLACES: &str = "downloads.places";
 const PLACE: &str = "downloads.place";
 const OWN_FOLDER: &str = "downloads.own_folder";
 const TO_LIBRARY: &str = "downloads.to_library";
+const SPEED_LIMIT_ENABLED: &str = "downloads.speed_limit_enabled";
+const SPEED_LIMIT_MBPS: &str = "downloads.speed_limit_mbps";
+const SCHEDULE_START: &str = "downloads.schedule_start";
+const SCHEDULE_STOP: &str = "downloads.schedule_stop";
+const SCHEDULES: &str = "downloads.schedules_v1";
 const FINISHED: &str = "downloads.finished_v1";
 const COMPLETED_CACHE: &str = "downloads.completed_v1";
 /// Active (unfinished) download file/folder URLs persisted for the library
@@ -34,14 +39,43 @@ const ACTIVE_PATHS: &str = "downloads.active_v1";
 /// How many folders the quick choice keeps, and files the sheet lists.
 const MAX_PLACES: usize = 6;
 const PREVIEW_FILES: usize = 30;
+const DEFAULT_SPEED_LIMIT_MBPS: f64 = 5.0;
+const MIN_SPEED_LIMIT_MBPS: f64 = 0.1;
+const MAX_SPEED_LIMIT_MBPS: f64 = 1000.0;
+/// Default scheduled start (02:00) and pause (07:00) in minutes since midnight.
+const DEFAULT_SCHEDULE_START: i64 = 120;
+const DEFAULT_SCHEDULE_STOP: i64 = 420;
+
+/// Per-task scheduled download timing (start time and optional auto-pause time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TaskSchedule {
+    /// UTC unix timestamp when the task should auto-start (`None` once started).
+    start_at: Option<i64>,
+    /// Local minute of day (`0..=1439`) shown as `HH:MM`.
+    start_minute: i64,
+    /// UTC unix timestamp when the task should auto-pause (`None` if disabled).
+    stop_at: Option<i64>,
+    /// Local minute of day (`0..=1439`) shown as `HH:MM` when `stop_at` is set.
+    stop_minute: Option<i64>,
+}
+
+/// Schedule specification captured when the user submits `download_add`:
+/// `(start_minute, optional_stop_minute)`.
+type ScheduleSpec = (i64, Option<i64>);
 
 /// What work on other threads came back with.
 enum Done {
     Started(erika_torrent::Result<()>),
     /// A torrent read for the sheet: originating session, which reading, from what, and it.
     Read(Option<String>, u64, String, erika_torrent::Result<Preview>),
-    /// A task added, for the originating session and the pending row it replaces.
-    Added(Option<String>, u64, erika_torrent::Result<AddOutcome>),
+    /// A task added, for the originating session, the pending row it replaces,
+    /// and any scheduled timing chosen when adding.
+    Added(
+        Option<String>,
+        u64,
+        Option<ScheduleSpec>,
+        erika_torrent::Result<AddOutcome>,
+    ),
 }
 
 /// Per-session state and sheet preview runtime isolated from the primary session.
@@ -79,6 +113,10 @@ pub struct DownloadsEngine {
     place: PathBuf,
     places: Vec<PathBuf>,
     own_folder: bool,
+    default_schedule_start: i64,
+    default_schedule_stop: i64,
+    /// Per-task scheduled start/pause entries keyed by torrent `info_hash`.
+    schedules: BTreeMap<String, TaskSchedule>,
     pending: Vec<Pending>,
     next_pending: u64,
     /// The downloads seen finished; persisted in SQLite so completed tasks
@@ -209,6 +247,126 @@ fn deserialize_completed(text: &str) -> (Vec<Task>, HashMap<usize, Vec<TaskFile>
     (tasks, files)
 }
 
+fn sanitize_speed_limit(mbps: f64) -> f64 {
+    if !mbps.is_finite() {
+        return DEFAULT_SPEED_LIMIT_MBPS;
+    }
+    let clamped = mbps.clamp(MIN_SPEED_LIMIT_MBPS, MAX_SPEED_LIMIT_MBPS);
+    (clamped * 10.0).round() / 10.0
+}
+
+fn speed_limit_bps(enabled: bool, mbps: f64) -> Option<u32> {
+    if !enabled {
+        return None;
+    }
+    let bytes = (sanitize_speed_limit(mbps) * 1_048_576.0).round() as u64;
+    Some(bytes.clamp(16_384, u32::MAX as u64) as u32)
+}
+
+fn format_minute(minute: i64) -> String {
+    let clamped = minute.clamp(0, 1439);
+    format!("{:02}:{:02}", clamped / 60, clamped % 60)
+}
+
+/// Next local wall-clock occurrence of `minute_of_day` (`0..=1439`) strictly
+/// after `now_unix`, returned as a UTC unix timestamp.
+fn next_occurrence_unix(now_unix: i64, offset_secs: i64, minute_of_day: i64) -> i64 {
+    const DAY: i64 = 86_400;
+    let minute = minute_of_day.clamp(0, 1439);
+    let target_secs = minute * 60;
+    let now_local = now_unix + offset_secs;
+    let day_start_local = now_local.div_euclid(DAY) * DAY;
+    let mut candidate_local = day_start_local + target_secs;
+    if candidate_local <= now_local {
+        candidate_local += DAY;
+    }
+    candidate_local - offset_secs
+}
+
+fn build_schedule(
+    now_unix: i64,
+    offset_secs: i64,
+    start_minute: i64,
+    stop_minute: Option<i64>,
+) -> TaskSchedule {
+    let start_minute = start_minute.clamp(0, 1439);
+    let start_at = next_occurrence_unix(now_unix, offset_secs, start_minute);
+    let (stop_at, stop_minute) = match stop_minute {
+        Some(minute) => {
+            let minute = minute.clamp(0, 1439);
+            (
+                Some(next_occurrence_unix(start_at, offset_secs, minute)),
+                Some(minute),
+            )
+        }
+        None => (None, None),
+    };
+    TaskSchedule {
+        start_at: Some(start_at),
+        start_minute,
+        stop_at,
+        stop_minute,
+    }
+}
+
+fn serialize_schedules(schedules: &BTreeMap<String, TaskSchedule>) -> String {
+    let opt = |value: Option<i64>| value.map_or_else(|| "-".to_string(), |v| v.to_string());
+    let mut out = String::new();
+    for (hash, entry) in schedules {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            escape_field(hash),
+            opt(entry.start_at),
+            entry.start_minute.clamp(0, 1439),
+            opt(entry.stop_at),
+            opt(entry.stop_minute),
+        ));
+    }
+    out
+}
+
+fn deserialize_schedules(text: &str) -> BTreeMap<String, TaskSchedule> {
+    let parse_opt = |raw: &str| -> Option<Option<i64>> {
+        if raw == "-" {
+            Some(None)
+        } else {
+            raw.parse::<i64>().ok().map(Some)
+        }
+    };
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        let [hash, start_at, start_min, stop_at, stop_min] = parts.as_slice() else {
+            continue;
+        };
+        let hash = unescape_field(hash);
+        if hash.is_empty() {
+            continue;
+        }
+        let (Some(start_at), Ok(start_minute), Some(stop_at), Some(stop_minute)) = (
+            parse_opt(start_at),
+            start_min.parse::<i64>(),
+            parse_opt(stop_at),
+            parse_opt(stop_min),
+        ) else {
+            continue;
+        };
+        if start_at.is_none() && stop_at.is_none() {
+            continue;
+        }
+        out.insert(
+            hash,
+            TaskSchedule {
+                start_at,
+                start_minute: start_minute.clamp(0, 1439),
+                stop_at,
+                stop_minute: stop_minute.map(|m| m.clamp(0, 1439)),
+            },
+        );
+    }
+    out
+}
+
 /// Run `work` on another thread; its result waits in `inbox` and the engine
 /// is woken to take it. The browser has no threads and tests want the work
 /// done before they look: there it runs at once.
@@ -327,6 +485,27 @@ impl Default for DownloadsEngine {
             .unwrap_or_else(default_place);
         let own_folder = db.setting(OWN_FOLDER).is_none_or(|on| on == "1");
         let to_library = db.setting(TO_LIBRARY).is_none_or(|on| on == "1");
+        let speed_limit_enabled = db.setting(SPEED_LIMIT_ENABLED).is_some_and(|on| on == "1");
+        let speed_limit_mbps = db
+            .setting(SPEED_LIMIT_MBPS)
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .map(sanitize_speed_limit)
+            .unwrap_or(DEFAULT_SPEED_LIMIT_MBPS);
+        let default_schedule_start = db
+            .setting(SCHEDULE_START)
+            .and_then(|raw| raw.parse::<i64>().ok())
+            .map(|m| m.clamp(0, 1439))
+            .unwrap_or(DEFAULT_SCHEDULE_START);
+        let default_schedule_stop = db
+            .setting(SCHEDULE_STOP)
+            .and_then(|raw| raw.parse::<i64>().ok())
+            .map(|m| m.clamp(0, 1439))
+            .unwrap_or(DEFAULT_SCHEDULE_STOP);
+        erika_torrent::set_download_limit(speed_limit_bps(speed_limit_enabled, speed_limit_mbps));
+        let mut schedules = db
+            .setting(SCHEDULES)
+            .map(|raw| deserialize_schedules(&raw))
+            .unwrap_or_default();
         let state = State {
             tab: DownloadTab::Active,
             active: Vec::new(),
@@ -349,11 +528,18 @@ impl Default for DownloadsEngine {
                 places: Vec::new(),
                 has_places: false,
                 own_folder,
+                scheduled: false,
+                schedule_start: default_schedule_start,
+                schedule_stop_enabled: false,
+                schedule_stop: default_schedule_stop,
                 problem: None,
             },
             deleting: 0,
             deleting_title: String::new(),
             to_library,
+            speed_limit_enabled,
+            speed_limit_mbps,
+            has_scheduled: false,
             notice: None,
             notice_revision: 0,
         };
@@ -366,6 +552,7 @@ impl Default for DownloadsEngine {
                     .collect()
             })
             .unwrap_or_default();
+        schedules.retain(|hash, _| !finished.contains(hash));
         let completed_snapshot = db.setting(COMPLETED_CACHE).unwrap_or_default();
         let active_snapshot = db.setting(ACTIVE_PATHS).unwrap_or_default();
         let (mut cached_tasks, mut cached_files) = deserialize_completed(&completed_snapshot);
@@ -376,6 +563,7 @@ impl Default for DownloadsEngine {
             cached_tasks.retain(|t| present.contains(t.info_hash.as_str()));
             let ids: HashSet<usize> = cached_tasks.iter().map(|t| t.id).collect();
             cached_files.retain(|id, _| ids.contains(id));
+            schedules.retain(|hash, _| present.contains(hash.as_str()));
         }
         let dirty = dirty::DirtyTracker::new(&state);
         let mut engine = Self {
@@ -395,6 +583,9 @@ impl Default for DownloadsEngine {
             place,
             places,
             own_folder,
+            default_schedule_start,
+            default_schedule_stop,
+            schedules,
             pending: Vec::new(),
             next_pending: 1,
             finished,
@@ -451,6 +642,10 @@ impl DownloadsEngine {
             places: Vec::new(),
             has_places: false,
             own_folder: self.own_folder,
+            scheduled: false,
+            schedule_start: self.default_schedule_start,
+            schedule_stop_enabled: false,
+            schedule_stop: self.default_schedule_stop,
             problem: None,
         };
         Self::fill_sheet_places(&mut adding, &self.place, &self.places, self.own_folder);
@@ -656,6 +851,114 @@ impl DownloadsEngine {
         self.db.set_setting(FINISHED, Some(&hashes.join("\n")));
     }
 
+    fn save_schedules(&self) {
+        let encoded = serialize_schedules(&self.schedules);
+        self.db.set_setting(
+            SCHEDULES,
+            (!encoded.is_empty()).then_some(encoded.as_str()),
+        );
+    }
+
+    /// Evaluate all pending per-task schedules against `now_unix`, starting
+    /// tasks whose start time has arrived and pausing tasks whose stop time
+    /// has been reached.
+    fn process_schedules(&mut self, now_unix: i64) -> bool {
+        if self.schedules.is_empty() {
+            return false;
+        }
+        let mut schedules_changed = false;
+        let mut need_start = false;
+        let mut mutated = false;
+        let hashes: Vec<String> = self.schedules.keys().cloned().collect();
+        for hash in hashes {
+            if self.finished.contains(&hash) {
+                self.schedules.remove(&hash);
+                schedules_changed = true;
+                continue;
+            }
+            let task = self.tasks.iter().find(|t| t.info_hash == hash).cloned();
+            if self.started {
+                match &task {
+                    None => {
+                        self.schedules.remove(&hash);
+                        schedules_changed = true;
+                        continue;
+                    }
+                    Some(t) if t.finished => {
+                        self.schedules.remove(&hash);
+                        schedules_changed = true;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+            let Some(mut schedule) = self.schedules.get(&hash).copied() else {
+                continue;
+            };
+            if let Some(stop_at) = schedule.stop_at
+                && now_unix >= stop_at
+            {
+                self.schedules.remove(&hash);
+                schedules_changed = true;
+                if self.started
+                    && let Some(task) = task
+                    && !task.finished
+                    && matches!(task.state, TaskState::Live | TaskState::Initializing)
+                {
+                    let notice = match erika_torrent::pause(task.id) {
+                        Ok(()) => DownloadNotice::SchedulePaused {
+                            title: task.name.clone(),
+                        },
+                        Err(detail) => DownloadNotice::Failed { detail },
+                    };
+                    self.notify(notice);
+                    mutated = true;
+                }
+                continue;
+            }
+            if let Some(start_at) = schedule.start_at
+                && now_unix >= start_at
+            {
+                if !self.started {
+                    need_start = true;
+                    continue;
+                }
+                if let Some(task) = task {
+                    if !task.finished && task.state == TaskState::Initializing {
+                        continue;
+                    }
+                    schedule.start_at = None;
+                    if schedule.stop_at.is_none() {
+                        self.schedules.remove(&hash);
+                    } else {
+                        self.schedules.insert(hash.clone(), schedule);
+                    }
+                    schedules_changed = true;
+                    if !task.finished && task.state == TaskState::Paused {
+                        let notice = match erika_torrent::resume(task.id) {
+                            Ok(()) => DownloadNotice::ScheduleStarted {
+                                title: task.name.clone(),
+                            },
+                            Err(detail) => DownloadNotice::Failed { detail },
+                        };
+                        self.notify(notice);
+                        mutated = true;
+                    }
+                }
+            }
+        }
+        if schedules_changed {
+            self.save_schedules();
+        }
+        if need_start {
+            self.ensure_started();
+        }
+        if mutated && self.started {
+            self.read_tasks();
+        }
+        schedules_changed || need_start || mutated
+    }
+
     fn save_completed_cache(&mut self) {
         let encoded = serialize_completed(&self.tasks, &self.files);
         if encoded != self.completed_snapshot {
@@ -771,6 +1074,15 @@ impl DownloadsEngine {
             }
         }
         self.seen = true;
+        let mut schedules_changed = false;
+        for hash in &self.finished {
+            if self.schedules.remove(hash).is_some() {
+                schedules_changed = true;
+            }
+        }
+        if schedules_changed {
+            self.save_schedules();
+        }
         if finished_changed {
             self.save_finished();
         }
@@ -797,10 +1109,23 @@ impl DownloadsEngine {
             0.0
         };
         let tenth = |value: f64| (value * 10.0).round() / 10.0;
+        let schedule = (!task.finished)
+            .then(|| self.schedules.get(&task.info_hash))
+            .flatten();
+        let waiting_schedule = schedule.is_some_and(|s| s.start_at.is_some())
+            && matches!(task.state, TaskState::Paused | TaskState::Initializing);
+        let schedule_start = schedule
+            .filter(|s| s.start_at.is_some())
+            .map(|s| format_minute(s.start_minute))
+            .unwrap_or_default();
+        let schedule_stop = schedule
+            .and_then(|s| s.stop_at.and(s.stop_minute))
+            .map(format_minute)
+            .unwrap_or_default();
         DownloadTask {
             id: task.id as i64 + 1,
             title: task.name.clone(),
-            fetching: task.total == 0 && task.state == TaskState::Initializing,
+            fetching: !waiting_schedule && task.total == 0 && task.state == TaskState::Initializing,
             size: data_size(task.total),
             progress: if task.finished { 1.0 } else { progress },
             percent: if task.finished {
@@ -811,6 +1136,7 @@ impl DownloadsEngine {
             speed: tenth(task.down),
             upload: tenth(task.up),
             running: !task.finished
+                && !waiting_schedule
                 && matches!(task.state, TaskState::Live | TaskState::Initializing),
             completed: task.finished,
             failed: task.state == TaskState::Error,
@@ -821,6 +1147,10 @@ impl DownloadsEngine {
             single: videos.len() == 1,
             videos,
             folder: task.folder.display().to_string(),
+            scheduled: schedule.is_some(),
+            waiting_schedule,
+            schedule_start,
+            schedule_stop,
         }
     }
 
@@ -848,6 +1178,10 @@ impl DownloadsEngine {
                 single: false,
                 first_video: 0,
                 folder: String::new(),
+                scheduled: false,
+                waiting_schedule: false,
+                schedule_start: String::new(),
+                schedule_stop: String::new(),
             })
             .collect();
         active.extend(
@@ -876,6 +1210,7 @@ impl DownloadsEngine {
         self.state.active_count = active.len() as i64;
         self.state.completed_count = completed.len() as i64;
         self.state.running = active.iter().any(|task| task.running) || any_reading;
+        self.state.has_scheduled = !self.schedules.is_empty();
         self.state.active = active;
         self.state.completed = completed;
 
@@ -952,6 +1287,7 @@ impl DownloadsEngine {
                 Done::Started(Ok(())) => {
                     self.started = true;
                     self.read_tasks();
+                    self.process_schedules(bern::date::now().unix);
                 }
                 Done::Started(Err(error)) => {
                     eprintln!("erika: start downloads: {error}");
@@ -988,7 +1324,7 @@ impl DownloadsEngine {
                         Some(_) => {}
                     }
                 }
-                Done::Added(session, key, result) => {
+                Done::Added(session, key, schedule_spec, result) => {
                     if !self.started && erika_torrent::is_started() {
                         self.started = true;
                     } else if !self.started {
@@ -997,7 +1333,34 @@ impl DownloadsEngine {
                     self.pending.retain(|pending| pending.key != key);
                     self.read_tasks();
                     let (notice, show_completed) = match result {
-                        Ok(AddOutcome::Added(_)) => (DownloadNotice::Added, false),
+                        Ok(AddOutcome::Added(id)) => {
+                            if let Some((start_min, stop_min)) = schedule_spec {
+                                let info_hash = self
+                                    .tasks
+                                    .iter()
+                                    .find(|task| task.id == id)
+                                    .map(|task| task.info_hash.clone())
+                                    .or_else(|| erika_torrent::task_info_hash(id));
+                                if let Some(info_hash) = info_hash {
+                                    let now = bern::date::now();
+                                    let entry = build_schedule(
+                                        now.unix, now.offset, start_min, stop_min,
+                                    );
+                                    self.schedules.insert(info_hash, entry);
+                                    self.save_schedules();
+                                    (
+                                        DownloadNotice::Scheduled {
+                                            time: format_minute(start_min),
+                                        },
+                                        false,
+                                    )
+                                } else {
+                                    (DownloadNotice::Added, false)
+                                }
+                            } else {
+                                (DownloadNotice::Added, false)
+                            }
+                        }
                         Ok(AddOutcome::AlreadyExists { id, finished }) => {
                             let is_finished = finished
                                 || self.tasks.iter().any(|task| {
@@ -1062,6 +1425,10 @@ impl downloads::Commands for DownloadsEngine {
     fn open_add(&mut self) -> Result<(), CommandError> {
         self.with_current_session(|this| {
             this.state.adding.open = true;
+            this.state.adding.scheduled = false;
+            this.state.adding.schedule_start = this.default_schedule_start;
+            this.state.adding.schedule_stop_enabled = false;
+            this.state.adding.schedule_stop = this.default_schedule_stop;
             this.state.adding.problem = (!this.state.available).then_some(AddProblem::Unavailable);
             this.refresh();
             this.sync_dirty();
@@ -1074,6 +1441,8 @@ impl downloads::Commands for DownloadsEngine {
         self.with_current_session(|this| {
             this.state.adding.open = false;
             this.state.adding.reading = false;
+            this.state.adding.scheduled = false;
+            this.state.adding.schedule_stop_enabled = false;
             this.state.adding.problem = None;
             this.reading += 1;
             this.preview = None;
@@ -1249,6 +1618,16 @@ impl downloads::Commands for DownloadsEngine {
                 None => magnet_name(&link),
             };
             let (place, own_folder) = (this.place.clone(), this.own_folder);
+            let schedule_spec: Option<ScheduleSpec> = this.state.adding.scheduled.then(|| {
+                (
+                    this.state.adding.schedule_start.clamp(0, 1439),
+                    this.state
+                        .adding
+                        .schedule_stop_enabled
+                        .then_some(this.state.adding.schedule_stop.clamp(0, 1439)),
+                )
+            });
+            let start_paused = schedule_spec.is_some();
             this.choose(place.clone());
             this.sync_all_session_places(None);
             let key = this.next_pending;
@@ -1256,6 +1635,8 @@ impl downloads::Commands for DownloadsEngine {
             this.pending.push(Pending { key, name });
             this.state.adding.open = false;
             this.state.adding.reading = false;
+            this.state.adding.scheduled = false;
+            this.state.adding.schedule_stop_enabled = false;
             this.state.adding.problem = None;
             this.reading += 1;
             this.last_link = None;
@@ -1269,13 +1650,15 @@ impl downloads::Commands for DownloadsEngine {
                 if let Some((session_dir, fallback)) = paths
                     && let Err(error) = erika_torrent::start(&session_dir, &fallback)
                 {
-                    return Done::Added(session, key, Err(error));
+                    return Done::Added(session, key, schedule_spec, Err(error));
                 }
                 let result = match read {
-                    Some(preview) => erika_torrent::add(&preview, &place, own_folder),
-                    None => erika_torrent::add_link(&link, &place, own_folder),
+                    Some(preview) => {
+                        erika_torrent::add_paused(&preview, &place, own_folder, start_paused)
+                    }
+                    None => erika_torrent::add_link_paused(&link, &place, own_folder, start_paused),
                 };
-                Done::Added(session, key, result)
+                Done::Added(session, key, schedule_spec, result)
             });
             this.refresh();
             this.sync_dirty();
@@ -1286,12 +1669,27 @@ impl downloads::Commands for DownloadsEngine {
     fn toggle(&mut self, id: i64) -> Result<(), CommandError> {
         self.with_current_session(|this| {
             let task = this.task(id).cloned().ok_or_else(unknown_task)?;
-            let result = match task.state {
-                TaskState::Paused | TaskState::Error => {
-                    erika_torrent::resume(task.id).map(|()| DownloadNotice::Resumed)
-                }
-                _ => erika_torrent::pause(task.id).map(|()| DownloadNotice::Paused),
+            let resuming = matches!(task.state, TaskState::Paused | TaskState::Error);
+            let result = if resuming {
+                erika_torrent::resume(task.id).map(|()| DownloadNotice::Resumed)
+            } else {
+                erika_torrent::pause(task.id).map(|()| DownloadNotice::Paused)
             };
+            if resuming && result.is_ok() {
+                let mut changed = false;
+                if let Some(entry) = this.schedules.get_mut(&task.info_hash)
+                    && entry.start_at.is_some()
+                {
+                    entry.start_at = None;
+                    if entry.stop_at.is_none() {
+                        this.schedules.remove(&task.info_hash);
+                    }
+                    changed = true;
+                }
+                if changed {
+                    this.save_schedules();
+                }
+            }
             this.notify(result.unwrap_or_else(|detail| DownloadNotice::Failed { detail }));
             this.read_tasks();
             this.refresh();
@@ -1340,6 +1738,9 @@ impl downloads::Commands for DownloadsEngine {
                 if this.finished.remove(&task.info_hash) {
                     this.save_finished();
                 }
+                if this.schedules.remove(&task.info_hash).is_some() {
+                    this.save_schedules();
+                }
                 this.save_active_paths();
                 this.save_completed_cache();
                 this.pending_removals.push((task.info_hash, false));
@@ -1355,6 +1756,9 @@ impl downloads::Commands for DownloadsEngine {
             this.startup_hashes.remove(&task.info_hash);
             if this.finished.remove(&task.info_hash) {
                 this.save_finished();
+            }
+            if this.schedules.remove(&task.info_hash).is_some() {
+                this.save_schedules();
             }
             this.read_tasks();
             this.refresh();
@@ -1392,6 +1796,9 @@ impl downloads::Commands for DownloadsEngine {
                     if this.finished.remove(&task.info_hash) {
                         this.save_finished();
                     }
+                    if this.schedules.remove(&task.info_hash).is_some() {
+                        this.save_schedules();
+                    }
                     this.save_active_paths();
                     this.save_completed_cache();
                     this.pending_removals.push((task.info_hash, true));
@@ -1408,6 +1815,9 @@ impl downloads::Commands for DownloadsEngine {
                 this.startup_hashes.remove(&task.info_hash);
                 if this.finished.remove(&task.info_hash) {
                     this.save_finished();
+                }
+                if this.schedules.remove(&task.info_hash).is_some() {
+                    this.save_schedules();
                 }
             }
             this.state.deleting = 0;
@@ -1430,9 +1840,91 @@ impl downloads::Commands for DownloadsEngine {
         })
     }
 
+    fn set_speed_limit_enabled(&mut self, on: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            this.state.speed_limit_enabled = on;
+            this.db
+                .set_setting(SPEED_LIMIT_ENABLED, Some(if on { "1" } else { "0" }));
+            erika_torrent::set_download_limit(speed_limit_bps(on, this.state.speed_limit_mbps));
+            Ok(())
+        })
+    }
+
+    fn set_speed_limit(&mut self, mbps: f64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            let value = sanitize_speed_limit(mbps);
+            this.state.speed_limit_mbps = value;
+            this.db
+                .set_setting(SPEED_LIMIT_MBPS, Some(&format!("{value:.1}")));
+            if this.state.speed_limit_enabled {
+                erika_torrent::set_download_limit(speed_limit_bps(true, value));
+            }
+            Ok(())
+        })
+    }
+
+    fn set_add_scheduled(&mut self, on: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            this.state.adding.scheduled = on;
+            if !on {
+                this.state.adding.schedule_stop_enabled = false;
+            }
+            Ok(())
+        })
+    }
+
+    fn set_add_schedule_start(&mut self, minutes: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            let clamped = minutes.clamp(0, 1439);
+            this.state.adding.schedule_start = clamped;
+            this.default_schedule_start = clamped;
+            this.db
+                .set_setting(SCHEDULE_START, Some(&clamped.to_string()));
+            Ok(())
+        })
+    }
+
+    fn set_add_schedule_stop_enabled(&mut self, on: bool) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            this.state.adding.schedule_stop_enabled = on;
+            Ok(())
+        })
+    }
+
+    fn set_add_schedule_stop(&mut self, minutes: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            let clamped = minutes.clamp(0, 1439);
+            this.state.adding.schedule_stop = clamped;
+            this.default_schedule_stop = clamped;
+            this.db
+                .set_setting(SCHEDULE_STOP, Some(&clamped.to_string()));
+            Ok(())
+        })
+    }
+
+    fn clear_schedule(&mut self, id: i64) -> Result<(), CommandError> {
+        self.with_current_session(|this| {
+            let task = this.task(id).cloned().ok_or_else(unknown_task)?;
+            if this.schedules.remove(&task.info_hash).is_some() {
+                this.save_schedules();
+                this.notify(DownloadNotice::ScheduleCleared);
+                this.refresh();
+            }
+            Ok(())
+        })
+    }
+
     fn tick(&mut self) -> Result<(), CommandError> {
         self.take_done();
-        self.read_tasks();
+        let needs_poll = !self.pending.is_empty()
+            || !self.pending_removals.is_empty()
+            || self.tasks.iter().any(|task| {
+                !task.finished && matches!(task.state, TaskState::Live | TaskState::Initializing)
+            });
+        if needs_poll {
+            self.read_tasks();
+        }
+        self.process_schedules(bern::date::now().unix);
         self.refresh();
         Ok(())
     }
@@ -1505,9 +1997,10 @@ impl downloads::Engine for DownloadsEngine {
                             self.active_snapshot.clear();
                             self.db.set_setting(ACTIVE_PATHS, None);
                         }
-                        torrents
-                            .iter()
-                            .any(|(hash, paused)| !paused && !self.finished.contains(hash))
+                        torrents.iter().any(|(hash, paused)| {
+                            !self.finished.contains(hash)
+                                && (!paused || self.schedules.contains_key(hash))
+                        })
                     }
                     None => {
                         self.startup_unknown = true;
@@ -1519,7 +2012,11 @@ impl downloads::Engine for DownloadsEngine {
                 }
             }
         }
-        self.quiet = !had_work && !started_now;
+        let schedule_changed = self.process_schedules(bern::date::now().unix);
+        if schedule_changed {
+            self.refresh();
+        }
+        self.quiet = !had_work && !started_now && !schedule_changed;
         if !self.quiet {
             self.dirty.sync(&self.state);
         }
@@ -1790,6 +2287,7 @@ mod tests {
         engine.inbox.lock().unwrap().push(Done::Added(
             None,
             1,
+            None,
             Ok(AddOutcome::Added(2)),
         ));
         assert!(engine.take_done());
@@ -1800,6 +2298,7 @@ mod tests {
         engine.inbox.lock().unwrap().push(Done::Added(
             None,
             2,
+            None,
             Ok(AddOutcome::AlreadyExists {
                 id: 0,
                 finished: false,
@@ -1813,6 +2312,7 @@ mod tests {
         engine.inbox.lock().unwrap().push(Done::Added(
             None,
             3,
+            None,
             Ok(AddOutcome::AlreadyExists {
                 id: 0,
                 finished: true,
@@ -1828,6 +2328,7 @@ mod tests {
         engine.inbox.lock().unwrap().push(Done::Added(
             None,
             4,
+            None,
             Ok(AddOutcome::AlreadyExists {
                 id: 1,
                 finished: false,
@@ -1836,5 +2337,106 @@ mod tests {
         assert!(engine.take_done());
         assert_eq!(engine.state.notice, Some(DownloadNotice::AlreadyCompleted));
         assert_eq!(engine.state.tab, DownloadTab::Completed);
+    }
+
+    #[test]
+    fn speed_limit_sanitizes_persists_and_updates_dirty_fields() {
+        use downloads::{Engine, field_index};
+        let mut engine = DownloadsEngine::default();
+        assert!(!engine.state.speed_limit_enabled);
+        assert_eq!(engine.state.speed_limit_mbps, DEFAULT_SPEED_LIMIT_MBPS);
+        assert_eq!(engine.take_dirty_fields(), Some(Vec::new()));
+
+        engine.set_speed_limit_enabled(true).unwrap();
+        assert!(engine.state.speed_limit_enabled);
+        assert_eq!(
+            engine.take_dirty_fields(),
+            Some(vec![field_index::SPEED_LIMIT_ENABLED])
+        );
+        assert_eq!(
+            erika_torrent::download_limit(),
+            speed_limit_bps(true, DEFAULT_SPEED_LIMIT_MBPS)
+        );
+
+        engine.set_speed_limit(2.36).unwrap();
+        assert_eq!(engine.state.speed_limit_mbps, 2.4);
+        assert_eq!(
+            engine.take_dirty_fields(),
+            Some(vec![field_index::SPEED_LIMIT_MBPS])
+        );
+        assert_eq!(erika_torrent::download_limit(), speed_limit_bps(true, 2.4));
+
+        engine.set_speed_limit(-10.0).unwrap();
+        assert_eq!(engine.state.speed_limit_mbps, MIN_SPEED_LIMIT_MBPS);
+
+        engine.set_speed_limit_enabled(false).unwrap();
+        assert_eq!(erika_torrent::download_limit(), None);
+    }
+
+    #[test]
+    fn schedule_math_handles_same_day_next_day_and_overnight_stop() {
+        // 2026-12-25 21:30:00 UTC+8 (offset = +28800).
+        // Local midnight 2026-12-25 00:00:00+08:00 = 1798128000 UTC.
+        let local_midnight_utc = 1_798_128_000i64;
+        let offset = 8 * 3600;
+        let now_2130 = local_midnight_utc + 21 * 3600 + 30 * 60;
+
+        // 22:00 is still later today.
+        let at_2200 = next_occurrence_unix(now_2130, offset, 22 * 60);
+        assert_eq!(at_2200, local_midnight_utc + 22 * 3600);
+
+        // 02:00 has already passed today -> tomorrow 02:00.
+        let at_0200 = next_occurrence_unix(now_2130, offset, 2 * 60);
+        assert_eq!(at_0200, local_midnight_utc + 86_400 + 2 * 3600);
+
+        // Overnight window: start 23:00 today, stop 07:00 tomorrow.
+        let sched = build_schedule(now_2130, offset, 23 * 60, Some(7 * 60));
+        assert_eq!(sched.start_at, Some(local_midnight_utc + 23 * 3600));
+        assert_eq!(sched.stop_at, Some(local_midnight_utc + 86_400 + 7 * 3600));
+        assert_eq!(format_minute(sched.start_minute), "23:00");
+        assert_eq!(format_minute(sched.stop_minute.unwrap()), "07:00");
+
+        // Serialization round-trip preserves all fields.
+        let mut map = BTreeMap::new();
+        map.insert("abc123".to_string(), sched);
+        let encoded = serialize_schedules(&map);
+        assert_eq!(deserialize_schedules(&encoded), map);
+    }
+
+    #[test]
+    fn scheduled_task_row_display_and_clear_schedule_work() {
+        let mut engine = DownloadsEngine::default();
+        engine.place = PathBuf::from("/downloads/Erika");
+        let hash = "9999999999999999999999999999999999999999";
+        let mut task = sample_task(0, hash, &engine.place.join("Night"), false, 0);
+        task.state = TaskState::Paused;
+        engine.tasks = vec![task];
+        engine.inbox.lock().unwrap().push(Done::Added(
+            None,
+            1,
+            Some((120, Some(420))),
+            Ok(AddOutcome::Added(0)),
+        ));
+        assert!(engine.take_done());
+        assert_eq!(
+            engine.state.notice,
+            Some(DownloadNotice::Scheduled {
+                time: "02:00".into()
+            })
+        );
+        assert!(engine.state.has_scheduled);
+        assert_eq!(engine.state.active.len(), 1);
+        let row = &engine.state.active[0];
+        assert!(row.scheduled);
+        assert!(row.waiting_schedule);
+        assert_eq!(row.schedule_start, "02:00");
+        assert_eq!(row.schedule_stop, "07:00");
+
+        // Clearing the schedule removes it and notifies the user.
+        engine.clear_schedule(row.id).unwrap();
+        assert!(!engine.state.has_scheduled);
+        assert_eq!(engine.state.notice, Some(DownloadNotice::ScheduleCleared));
+        assert!(!engine.state.active[0].scheduled);
+        assert!(!engine.state.active[0].waiting_schedule);
     }
 }

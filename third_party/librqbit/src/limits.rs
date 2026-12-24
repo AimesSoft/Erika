@@ -12,12 +12,20 @@ pub struct LimitsConfig {
     pub download_bps: Option<NonZeroU32>,
 }
 
+/// Minimum burst capacity (64 KiB) so standard BitTorrent chunk requests
+/// (typically 16 KiB–32 KiB) never fail with `InsufficientCapacity` when a
+/// low byte-per-second limit is configured.
+const MIN_BURST_BYTES: NonZeroU32 = NonZeroU32::new(65_536).unwrap();
+
 struct Limit(ArcSwapOption<RateLimiter>);
 
 impl Limit {
     fn new_inner(bps: Option<NonZeroU32>) -> Option<Arc<RateLimiter>> {
         let bps = bps?;
-        Some(Arc::new(RateLimiter::direct(Quota::per_second(bps))))
+        let burst = bps.max(MIN_BURST_BYTES);
+        Some(Arc::new(RateLimiter::direct(
+            Quota::per_second(bps).allow_burst(burst),
+        )))
     }
 
     fn new(bps: Option<NonZeroU32>) -> Self {
@@ -65,5 +73,34 @@ impl Limits {
 
     pub fn set_download_bps(&self, bps: Option<NonZeroU32>) {
         self.down.set(bps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn low_download_limit_handles_standard_chunk_without_insufficient_capacity() {
+        let limits = Limits::new(LimitsConfig {
+            download_bps: NonZeroU32::new(16_384),
+            upload_bps: None,
+        });
+        limits
+            .prepare_for_download(NonZeroU32::new(16_384).unwrap())
+            .await
+            .expect("16 KiB chunk should succeed at 16 KiB/s limit");
+
+        limits.set_download_bps(NonZeroU32::new(10_240));
+        limits
+            .prepare_for_download(NonZeroU32::new(32_768).unwrap())
+            .await
+            .expect("32 KiB chunk should succeed even below 32 KiB/s limit");
+
+        limits.set_download_bps(None);
+        limits
+            .prepare_for_download(NonZeroU32::new(65_536).unwrap())
+            .await
+            .expect("unlimited download should always succeed");
     }
 }

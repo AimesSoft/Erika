@@ -277,6 +277,13 @@ pub(crate) fn settings(text: &str, features: &FeatureSelection) -> Vec<SettingRe
             features.remote,
         ),
         (
+            I::DownloadSpeedLimit,
+            P::Downloads,
+            "限制最大下载速度 limit download speed",
+            "限速 最大下载速度 带宽 速率 bandwidth throttle rate limit",
+            features.downloads,
+        ),
+        (
             I::SyncStorage,
             P::Downloads,
             "同步与存储 sync and storage",

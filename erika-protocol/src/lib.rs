@@ -510,6 +510,8 @@ pub mod erika {
         LibrarySourcesOnly,
         #[label(tr! { "zh-Hans" => "同步与存储", "en" => "Sync and Storage" })]
         SyncStorage,
+        #[label(tr! { "zh-Hans" => "限制最大下载速度", "en" => "Limit Download Speed" })]
+        DownloadSpeedLimit,
         #[label(tr! { "zh-Hans" => "新番数据源", "en" => "New Shows Source" })]
         SeasonSource,
         #[label(tr! { "zh-Hans" => "默认超分辨率", "en" => "Default Upscaling" })]

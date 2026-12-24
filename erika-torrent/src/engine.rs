@@ -12,7 +12,9 @@ use librqbit::{
     SessionOptions, SessionPersistenceConfig,
 };
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
@@ -62,6 +64,33 @@ pub(crate) struct Engine {
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+static DOWNLOAD_LIMIT_BPS: AtomicU32 = AtomicU32::new(0);
+
+fn current_download_limit() -> Option<NonZeroU32> {
+    NonZeroU32::new(DOWNLOAD_LIMIT_BPS.load(Ordering::Relaxed))
+}
+
+/// Set the session-wide maximum download speed in bytes per second (`None` or
+/// `Some(0)` removes the limit). Applies immediately when the torrent session
+/// is already running, and is picked up on startup otherwise.
+pub fn set_download_limit(bps: Option<u32>) {
+    let raw = bps.unwrap_or(0);
+    DOWNLOAD_LIMIT_BPS.store(raw, Ordering::Relaxed);
+    if let Ok(session) = session() {
+        session.ratelimits.set_download_bps(NonZeroU32::new(raw));
+    }
+}
+
+/// The currently configured maximum download speed in bytes per second, if any.
+pub fn download_limit() -> Option<u32> {
+    current_download_limit().map(NonZeroU32::get)
+}
+
+/// The hex info hash of task `id`, if it exists in the running session.
+pub fn task_info_hash(id: usize) -> Option<String> {
+    let session = session().ok()?;
+    session.get(id.into()).map(|handle| handle.info_hash().as_string())
+}
 
 pub(crate) fn engine() -> &'static Engine {
     ENGINE.get_or_init(|| Engine {
@@ -163,6 +192,10 @@ fn session_options(
         listen_port_range,
         enable_upnp_port_forwarding,
         trackers: default_trackers(),
+        ratelimits: librqbit::limits::LimitsConfig {
+            download_bps: current_download_limit(),
+            upload_bps: None,
+        },
         ..Default::default()
     }
 }
@@ -356,6 +389,17 @@ fn existing_task_by_hash(session: &Session, info_hash: librqbit::dht::Id20) -> O
 
 /// Resolve and add a magnet link or HTTP(S) `.torrent` URL into `folder`.
 pub fn add_link(link: &str, folder: &Path, own_folder: bool) -> Result<AddOutcome> {
+    add_link_paused(link, folder, own_folder, false)
+}
+
+/// Resolve and add a magnet link or HTTP(S) `.torrent` URL into `folder`,
+/// optionally starting in the paused state (e.g. for scheduled downloads).
+pub fn add_link_paused(
+    link: &str,
+    folder: &Path,
+    own_folder: bool,
+    paused: bool,
+) -> Result<AddOutcome> {
     let trimmed = link.trim();
     if is_magnet(trimmed) {
         let magnet =
@@ -368,12 +412,23 @@ pub fn add_link(link: &str, folder: &Path, own_folder: bool) -> Result<AddOutcom
         }
     }
     let preview = read_link_with_timeout(trimmed, ADD_METADATA_TIMEOUT)?;
-    add(&preview, folder, own_folder)
+    add_paused(&preview, folder, own_folder, paused)
 }
 
 /// Download what `preview` read into `folder`, or into a folder of its own
 /// there. Returns whether a new task was created or an existing one matched.
 pub fn add(preview: &Preview, folder: &Path, own_folder: bool) -> Result<AddOutcome> {
+    add_paused(preview, folder, own_folder, false)
+}
+
+/// Download what `preview` read into `folder`, optionally starting in the
+/// paused state (e.g. for scheduled downloads).
+pub fn add_paused(
+    preview: &Preview,
+    folder: &Path,
+    own_folder: bool,
+    paused: bool,
+) -> Result<AddOutcome> {
     let session = session()?;
     let output = if own_folder {
         folder.join(&preview.folder_name)
@@ -381,6 +436,7 @@ pub fn add(preview: &Preview, folder: &Path, own_folder: bool) -> Result<AddOutc
         folder.to_path_buf()
     };
     let options = AddTorrentOptions {
+        paused,
         overwrite: true,
         output_folder: Some(output.to_string_lossy().into_owned()),
         initial_peers: (!preview.peers.is_empty()).then(|| preview.peers.clone()),

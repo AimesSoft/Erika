@@ -152,8 +152,9 @@ pub fn is_supported_link(link: &str) -> bool {
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "tvos")))]
 pub use engine::{
-    add, add_link, delete, files, forget, has_persisted_tasks, is_started, pause,
-    persisted_torrents, preview_file, preview_link, resume, start, stream_url, tasks,
+    add, add_link, add_link_paused, add_paused, delete, download_limit, files, forget,
+    has_persisted_tasks, is_started, pause, persisted_torrents, preview_file, preview_link, resume,
+    set_download_limit, start, stream_url, task_info_hash, tasks,
 };
 
 /// Whether downloads run here.
@@ -190,8 +191,31 @@ mod unavailable {
     pub fn add(_preview: &Preview, _folder: &Path, _own_folder: bool) -> Result<AddOutcome> {
         none()
     }
+    pub fn add_paused(
+        _preview: &Preview,
+        _folder: &Path,
+        _own_folder: bool,
+        _paused: bool,
+    ) -> Result<AddOutcome> {
+        none()
+    }
     pub fn add_link(_link: &str, _folder: &Path, _own_folder: bool) -> Result<AddOutcome> {
         none()
+    }
+    pub fn add_link_paused(
+        _link: &str,
+        _folder: &Path,
+        _own_folder: bool,
+        _paused: bool,
+    ) -> Result<AddOutcome> {
+        none()
+    }
+    pub fn set_download_limit(_bps: Option<u32>) {}
+    pub fn download_limit() -> Option<u32> {
+        None
+    }
+    pub fn task_info_hash(_id: usize) -> Option<String> {
+        None
     }
     pub fn tasks() -> Vec<Task> {
         Vec::new()

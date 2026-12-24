@@ -37,4 +37,5 @@ component = "downloads_page"
 badge = "active_count"
 
 [contributes]
+settings_downloads = ["downloads_settings"]
 background = ["downloads_clock"]

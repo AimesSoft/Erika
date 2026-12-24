@@ -123,7 +123,10 @@ pub fn portable(category: &str, key: &str, value: &Value) -> bool {
             own_setting(key)
                 && !matches!(
                     key,
-                    "downloads.places" | "downloads.place" | "library.sources.last_path"
+                    "downloads.places"
+                        | "downloads.place"
+                        | "downloads.schedules_v1"
+                        | "library.sources.last_path"
                 )
         }
         SOURCES => value.get("kind").and_then(Value::as_str) != Some("folder"),

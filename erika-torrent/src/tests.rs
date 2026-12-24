@@ -107,8 +107,47 @@ fn a_torrent_file_is_read_added_and_removed() {
     // The stream server answers from librqbit's runtime: the head comes at
     // once, before any piece does.
     assert!(head(&url).starts_with("HTTP/1.1 200 OK"), "{}", head(&url));
+    assert_eq!(task_info_hash(id).as_deref(), Some(task.info_hash.as_str()));
+
+    // Runtime download speed limit updates cleanly without restarting the session.
+    set_download_limit(Some(512 * 1024));
+    assert_eq!(download_limit(), Some(512 * 1024));
+    set_download_limit(None);
+    assert_eq!(download_limit(), None);
+
     forget(id).unwrap();
     assert!(tasks().iter().all(|task| task.id != id));
+
+    // Adding a torrent in paused state initializes briefly then settles in Paused
+    // without entering Live.
+    let paused_torrent = root.join("paused.torrent");
+    std::fs::write(
+        &paused_torrent,
+        one_file_torrent("[Sakura] Frieren - 02.mkv", 16_384),
+    )
+    .unwrap();
+    let paused_preview = preview_file(&paused_torrent).unwrap();
+    let AddOutcome::Added(paused_id) =
+        add_paused(&paused_preview, &root.join("downloads"), true, true).unwrap()
+    else {
+        panic!("expected paused task to be added");
+    };
+    let mut final_state = TaskState::Initializing;
+    for _ in 0..200 {
+        let paused_task = tasks()
+            .into_iter()
+            .find(|task| task.id == paused_id)
+            .unwrap();
+        final_state = paused_task.state;
+        assert_ne!(final_state, TaskState::Live);
+        if final_state == TaskState::Paused {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(final_state, TaskState::Paused);
+    forget(paused_id).unwrap();
+
     let _ = std::fs::remove_dir_all(&root);
 }
 

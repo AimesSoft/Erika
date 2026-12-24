@@ -5,7 +5,7 @@ use erika_downloads_protocol::downloads::{
     PreviewFile, SavePlace, State, field_index,
 };
 
-const FIELD_COUNT: usize = 13;
+const FIELD_COUNT: usize = 16;
 
 /// Two-lane 128-bit structural fingerprint with zero heap allocations.
 struct Fingerprinter {
@@ -168,6 +168,10 @@ impl Fingerprint for DownloadTask {
             single,
             first_video,
             folder,
+            scheduled,
+            waiting_schedule,
+            schedule_start,
+            schedule_stop,
         } = self;
         id.fingerprint(f);
         title.fingerprint(f);
@@ -187,6 +191,10 @@ impl Fingerprint for DownloadTask {
         single.fingerprint(f);
         first_video.fingerprint(f);
         folder.fingerprint(f);
+        scheduled.fingerprint(f);
+        waiting_schedule.fingerprint(f);
+        schedule_start.fingerprint(f);
+        schedule_stop.fingerprint(f);
     }
 }
 
@@ -248,6 +256,10 @@ impl Fingerprint for AddSheet {
             places,
             has_places,
             own_folder,
+            scheduled,
+            schedule_start,
+            schedule_stop_enabled,
+            schedule_stop,
             problem,
         } = self;
         open.fingerprint(f);
@@ -263,6 +275,10 @@ impl Fingerprint for AddSheet {
         places.fingerprint(f);
         has_places.fingerprint(f);
         own_folder.fingerprint(f);
+        scheduled.fingerprint(f);
+        schedule_start.fingerprint(f);
+        schedule_stop_enabled.fingerprint(f);
+        schedule_stop.fingerprint(f);
         problem.fingerprint(f);
     }
 }
@@ -275,6 +291,19 @@ impl Fingerprint for DownloadNotice {
                 title.fingerprint(f);
             }
             DownloadNotice::Added => f.write_u64(1),
+            DownloadNotice::Scheduled { time } => {
+                f.write_u64(10);
+                time.fingerprint(f);
+            }
+            DownloadNotice::ScheduleStarted { title } => {
+                f.write_u64(11);
+                title.fingerprint(f);
+            }
+            DownloadNotice::SchedulePaused { title } => {
+                f.write_u64(12);
+                title.fingerprint(f);
+            }
+            DownloadNotice::ScheduleCleared => f.write_u64(13),
             DownloadNotice::AlreadyExists => f.write_u64(8),
             DownloadNotice::AlreadyCompleted => f.write_u64(9),
             DownloadNotice::Removed => f.write_u64(2),
@@ -341,6 +370,9 @@ impl DirtyTracker {
             deleting,
             deleting_title,
             to_library,
+            speed_limit_enabled,
+            speed_limit_mbps,
+            has_scheduled,
             notice,
             notice_revision,
         } = state;
@@ -369,6 +401,9 @@ impl DirtyTracker {
         check!(field_index::DELETING, deleting);
         check!(field_index::DELETING_TITLE, deleting_title);
         check!(field_index::TO_LIBRARY, to_library);
+        check!(field_index::SPEED_LIMIT_ENABLED, speed_limit_enabled);
+        check!(field_index::SPEED_LIMIT_MBPS, speed_limit_mbps);
+        check!(field_index::HAS_SCHEDULED, has_scheduled);
         check!(field_index::NOTICE, notice);
         check!(field_index::NOTICE_REVISION, notice_revision);
     }

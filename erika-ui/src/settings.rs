@@ -1036,13 +1036,14 @@ pub fn settings_enhance(app: erika::Client) -> impl View {
     }
 }
 
-/// 「设置 › 下载」: storage sync toggle and plugin sections targeting Downloads.
+/// 「设置 › 下载」: transfer settings, storage sync toggle, and plugin sections targeting Downloads.
 #[cfg(feature = "bern-module-downloads")]
 #[component]
 pub fn settings_downloads(app: erika::Client) -> impl View {
     ui! {
         Form(title: tr! { "zh-Hans" => "下载", "en" => "Downloads" }, variant: settings_form, appear: settings_page_in) {
             Watch(value: app.features.downloads) => app.visit_settings_page(SettingsPage::Downloads)
+            Slot(id: settings_downloads)
             Section {
                 Switch(id: downloads_sync_storage, label: tr! { "zh-Hans" => "同步与存储", "en" => "Sync and storage" }, checked: app.preferences.sync_storage, style: switch) => app.set_preference("sync_storage", app.preferences.sync_storage)
             }

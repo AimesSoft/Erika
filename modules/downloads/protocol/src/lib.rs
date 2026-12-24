@@ -64,6 +64,16 @@ pub mod downloads {
         /// Where it is written.
         #[content]
         pub folder: String,
+        /// Whether this task has a pending scheduled start or pause.
+        pub scheduled: bool,
+        /// Whether this task is paused waiting for its scheduled start time.
+        pub waiting_schedule: bool,
+        /// Scheduled start time formatted as `HH:MM`, or empty when none.
+        #[content]
+        pub schedule_start: String,
+        /// Scheduled pause time formatted as `HH:MM`, or empty when none.
+        #[content]
+        pub schedule_stop: String,
     }
 
     /// A file of the torrent read before adding it.
@@ -130,6 +140,14 @@ pub mod downloads {
         pub places: Vec<SavePlace>,
         pub has_places: bool,
         pub own_folder: bool,
+        /// Schedule this download instead of starting immediately.
+        pub scheduled: bool,
+        /// Scheduled start time in minutes since midnight (0..=1439).
+        pub schedule_start: i64,
+        /// Whether to automatically pause this download at `schedule_stop`.
+        pub schedule_stop_enabled: bool,
+        /// Scheduled pause time in minutes since midnight (0..=1439).
+        pub schedule_stop: i64,
         pub problem: Option<AddProblem>,
     }
 
@@ -143,6 +161,23 @@ pub mod downloads {
         },
         #[label(tr! { "zh-Hans" => "已添加下载任务", "en" => "Download added" })]
         Added,
+        #[label(tr! { "zh-Hans" => "已定时，将于 {time} 开始下载", "en" => "Scheduled to start at {time}" })]
+        Scheduled {
+            #[content]
+            time: String,
+        },
+        #[label(tr! { "zh-Hans" => "定时下载已开始：{title}", "en" => "Scheduled download started: {title}" })]
+        ScheduleStarted {
+            #[content]
+            title: String,
+        },
+        #[label(tr! { "zh-Hans" => "定时下载已暂停：{title}", "en" => "Scheduled download paused: {title}" })]
+        SchedulePaused {
+            #[content]
+            title: String,
+        },
+        #[label(tr! { "zh-Hans" => "已取消定时下载", "en" => "Download schedule canceled" })]
+        ScheduleCleared,
         #[label(tr! { "zh-Hans" => "该下载任务已存在", "en" => "Download already exists" })]
         AlreadyExists,
         #[label(tr! { "zh-Hans" => "该任务已在已完成列表中", "en" => "Download is already in Completed" })]
@@ -186,6 +221,12 @@ pub mod downloads {
         pub deleting_title: String,
         /// Whether finished downloads join the library.
         pub to_library: bool,
+        /// Whether maximum download speed limiting is enabled.
+        pub speed_limit_enabled: bool,
+        /// Maximum download speed in MB/s when `speed_limit_enabled` is true.
+        pub speed_limit_mbps: f64,
+        /// Whether any unfinished task has a pending schedule so the clock stays active.
+        pub has_scheduled: bool,
         #[per_session]
         pub notice: Option<DownloadNotice>,
         #[per_session]
@@ -234,6 +275,14 @@ pub mod downloads {
         fn cancel_delete(&mut self) -> Result<(), CommandError>;
         fn delete(&mut self) -> Result<(), CommandError>;
         fn set_to_library(&mut self, on: bool) -> Result<(), CommandError>;
+        fn set_speed_limit_enabled(&mut self, on: bool) -> Result<(), CommandError>;
+        fn set_speed_limit(&mut self, mbps: f64) -> Result<(), CommandError>;
+        fn set_add_scheduled(&mut self, on: bool) -> Result<(), CommandError>;
+        fn set_add_schedule_start(&mut self, minutes: i64) -> Result<(), CommandError>;
+        fn set_add_schedule_stop_enabled(&mut self, on: bool) -> Result<(), CommandError>;
+        fn set_add_schedule_stop(&mut self, minutes: i64) -> Result<(), CommandError>;
+        #[errors("unknown_task")]
+        fn clear_schedule(&mut self, id: i64) -> Result<(), CommandError>;
         /// Read the tasks' progress anew; the page's clock calls it.
         fn tick(&mut self) -> Result<(), CommandError>;
     }
