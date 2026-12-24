@@ -126,7 +126,34 @@ fn a_fingerprint_reads_the_head_and_the_size() {
     let print = fingerprint(file, 5).unwrap();
     assert_eq!(print.md5, "5d41402abc4b2a76b9719d911017c592");
     assert_eq!(print.size, 5);
+    assert!(!print.is_degenerate());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn fingerprint_rejects_empty_and_all_zero_headers() {
+    let empty_err = fingerprint(&b""[..], 0).unwrap_err();
+    assert_eq!(empty_err.kind(), std::io::ErrorKind::InvalidData);
+
+    let zeros = vec![0u8; 4096];
+    let zero_err = fingerprint(&zeros[..], 899_577_140).unwrap_err();
+    assert_eq!(zero_err.kind(), std::io::ErrorKind::InvalidData);
+
+    assert!(Fingerprint {
+        md5: ZERO_FINGERPRINT_MD5.into(),
+        size: 899_577_140,
+    }
+    .is_degenerate());
+    assert!(Fingerprint {
+        md5: EMPTY_MD5.into(),
+        size: 100,
+    }
+    .is_degenerate());
+    assert!(Fingerprint {
+        md5: "5d41402abc4b2a76b9719d911017c592".into(),
+        size: 0,
+    }
+    .is_degenerate());
 }
 
 #[test]

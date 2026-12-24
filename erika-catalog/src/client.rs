@@ -411,6 +411,26 @@ impl Client {
         }
         work
     }
+
+    /// Fetch the `en-US` title for a TMDB work when verifying whether a Latin
+    /// filename agrees with a recognized work whose aliases only listed CJK or
+    /// Romaji names.
+    pub async fn english_title(&self, reference: &ProviderRef) -> Option<String> {
+        if reference.provider != crate::Provider::Tmdb
+            || !matches!(reference.kind, Kind::Tv | Kind::Movie)
+        {
+            return None;
+        }
+        let id = reference.id.parse::<u64>().ok()?;
+        let path = format!("tmdb/{}/{}", reference.kind.as_str(), reference.id);
+        let value = self
+            .get(&path, &[("language", "en-US".into())])
+            .await
+            .ok()?;
+        let en = tmdb::parse_work(reference.kind, id, &value).ok()?;
+        let title = en.node.title.trim();
+        (!title.is_empty()).then(|| title.to_owned())
+    }
 }
 
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;

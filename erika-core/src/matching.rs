@@ -266,6 +266,7 @@ mod tests {
                     candidates: Vec::new(),
                     recognition: None,
                     reason: "需要确认".into(),
+                    conflict: false,
                 }),
             },
         });

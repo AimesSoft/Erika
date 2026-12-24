@@ -212,7 +212,7 @@ macro_rules! contract {($name:ident,$db:ty)=>{mod $name {
         assert!(db.catalog_binding(old.file).unwrap().is_none());
         let current=db.plugin_source_items(OWNER,source).unwrap().remove(0);
         let j=make_job(&current);db.catalog_job_enqueue(&j).unwrap();db.catalog_job_transition(&j.id,"queued","running","source","",0).unwrap();
-        let report=FileResolution{recognition:None,recognition_error:None,resolution:Ok(Resolution::Pending{candidates:vec![resolved().work.node],recognition:None,reason:"编排待确认".into()})};
+        let report=FileResolution{recognition:None,recognition_error:None,resolution:Ok(Resolution::Pending{candidates:vec![resolved().work.node],recognition:None,reason:"编排待确认".into(),conflict:false})};
         let finished=db.catalog_finish_resolution(&j.id,0,&report).unwrap();
         assert_eq!(finished.state,"pending");assert_eq!(job_source(&finished).unwrap(),Some(current));
         let value:serde_json::Value=serde_json::from_str(&finished.payload).unwrap();
@@ -299,7 +299,7 @@ macro_rules! contract {($name:ident,$db:ty)=>{mod $name {
         assert!(db.plugin_source_status(OWNER,&query).unwrap().unwrap().job.is_none());
         let j=CatalogJob{id:MediaId::new().0,file:Some(entry.file),input_revision:0,phase:"source".into(),state:"queued".into(),payload:serde_json::json!({"sourceItem":entry}).to_string(),error:String::new(),next_attempt:0};
         db.catalog_job_enqueue(&j).unwrap();db.catalog_job_transition(&j.id,"queued","running","source","",0).unwrap();
-        let report=FileResolution{recognition:None,recognition_error:None,resolution:Ok(Resolution::Pending{candidates:vec![resolved().work.node],recognition:None,reason:"编排待确认".into()})};
+        let report=FileResolution{recognition:None,recognition_error:None,resolution:Ok(Resolution::Pending{candidates:vec![resolved().work.node],recognition:None,reason:"编排待确认".into(),conflict:false})};
         db.catalog_finish_resolution(&j.id,0,&report).unwrap();
         let status=db.plugin_source_status(OWNER,&query).unwrap().unwrap();
         let status_json=serde_json::to_value(&status).unwrap();

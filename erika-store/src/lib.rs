@@ -60,19 +60,60 @@ pub struct Fingerprint {
 /// How much of a file its fingerprint reads.
 pub const FINGERPRINT_BYTES: u64 = 16 << 20;
 
+/// MD5 of 0 bytes.
+pub const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+
+/// MD5 of [`FINGERPRINT_BYTES`] (16 MiB) of all-zero bytes, commonly produced
+/// by sparse/preallocated torrent files or zeroed/corrupted media.
+pub const ZERO_FINGERPRINT_MD5: &str = "2c7ab85a893283e98c931e9511add182";
+
+impl Fingerprint {
+    /// True when this fingerprint represents an empty or all-zero 16 MiB head,
+    /// which is heavily polluted in public hash databases and must never be
+    /// trusted as a real media identity.
+    pub fn is_degenerate(&self) -> bool {
+        self.size == 0
+            || self.md5.eq_ignore_ascii_case(EMPTY_MD5)
+            || self.md5.eq_ignore_ascii_case(ZERO_FINGERPRINT_MD5)
+    }
+}
+
 /// The fingerprint of a file of `size` bytes, read from its start.
+///
+/// Rejects empty files and files whose first 16 MiB contain only zero bytes
+/// (e.g. preallocated/sparse downloads or corrupted zeroed files) so they are
+/// never persisted as a poisoned identity and will be re-read once real data
+/// is written.
 pub fn fingerprint(file: impl std::io::Read, size: u64) -> std::io::Result<Fingerprint> {
     use md5::{Digest, Md5};
     use std::io::Read;
+    if size == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cannot fingerprint an empty file",
+        ));
+    }
     let mut hasher = Md5::new();
     let mut head = file.take(FINGERPRINT_BYTES);
     let mut buffer = vec![0; 1 << 20];
+    let mut total_read = 0u64;
+    let mut any_nonzero = false;
     loop {
         let read = head.read(&mut buffer)?;
         if read == 0 {
             break;
         }
+        total_read += read as u64;
+        if !any_nonzero && buffer[..read].iter().any(|&byte| byte != 0) {
+            any_nonzero = true;
+        }
         hasher.update(&buffer[..read]);
+    }
+    if total_read == 0 || !any_nonzero {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file header contains only zero bytes",
+        ));
     }
     let md5 = hasher
         .finalize()

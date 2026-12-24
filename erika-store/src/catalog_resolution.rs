@@ -101,7 +101,11 @@ pub(crate) fn plan(
     // and episode, enter the library using deterministic dandanplay nodes so
     // the file never becomes a ghost "unmatched" entry, while keeping the job
     // in `retry` / `pending` for automatic lossless upgrade once TMDB resolves.
-    if !matches!(report.resolution, Ok(Resolution::Bound { .. }))
+    // Never fallback-bind or auto-attach danmaku when filename/directory
+    // evidence explicitly conflicts with the recognition.
+    let conflict = report.resolution.as_ref().is_ok_and(Resolution::is_conflict);
+    if !conflict
+        && !matches!(report.resolution, Ok(Resolution::Bound { .. }))
         && let Some(recognized) = &report.recognition
         && let Some(fallback) = fallback_from_recognition(recognized)
     {
@@ -150,7 +154,9 @@ pub(crate) fn plan(
             });
         }
     }
-    if let Some(recognized) = &report.recognition {
+    if !conflict
+        && let Some(recognized) = &report.recognition
+    {
         if let Some(reference) = &recognized.episode {
             if current_danmaku_revision == input_danmaku_revision
                 && !previous_danmaku.is_some_and(|b| b.manual)
@@ -174,4 +180,91 @@ pub(crate) fn plan(
     let input = input.get("input").cloned().unwrap_or(input);
     job.payload = serde_json::to_string(&serde_json::json!({"input": input, "result": report}))?;
     Ok(edit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erika_catalog::{Kind, ProviderRef, resolve::Recognition};
+
+    fn sample_job() -> CatalogJob {
+        CatalogJob {
+            id: "job-1".into(),
+            file: Some(31),
+            input_revision: 0,
+            phase: "metadata".into(),
+            state: "running".into(),
+            payload: serde_json::json!({"input": {"name": "Kusuriya S01E55.mkv"}}).to_string(),
+            error: String::new(),
+            next_attempt: 0,
+        }
+    }
+
+    fn sample_recognition() -> Recognition {
+        Recognition {
+            work: Some(ProviderRef::dandanplay(Kind::Subject, "19308").unwrap()),
+            episode: Some(ProviderRef::dandanplay(Kind::Episode, "193080008").unwrap()),
+            titles: vec!["学生会也有洞！".into(), "Seitokai ni mo Ana wa Aru!".into()],
+            kind: Some(Kind::Tv),
+            year: Some(2026),
+            season_number: Some(1),
+            episode_number: Some(8),
+            episode_label: Some("8".into()),
+            episode_title: Some("第8话".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn conflicting_pending_never_fallback_binds_or_writes_danmaku() {
+        for (conflict, reason) in [
+            (true, "文件名与识别结果的作品冲突"),
+            (true, "文件名与识别结果的集位置冲突"),
+            // Legacy serialized payloads without `conflict: true` are still guarded.
+            (false, "文件名与识别结果的集位置冲突"),
+        ] {
+            let mut job = sample_job();
+            let rec = sample_recognition();
+            let report = FileResolution {
+                recognition: Some(rec.clone()),
+                recognition_error: None,
+                resolution: Ok(Resolution::Pending {
+                    candidates: vec![],
+                    recognition: Some(rec),
+                    reason: reason.into(),
+                    conflict,
+                }),
+            };
+            let edit = plan(&mut job, 0, 0, None, None, &report).unwrap();
+            assert_eq!(job.state, "pending");
+            assert!(
+                edit.nodes.is_empty() && edit.bindings.is_empty(),
+                "conflict `{reason}` must not fallback-bind into library"
+            );
+            assert!(
+                edit.danmaku.is_empty(),
+                "conflict `{reason}` must not auto-bind danmaku"
+            );
+        }
+    }
+
+    #[test]
+    fn non_conflicting_pending_keeps_scheme_a_fallback_and_danmaku() {
+        let mut job = sample_job();
+        let rec = sample_recognition();
+        let report = FileResolution {
+            recognition: Some(rec.clone()),
+            recognition_error: None,
+            resolution: Ok(Resolution::Pending {
+                candidates: vec![],
+                recognition: Some(rec),
+                reason: "作品不唯一或缺少年份等证据，请选择作品".into(),
+                conflict: false,
+            }),
+        };
+        let edit = plan(&mut job, 0, 0, None, None, &report).unwrap();
+        assert_eq!(job.state, "pending");
+        assert_eq!(edit.bindings.len(), 1);
+        assert_eq!(edit.danmaku.len(), 1);
+    }
 }

@@ -462,8 +462,10 @@ pub async fn resolve_file(
     known: Option<ProviderRef>,
 ) -> FileResolution {
     let hints = erika_catalog::names::with_directory(filename, directory);
+    let degenerate_fingerprint = fingerprint
+        .is_some_and(|(hash, size)| is_degenerate_hash(hash, size));
     let mut recognition_error = None;
-    let mut recognition = if known.is_none() {
+    let mut recognition = if known.is_none() && !degenerate_fingerprint {
         if let Some((hash, size)) = fingerprint {
             match recognize(filename, hash, size).await {
                 Ok(value) => value,
@@ -484,6 +486,7 @@ pub async fn resolve_file(
     // multilingual titles and premiere date while keeping TMDB strict year +
     // uniqueness verification intact.
     if known.is_none()
+        && !degenerate_fingerprint
         && recognition.is_none()
         && kind.is_none()
         && !client.is_loopback()
@@ -499,6 +502,9 @@ pub async fn resolve_file(
     let resolution =
         erika_catalog::resolve::resolve(client, hints, kind, recognition.clone(), known).await;
     if !matches!(resolution, Ok(erika_catalog::resolve::Resolution::Bound { .. }))
+        && !resolution
+            .as_ref()
+            .is_ok_and(erika_catalog::resolve::Resolution::is_conflict)
         && let Some(rec) = recognition.as_mut()
         && rec.episode.is_some()
         && rec.special_label.is_none()
@@ -673,9 +679,22 @@ async fn recognize_from_public_bangumi(
     recognition_from_bangumi_subjects(hints, &subjects)
 }
 
+/// MD5 of 0 bytes (`""`) and MD5 of 16 MiB of all-zero bytes (`0x00 * 16 MiB`).
+/// Public hash databases are heavily polluted with all-zero hashes from
+/// preallocated torrent files, returning unrelated shows on `/api/v2/match`.
+const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+const ZERO_16MIB_MD5: &str = "2c7ab85a893283e98c931e9511add182";
+
+pub(crate) fn is_degenerate_hash(md5: &str, size: u64) -> bool {
+    size == 0 || md5.eq_ignore_ascii_case(EMPTY_MD5) || md5.eq_ignore_ascii_case(ZERO_16MIB_MD5)
+}
+
 pub async fn recognize(file_name: &str, md5: &str, size: u64) -> Result<Option<Recognition>> {
     if file_name.len() > 4096 || md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::new("识别文件参数不正确"));
+    }
+    if is_degenerate_hash(md5, size) {
+        return Ok(None);
     }
     let token = super::token().ok_or_else(Error::sign_in)?;
     let reply:MatchReply=request("POST","/api/v2/match","",Some(serde_json::json!({"fileName":file_name,"fileHash":md5,"fileSize":size,"matchMode":"hashAndFileName"})),Some(&token)).await?;
@@ -2029,5 +2048,31 @@ mod tests {
         };
         let movie_binding = danmaku_binding_for_media(9, 0, &movie_node, &movie_details).unwrap();
         assert_eq!(movie_binding.reference.id, "5000001");
+    }
+
+    #[test]
+    fn recognize_ignores_degenerate_zero_and_empty_hashes() {
+        assert!(is_degenerate_hash(ZERO_16MIB_MD5, 899_577_140));
+        assert!(is_degenerate_hash(&ZERO_16MIB_MD5.to_ascii_uppercase(), 899_577_140));
+        assert!(is_degenerate_hash(EMPTY_MD5, 100));
+        assert!(is_degenerate_hash("13c7fb49bf975120626d213217357a0b", 0));
+        assert!(!is_degenerate_hash("13c7fb49bf975120626d213217357a0b", 899_577_140));
+
+        // Must short-circuit to Ok(None) before requiring a login token or HTTP call.
+        let res_zero = futures_lite::future::block_on(recognize(
+            "[Nix-Raws] Kusuriya no Hitorigoto S01E55.mkv",
+            ZERO_16MIB_MD5,
+            899_577_140,
+        ))
+        .unwrap();
+        assert!(res_zero.is_none());
+
+        let res_empty = futures_lite::future::block_on(recognize(
+            "empty.mkv",
+            EMPTY_MD5,
+            0,
+        ))
+        .unwrap();
+        assert!(res_empty.is_none());
     }
 }

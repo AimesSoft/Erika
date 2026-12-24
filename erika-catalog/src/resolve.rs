@@ -274,7 +274,26 @@ pub enum Resolution {
         candidates: Vec<MediaNode>,
         recognition: Option<Recognition>,
         reason: String,
+        /// True when filename/directory evidence contradicts provider
+        /// recognition (work title, kind, season/episode, or conflicting TMDB
+        /// identities). Conflicting results must never fallback-bind into the
+        /// library or auto-attach danmaku.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        conflict: bool,
     },
+}
+
+impl Resolution {
+    /// Whether this resolution recorded an explicit conflict between local
+    /// file evidence and provider recognition. Also recognizes legacy
+    /// serialized pending reasons containing `"冲突"`.
+    pub fn is_conflict(&self) -> bool {
+        match self {
+            Resolution::Pending { conflict: true, .. } => true,
+            Resolution::Pending { reason, .. } => reason.contains("冲突"),
+            Resolution::Bound { .. } => false,
+        }
+    }
 }
 
 /// Independent recognition evidence survives a failed metadata request.
@@ -618,6 +637,215 @@ fn combine_search(hints: &NameHints, pages: Vec<tmdb::SearchPage>, complete: boo
     }
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+fn is_cjk_stop_char(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '之' | 'の' | '与' | '和' | '在' | '第' | '季' | '期' | '篇' | '话' | '話'
+            | '集' | '新' | '剧' | '劇' | '场' | '場' | '版' | '动' | '動' | '画' | '畫'
+            | '续' | '續' | '完' | '结' | '結' | '前' | '后' | '後' | '上' | '中' | '下'
+            | '全' | '部' | '章' | '回' | '物' | '语' | '語'
+    )
+}
+
+fn cjk_chars(value: &str) -> Vec<char> {
+    value
+        .chars()
+        .filter(|&c| is_cjk_char(c) && !is_cjk_stop_char(c))
+        .collect()
+}
+
+fn is_latin_stop_word(word: &str) -> bool {
+    matches!(
+        word,
+        "the" | "of" | "no" | "to" | "wa" | "ga" | "ni" | "wo" | "de" | "mo" | "in" | "on"
+            | "at" | "and" | "or" | "for" | "with" | "from" | "by" | "is" | "are" | "was"
+            | "be" | "season" | "part" | "cour" | "tv" | "movie" | "film" | "ova" | "oad"
+            | "sp" | "special" | "vol" | "bd" | "bdrip" | "web" | "webrip" | "webdl" | "raws"
+            | "sub" | "dub" | "dual" | "audio" | "eng" | "chs" | "cht" | "jp" | "jpn" | "sc"
+            | "tc" | "new" | "2nd" | "3rd" | "4th" | "ii" | "iii" | "iv"
+    )
+}
+
+fn latin_words(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphabetic() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            let word = std::mem::take(&mut cur);
+            if word.len() >= 2 && !is_latin_stop_word(&word) {
+                out.push(word);
+            }
+        }
+    }
+    if cur.len() >= 2 && !is_latin_stop_word(&cur) {
+        out.push(cur);
+    }
+    out
+}
+
+fn latin_word_matches(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_stem = a.strip_suffix('s').filter(|s| s.len() >= 3).unwrap_or(a);
+    let b_stem = b.strip_suffix('s').filter(|s| s.len() >= 3).unwrap_or(b);
+    if a_stem == b_stem {
+        return true;
+    }
+    let (short, long) = if a_stem.len() <= b_stem.len() {
+        (a_stem, b_stem)
+    } else {
+        (b_stem, a_stem)
+    };
+    short.len() >= 4 && (long.starts_with(short) || long.contains(short))
+}
+
+fn is_acronym_of(short: &str, long: &str) -> bool {
+    let s: String = short
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if !(2..=6).contains(&s.len()) || short.contains(' ') {
+        return false;
+    }
+    let initials: String = long
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter_map(|w| w.chars().find(|c| c.is_ascii_alphabetic()))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    initials.len() >= s.len() && (initials == s || initials.starts_with(&s))
+}
+
+/// Returns `true` only when filename/directory titles and recognized work
+/// titles share a script family (both have substantive CJK or both have
+/// substantive Latin) and have zero overlap. When `require_multi_latin` is
+/// `true` (used when no TMDB `en-US` title can be consulted), Latin-only
+/// disagreement requires at least two distinct Latin candidate titles so an
+/// English filename vs a Romaji-only alias list is never falsely rejected.
+fn titles_conflict(
+    hint_titles: &[String],
+    candidate_titles: &[String],
+    require_multi_latin: bool,
+) -> bool {
+    let expand = |titles: &[String]| -> Vec<String> {
+        let mut out = Vec::new();
+        for t in titles {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+                if let Some((base, _)) = crate::names::sequel_base(trimmed)
+                    && !base.trim().is_empty()
+                {
+                    out.push(base.trim().to_owned());
+                }
+            }
+        }
+        out
+    };
+    let hints = expand(hint_titles);
+    let cands = expand(candidate_titles);
+    if hints.is_empty() || cands.is_empty() {
+        return false;
+    }
+    for h in &hints {
+        let nh = normal(h);
+        if nh.is_empty() {
+            continue;
+        }
+        let nh_chars = nh.chars().count();
+        for c in &cands {
+            let nc = normal(c);
+            if nc.is_empty() {
+                continue;
+            }
+            let nc_chars = nc.chars().count();
+            if nh == nc
+                || (nh_chars >= 3 && nc.contains(&nh))
+                || (nc_chars >= 3 && nh.contains(&nc))
+                || is_acronym_of(h, c)
+                || is_acronym_of(c, h)
+            {
+                return false;
+            }
+        }
+    }
+    let hint_cjk: Vec<char> = hints.iter().flat_map(|t| cjk_chars(t)).collect();
+    let cand_cjk: Vec<char> = cands.iter().flat_map(|t| cjk_chars(t)).collect();
+    let comparable_cjk = hint_cjk.len() >= 2 && cand_cjk.len() >= 2;
+    if comparable_cjk && hint_cjk.iter().any(|ch| cand_cjk.contains(ch)) {
+        return false;
+    }
+    let hint_latin: Vec<String> = hints.iter().flat_map(|t| latin_words(t)).collect();
+    let cand_latin: Vec<String> = cands.iter().flat_map(|t| latin_words(t)).collect();
+    let hint_latin_letters: usize = hint_latin.iter().map(|w| w.len()).sum();
+    let distinct_cand_latin_titles = cands
+        .iter()
+        .filter(|t| !latin_words(t).is_empty())
+        .map(|t| normal(t))
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let hint_latin_substantive = hint_latin.len() >= 2 || hint_latin_letters >= 5;
+    let cand_latin_sufficient = if require_multi_latin {
+        distinct_cand_latin_titles >= 2
+    } else {
+        !cand_latin.is_empty()
+    };
+    let comparable_latin = hint_latin_substantive && cand_latin_sufficient;
+    if comparable_latin
+        && hint_latin
+            .iter()
+            .any(|hw| cand_latin.iter().any(|cw| latin_word_matches(hw, cw)))
+    {
+        return false;
+    }
+    comparable_cjk || comparable_latin
+}
+
+async fn work_title_conflicts(
+    client: &Client,
+    filename_titles: &[String],
+    recognition: &Recognition,
+    work: &tmdb::Work,
+) -> bool {
+    if filename_titles.is_empty() {
+        return false;
+    }
+    let mut candidate_titles = recognition.titles.clone();
+    if !work.node.title.trim().is_empty() {
+        candidate_titles.push(work.node.title.clone());
+    }
+    if !work.node.original_title.trim().is_empty() {
+        candidate_titles.push(work.node.original_title.clone());
+    }
+    if !titles_conflict(filename_titles, &candidate_titles, false) {
+        return false;
+    }
+    // Give Latin/English filenames a chance to match the work's TMDB `en-US`
+    // title before declaring a conflict (e.g. `Demon Slayer` vs Romaji-only
+    // `Kimetsu no Yaiba`).
+    if let Some(reference) = &work.node.reference
+        && let Some(en) = client.english_title(reference).await
+    {
+        candidate_titles.push(en);
+        return titles_conflict(filename_titles, &candidate_titles, false);
+    }
+    true
+}
+
 pub async fn resolve(
     client: &Client,
     hints: NameHints,
@@ -625,9 +853,10 @@ pub async fn resolve(
     recognition: Option<Recognition>,
     known: Option<ProviderRef>,
 ) -> Result<Resolution> {
+    let filename_titles = hints.titles.clone();
     let mut references = Vec::new();
-    if let Some(known) = known {
-        references.push(known);
+    if let Some(known) = &known {
+        references.push(known.clone());
     } else if let Some(recognition) = &recognition {
         for reference in &recognition.tmdb {
             if !references.contains(reference) {
@@ -637,6 +866,17 @@ pub async fn resolve(
     }
     if references.len() == 1 {
         let work = client.work(&references[0]).await?;
+        if known.is_none()
+            && let Some(rec) = &recognition
+            && work_title_conflicts(client, &filename_titles, rec, &work).await
+        {
+            return Ok(Resolution::Pending {
+                candidates: vec![work.node],
+                recognition,
+                reason: "文件名与识别结果的作品冲突".into(),
+                conflict: true,
+            });
+        }
         return locate(client, work, &hints, recognition, "明确TMDB身份").await;
     }
     if references.len() > 1 {
@@ -644,6 +884,7 @@ pub async fn resolve(
             candidates: Vec::new(),
             recognition,
             reason: "来源给出了互相冲突的 TMDB 身份，请确认作品".into(),
+            conflict: true,
         });
     }
     let mut hints = hints;
@@ -662,6 +903,14 @@ pub async fn resolve(
             let provider_search = search_work(client, &provider_hints, kind).await?;
             if let Some(reference) = provider_search.accepted {
                 let work = client.work(&reference).await?;
+                if work_title_conflicts(client, &filename_titles, recognition, &work).await {
+                    return Ok(Resolution::Pending {
+                        candidates: vec![work.node],
+                        recognition: Some(recognition.clone()),
+                        reason: "文件名与识别结果的作品冲突".into(),
+                        conflict: true,
+                    });
+                }
                 return locate(
                     client,
                     work,
@@ -683,6 +932,16 @@ pub async fn resolve(
     let search = search_work(client, &hints, kind).await?;
     if let Some(reference) = search.accepted {
         let work = client.work(&reference).await?;
+        if let Some(rec) = &recognition
+            && work_title_conflicts(client, &filename_titles, rec, &work).await
+        {
+            return Ok(Resolution::Pending {
+                candidates: vec![work.node],
+                recognition,
+                reason: "文件名与识别结果的作品冲突".into(),
+                conflict: true,
+            });
+        }
         return locate(
             client,
             work,
@@ -692,10 +951,32 @@ pub async fn resolve(
         )
         .await;
     }
+    if let Some(rec) = &recognition {
+        if titles_conflict(&filename_titles, &rec.titles, true) {
+            return Ok(Resolution::Pending {
+                candidates: search.candidates,
+                recognition,
+                reason: "文件名与识别结果的作品冲突".into(),
+                conflict: true,
+            });
+        }
+        if hints.season.is_some()
+            && hints.episodes.len() == 1
+            && rec.episode_number.is_some_and(|n| hints.episodes[0] != n)
+        {
+            return Ok(Resolution::Pending {
+                candidates: search.candidates,
+                recognition,
+                reason: "文件名与识别结果的集位置冲突".into(),
+                conflict: true,
+            });
+        }
+    }
     Ok(Resolution::Pending {
         candidates: search.candidates,
         recognition,
         reason: "作品不唯一或缺少年份等证据，请选择作品".into(),
+        conflict: false,
     })
 }
 
@@ -712,6 +993,7 @@ pub async fn locate(
                 candidates: vec![work.node],
                 recognition,
                 reason: "电影候选与文件季集信息冲突".into(),
+                conflict: true,
             });
         }
         let work = client.with_artwork(work).await;
@@ -740,6 +1022,7 @@ pub async fn locate(
                 candidates: vec![work.node],
                 recognition,
                 reason: "文件名与识别结果的季位置冲突".into(),
+                conflict: true,
             });
         }
         season_number = season_number.or(recognized.season_number);
@@ -864,6 +1147,7 @@ pub async fn locate(
                 candidates: vec![work.node],
                 recognition,
                 reason: "文件名与识别结果的集位置冲突".into(),
+                conflict: true,
             });
         }
     }
@@ -872,6 +1156,7 @@ pub async fn locate(
             candidates: vec![work.node],
             recognition,
             reason: "作品已找到，季集位置仍需确认".into(),
+            conflict: false,
         });
     };
     let mut number = number;
@@ -911,6 +1196,7 @@ pub async fn locate(
                 candidates: vec![work.node],
                 recognition,
                 reason: "作品没有指定的季".into(),
+                conflict: false,
             });
         }
     }
@@ -934,6 +1220,7 @@ pub async fn locate(
             candidates: vec![work.node],
             recognition,
             reason: "该季没有对应的分集，不能按编号生成".into(),
+            conflict: false,
         });
     };
     let work = client.with_artwork(work).await;
@@ -1133,6 +1420,7 @@ mod tests {
             candidates,
             recognition: kept,
             reason,
+            conflict,
         } = result
         else {
             panic!("must require confirmation")
@@ -1140,6 +1428,7 @@ mod tests {
         assert!(candidates.is_empty());
         assert_eq!(kept, Some(recognition));
         assert!(reason.contains("冲突"));
+        assert!(conflict);
     }
 
     #[test]
@@ -1535,6 +1824,240 @@ mod tests {
         assert!(
             matches!(res_low, Resolution::Pending { reason, .. } if reason.contains("没有指定的季")),
             "Season 2/01 must not misbind onto S01E01"
+        );
+    }
+
+    #[test]
+    fn title_conflict_catches_poisoned_matches_without_false_positives() {
+        let s = |v: &str| v.to_string();
+        // Poisoned hash: Kusuriya filename vs Seitokai recognition.
+        assert!(titles_conflict(
+            &[s("Kusuriya no Hitorigoto")],
+            &[
+                s("学生会也有洞！"),
+                s("生徒会にも穴はある！"),
+                s("Seitokai ni mo Ana wa Aru!"),
+                s("Even the Student Council Has Its Holes"),
+            ],
+            true,
+        ));
+        // CJK filename vs unrelated CJK recognition.
+        assert!(titles_conflict(
+            &[s("药屋少女的呢喃")],
+            &[s("学生会也有洞！"), s("生徒会にも穴はある！")],
+            true,
+        ));
+        // Same show with Romaji alias matches cleanly.
+        assert!(!titles_conflict(
+            &[s("Kusuriya no Hitorigoto")],
+            &[
+                s("药屋少女的呢喃 续篇"),
+                s("薬屋のひとりごと"),
+                s("Kusuriya no Hitorigoto"),
+            ],
+            false,
+        ));
+        // Simplified Chinese vs Japanese Kanji shares substantive Han char `金`.
+        assert!(!titles_conflict(
+            &[s("钢之炼金术师")],
+            &[s("鋼の錬金術師")],
+            false,
+        ));
+        // Cross-script without shared script family never falsely rejects.
+        assert!(!titles_conflict(
+            &[s("Fullmetal Alchemist")],
+            &[s("钢之炼金术师"), s("鋼の錬金術師")],
+            false,
+        ));
+        // Short abbreviation & acronym never falsely reject.
+        assert!(!titles_conflict(
+            &[s("FMA")],
+            &[s("Fullmetal Alchemist")],
+            false,
+        ));
+        assert!(!titles_conflict(
+            &[s("SBR")],
+            &[s("STEEL BALL RUN JoJo's Bizarre Adventure")],
+            false,
+        ));
+        // English filename vs single Romaji-only recognition is deferred until
+        // TMDB en-US can be checked (`require_multi_latin = true`).
+        assert!(!titles_conflict(
+            &[s("Demon Slayer")],
+            &[s("鬼灭之刃"), s("鬼滅の刃"), s("Kimetsu no Yaiba")],
+            true,
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resolve_rejects_poisoned_recognition_even_when_episode_numbers_match() {
+        let base = spawn_mock_metadata(|target| {
+            let url = url::Url::parse(&format!("http://mock{target}")).unwrap();
+            let path = url.path().strip_prefix("/metadata/v1/").unwrap_or("");
+            let lang = url
+                .query_pairs()
+                .find(|(k, _)| k == "language")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            match path {
+                "search" => (
+                    200,
+                    json!({
+                        "page": 1,
+                        "total_pages": 1,
+                        "results": [{
+                            "id": 283938,
+                            "name": "学生会也有洞！",
+                            "original_name": "生徒会にも穴はある！",
+                            "first_air_date": "2026-10-04"
+                        }]
+                    }),
+                ),
+                "tmdb/tv/283938" if lang == "en-US" => (
+                    200,
+                    json!({
+                        "id": 283938,
+                        "name": "There's a Hole in the Student Council!",
+                        "original_name": "生徒会にも穴はある！",
+                        "original_language": "ja",
+                        "first_air_date": "2026-10-04",
+                        "seasons": [{"id": 1, "season_number": 1, "name": "Season 1", "air_date": "2026-10-04", "episode_count": 12}]
+                    }),
+                ),
+                "tmdb/tv/283938" => (
+                    200,
+                    json!({
+                        "id": 283938,
+                        "name": "学生会也有洞！",
+                        "original_name": "生徒会にも穴はある！",
+                        "original_language": "ja",
+                        "first_air_date": "2026-10-04",
+                        "seasons": [{"id": 1, "season_number": 1, "name": "第 1 季", "air_date": "2026-10-04", "episode_count": 12}]
+                    }),
+                ),
+                _ => (404, json!({})),
+            }
+        });
+        let client = Client::new(&base, "zh-CN").unwrap();
+        let rec = Recognition {
+            work: Some(ProviderRef::dandanplay(Kind::Subject, "19308").unwrap()),
+            episode: Some(ProviderRef::dandanplay(Kind::Episode, "193080008").unwrap()),
+            titles: vec![
+                "学生会也有洞！".into(),
+                "生徒会にも穴はある！".into(),
+                "Seitokai ni mo Ana wa Aru!".into(),
+            ],
+            kind: Some(Kind::Tv),
+            year: Some(2026),
+            season_number: Some(1),
+            episode_number: Some(8),
+            ..Default::default()
+        };
+        // Even if the episode number happened to be S01E08 == Ep 8, the title
+        // conflict must prevent binding `Kusuriya no Hitorigoto` to `学生会也有洞！`.
+        let hints = crate::names::with_directory(
+            "[Nix-Raws] Kusuriya no Hitorigoto S01E08 [1080p].mkv",
+            "[Nix-Raws] Kusuriya no Hitorigoto S01",
+        );
+        let res = futures_lite::future::block_on(resolve(&client, hints, None, Some(rec), None))
+            .unwrap();
+        assert!(res.is_conflict(), "expected title conflict, got {res:?}");
+        assert!(matches!(
+            res,
+            Resolution::Pending {
+                conflict: true,
+                reason,
+                ..
+            } if reason.contains("作品冲突")
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resolve_accepts_english_filename_against_romaji_only_recognition_via_tmdb_en_us() {
+        let base = spawn_mock_metadata(|target| {
+            let url = url::Url::parse(&format!("http://mock{target}")).unwrap();
+            let path = url.path().strip_prefix("/metadata/v1/").unwrap_or("");
+            let lang = url
+                .query_pairs()
+                .find(|(k, _)| k == "language")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            match path {
+                "search" => (
+                    200,
+                    json!({
+                        "page": 1,
+                        "total_pages": 1,
+                        "results": [{
+                            "id": 85937,
+                            "name": "鬼灭之刃",
+                            "original_name": "鬼滅の刃",
+                            "first_air_date": "2019-04-06"
+                        }]
+                    }),
+                ),
+                "tmdb/tv/85937" if lang == "en-US" => (
+                    200,
+                    json!({
+                        "id": 85937,
+                        "name": "Demon Slayer: Kimetsu no Yaiba",
+                        "original_name": "鬼滅の刃",
+                        "original_language": "ja",
+                        "first_air_date": "2019-04-06",
+                        "seasons": [{"id": 1, "season_number": 1, "name": "Season 1", "air_date": "2019-04-06", "episode_count": 26}]
+                    }),
+                ),
+                "tmdb/tv/85937" => (
+                    200,
+                    json!({
+                        "id": 85937,
+                        "name": "鬼灭之刃",
+                        "original_name": "鬼滅の刃",
+                        "original_language": "ja",
+                        "first_air_date": "2019-04-06",
+                        "seasons": [{"id": 1, "season_number": 1, "name": "第 1 季", "air_date": "2019-04-06", "episode_count": 26}]
+                    }),
+                ),
+                "tmdb/tv/85937/seasons/1" => (
+                    200,
+                    json!({
+                        "id": 1,
+                        "season_number": 1,
+                        "name": "第 1 季",
+                        "air_date": "2019-04-06",
+                        "episodes": [{"id": 101, "episode_number": 1, "season_number": 1, "name": "残酷", "show_id": 85937}]
+                    }),
+                ),
+                "tmdb/tv/85937/images" => (
+                    200,
+                    json!({"id": 85937, "posters": [], "backdrops": [], "logos": []}),
+                ),
+                _ => (404, json!({})),
+            }
+        });
+        let client = Client::new(&base, "zh-CN").unwrap();
+        let rec = Recognition {
+            work: Some(ProviderRef::dandanplay(Kind::Subject, "15000").unwrap()),
+            episode: Some(ProviderRef::dandanplay(Kind::Episode, "150000001").unwrap()),
+            titles: vec![
+                "鬼灭之刃".into(),
+                "鬼滅の刃".into(),
+                "Kimetsu no Yaiba".into(),
+            ],
+            kind: Some(Kind::Tv),
+            year: Some(2019),
+            season_number: Some(1),
+            episode_number: Some(1),
+            ..Default::default()
+        };
+        let hints = crate::names::with_directory("Demon Slayer S01E01.mkv", "Demon Slayer");
+        let res = futures_lite::future::block_on(resolve(&client, hints, None, Some(rec), None))
+            .unwrap();
+        assert!(
+            matches!(res, Resolution::Bound { .. }),
+            "English filename should bind cleanly via TMDB en-US title, got {res:?}"
         );
     }
 }

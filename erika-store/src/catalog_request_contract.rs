@@ -191,7 +191,7 @@ macro_rules! contract {
             assert!(db.catalog_node(&n.id).unwrap().is_none());
             assert_eq!(db.catalog_job(&j.id).unwrap().unwrap().state,"running");
             let preview=job(&db,Some(f),"recognition");
-            let report=resolve::FileResolution {recognition:None,recognition_error:None,resolution:Ok(resolve::Resolution::Pending {candidates:vec![n.clone()],reason:"choose".into(),recognition:None})};
+            let report=resolve::FileResolution {recognition:None,recognition_error:None,resolution:Ok(resolve::Resolution::Pending {candidates:vec![n.clone()],reason:"choose".into(),recognition:None,conflict:false})};
             let done=db.catalog_complete_read(&preview.id,&json!({"report":report}).to_string(),&[]).unwrap();
             assert_eq!(done.state,"completed");assert_eq!(done.phase,"preview");
             assert!(db.catalog_node(&n.id).unwrap().is_none());

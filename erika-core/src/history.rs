@@ -97,6 +97,7 @@ impl ErikaEngine {
         {
             if let Some((file_id, stored_fp, seen_at)) = self.db.address_fingerprint(&source.url)
                 && !stored_fp.md5.is_empty()
+                && !stored_fp.is_degenerate()
                 && let Some(path) = bern::files::file_path(&source.url)
                 && let Ok(meta) = std::fs::metadata(&path)
                 && meta.is_file()

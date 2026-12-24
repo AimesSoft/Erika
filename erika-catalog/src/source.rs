@@ -96,6 +96,7 @@ fn pending(work: Option<&tmdb::Work>, reason: &str) -> Resolution {
         candidates: work.map(|w| vec![w.node.clone()]).unwrap_or_default(),
         recognition: None,
         reason: reason.into(),
+        conflict: false,
     }
 }
 
