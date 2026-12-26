@@ -15,7 +15,7 @@
 解码、超分、字幕与弹幕合成全部交给自研内核 <a href="https://github.com/AimesSoft/liberika">liberika</a>，界面由 <a href="https://github.com/AimesSoft/Bern">Bern</a> 编译成每个平台自己的原生控件。</p>
 
 <p>
-<img alt="Version 0.2.4" src="https://img.shields.io/badge/Erika-v0.2.4-213A6B?style=for-the-badge">
+<img alt="Version 0.2.5" src="https://img.shields.io/badge/Erika-v0.2.5-213A6B?style=for-the-badge">
 <img alt="Rust 1.100.1" src="https://img.shields.io/badge/Rust-1.100.1-CE422B?style=for-the-badge&logo=rust&logoColor=white">
 <a href="https://github.com/AimesSoft/liberika"><img alt="Powered by liberika" src="https://img.shields.io/badge/Powered%20by-liberika-213A6B?style=for-the-badge"></a>
 <a href="https://github.com/AimesSoft/Bern"><img alt="Built with Bern 0.7" src="https://img.shields.io/badge/Built%20with-Bern%200.7-222222?style=for-the-badge"></a>
@@ -276,10 +276,10 @@ Web 提供两种部署形态：`web_app` 将 Rust 引擎编译进 WASM 纯静态
 ## 从源码构建
 
 1. 安装 [Rust](https://rustup.rs/)（仓库内 `rust-toolchain.toml` 已锁定 `1.100.1`，首次运行 Cargo 会自动安装）。
-2. 安装与 Erika 匹配的 `bern` 构建工具（对应 Bern `0.7.1`）：
+2. 安装与 Erika 匹配的 `bern` 构建工具（对应 Bern `0.7.4` + 最新 `master`）：
 
 ```sh
-cargo install --locked --git https://github.com/AimesSoft/Bern --rev 479d57b1792dcfcc83621ff7e3eb2f915ce542a7 bern-cli
+cargo install --locked --git https://github.com/AimesSoft/Bern --rev c47e284817412db43b3fbec96ca74eff04b7497a bern-cli
 ```
 
 3. 克隆仓库并构建 liberika 原生依赖（FFmpeg、dav1d、libass 等，仅需准备一次）：
@@ -310,7 +310,7 @@ bern doctor                       # 检查本机各平台构建依赖缺口
 
 ## 现状
 
-Erika 当前处于活跃开发期（`v0.2.4`）：
+Erika 当前处于活跃开发期（`v0.2.5`）：
 
 - **实机验证**：macOS、Windows 11、Linux（Ubuntu 25.04 GNOME Wayland 的 GTK 4 与 Qt 6 后端、SteamOS / Steam Deck）、Chrome / 现代浏览器；iOS、iPadOS、Apple TV 与 Android 均已跑通真实内核播放。
 - **尚未补齐**：网络媒体源模块（`sources`）仍为占位骨架，计划通过外部插件来源契约提供；音频延迟、画面比例强制拉伸与画中画待内核支持后接入；部分桌面/移动包尚无商业代码签名。
