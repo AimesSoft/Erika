@@ -918,9 +918,10 @@ pub fn main_shell(
     ui! {
         Stack {
             Stack(enabled: !app.playing || !app.expanded) {
-            // A foldable open flat (design 3.1): the phone's tabs, whatever
-            // the window's width, with two columns in each.
-            if window.unfolded {
+            // A foldable open flat (design 3.1) or a phone in landscape
+            // (short + compact/medium viewport): keep the phone's tab shell
+            // (portrait bottom bar / landscape leading rail).
+            if window.unfolded || (window.short && (window.compact || window.medium)) {
                 phone_shell(app: app, #[cfg(feature = "bern-module-anime")] anime: anime, windows: windows)
             } else {
             Adaptive(id: shell) {

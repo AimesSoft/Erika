@@ -84,8 +84,8 @@ pub fn library_page(
         if (!build.modules.anime || !app.modules.anime) && library.opened != "" {
             library_preview(library: library)
         } else {
-            Column(gap: 0, padding_y: if window.compact { 0.0 } else { 6.0 }, appear: page_in) {
-                if !window.compact && !((app.preferences.library_sources_only || draft.tab == LibraryTab::Sources) && (library.matching.open || library.browsing)) {
+            Column(gap: 0, padding_y: if window.compact || (window.short && window.medium) { 0.0 } else { 6.0 }, appear: page_in) {
+                if !(window.compact || (window.short && window.medium)) && !((app.preferences.library_sources_only || draft.tab == LibraryTab::Sources) && (library.matching.open || library.browsing)) {
                     Column(gap: 0, padding_x: if window.tv { 56.0 } else if window.medium { 24.0 } else { 32.0 }) {
                         Row(gap: 12, align: center) {
                             Text(content: tr! { "zh-Hans" => "媒体库", "en" => "Library" }, style: large_title)
@@ -117,20 +117,20 @@ pub fn library_page(
                     // selected tab is part of the query's identity.
                     Query(id: catalog, query: library.browse(if library.several_sources { draft.source } else { 0 }, draft.filter, draft.sort), presented: !app.preferences.library_sources_only && draft.tab == LibraryTab::Shows) |listing| {
                         QueryStatusHeader {
-                            if window.compact {
+                            if window.compact || (window.short && window.medium) {
                                 Column(gap: 0, padding_x: 16) {
                                     library_phone_header(app: app, library: library)
                                 }
                             }
                         }
-                        if window.compact {
+                        if window.compact || (window.short && window.medium) {
                             library_phone(app: app, library: library, listing: listing)
                         } else {
                             library_shows_content(app: app, library: library, listing: listing)
                         }
                     }
                     if app.preferences.library_sources_only || draft.tab == LibraryTab::Sources {
-                        if window.compact {
+                        if window.compact || (window.short && window.medium) {
                             library_sources_page(app: app, library: library)
                         } else {
                             library_sources_content(app: app, library: library)
@@ -318,7 +318,7 @@ pub fn library_grid(
                 Row(gap: 0.0, align: top) {
                     Canvas(width: if window.tv { 56.0 } else if window.compact { 16.0 } else if window.medium { 24.0 } else { 32.0 })
                     Column(gap: 0) {
-                        if window.compact {
+                        if window.compact || (window.short && window.medium) {
                             library_phone_header(app: app, library: library)
                             library_phone_filters(library: library, listing: listing)
                         } else {

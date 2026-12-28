@@ -394,7 +394,9 @@ export class BrowserPlayer {
               external: true,
               preferred: entry.preferred,
             });
-          } catch {}
+          } catch (error) {
+            console.warn('[erika-web] Failed to load external subtitle:', sub.url, error);
+          }
         }
         const ranked = rankSubtitleTracks(candidates, this.preferredSubtitleLanguages ?? []);
         const best = ranked[0];
@@ -580,7 +582,7 @@ export class BrowserPlayer {
       if (file.size > MAX_TEXT) throw new Error('Text file exceeds 64 MiB');
       return file.text();
     }
-    const response = await fetch(url);
+    const response = await fetch(served(url, 'subtitle'));
     if (!response.ok) throw new Error(`Cannot read text: HTTP ${response.status}`);
     const reader = response.body.getReader(), decoder = new TextDecoder();
     let size = 0, text = '';
@@ -601,7 +603,7 @@ export class BrowserPlayer {
       if (file.size > limit) throw new Error(`File exceeds ${Math.round(limit / (1024 * 1024))} MiB`);
       return new Uint8Array(await file.arrayBuffer());
     }
-    const response = await fetch(url);
+    const response = await fetch(served(url, 'font'));
     if (!response.ok) throw new Error(`Cannot read file: HTTP ${response.status}`);
     const reader = response.body.getReader();
     const chunks = [];
@@ -925,7 +927,15 @@ export class BrowserPlayer {
 
 /** A file of the device the engine runs on, by remote access on the port that
  * served this page; other addresses as they are. */
-function served(url) {
+function served(url, endpoint = 'stream') {
   if (!url.startsWith('file://')) return url;
-  return new URL(`/api/media/local/manage/stream?path=${url.slice('file://'.length)}`, location.href).href;
+  let path;
+  try {
+    path = decodeURIComponent(new URL(url).pathname);
+  } catch {
+    path = url.slice('file://'.length);
+  }
+  const target = new URL(`/api/media/local/manage/${endpoint}`, location.href);
+  target.searchParams.set('path', path);
+  return target.href;
 }

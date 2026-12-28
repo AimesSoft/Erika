@@ -114,6 +114,7 @@ impl RemoteSession {
         player_state.danmaku_density_color = engine.state.player.danmaku_density_color.clone();
         player_state.hud_layout = engine.state.player.hud_layout.clone();
         player_state.window_drag_anywhere = engine.state.player.window_drag_anywhere;
+        player_state.browser = true;
 
         let state = SessionState {
             notice: None,

@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-const SUBTITLES: &[&str] = &["ass", "ssa", "srt", "sub", "sup", "idx"];
+const SUBTITLES: &[&str] = &["ass", "ssa", "srt", "vtt", "sub", "sup", "idx"];
+const SUBTITLE_DIRS: &[&str] = &["Subs", "Subtitles", "subs", "subtitles"];
+const FONT_DIRS: &[&str] = &["fonts", "font", "Fonts", "Font"];
 const AUDIO: &[&str] = &["mka", "aac", "flac", "wav", "mp3"];
 const FONTS: &[&str] = &["ttf", "otf", "ttc"];
 const MEDIA: &[&str] = &[
@@ -280,6 +282,9 @@ impl Share {
     /// What a client may reach by path: the library's folders, and the
     /// videos the app has played, which a WebUI page asks for by path.
     fn allowed(&self, path: &Path) -> bool {
+        if has_parent_dir(path) {
+            return false;
+        }
         self.folders().iter().any(|folder| path.starts_with(folder))
             || self.file(&share_id(path)).is_some()
             || self
@@ -287,6 +292,36 @@ impl Share {
                 .recents(500)
                 .iter()
                 .any(|recent| file_path(&recent.url).as_deref() == Some(path))
+    }
+
+    /// Sidecar files (subtitles/fonts) beside an allowed video or inside its
+    /// `Subs`/`Subtitles`/`fonts` subfolder.
+    fn allowed_sidecar(&self, path: &Path, subdirs: &[&str]) -> bool {
+        if has_parent_dir(path) {
+            return false;
+        }
+        if self.allowed(path) {
+            return true;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let mut roots = vec![parent.to_path_buf()];
+        if let Some(dir_name) = parent.file_name().and_then(|n| n.to_str()) {
+            if subdirs.iter().any(|candidate| candidate.eq_ignore_ascii_case(dir_name)) {
+                if let Some(grandparent) = parent.parent() {
+                    roots.push(grandparent.to_path_buf());
+                }
+            }
+        }
+        let db = self.db();
+        let matches_root = |url: &str| {
+            file_path(url)
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .is_some_and(|dir| roots.iter().any(|root| root == &dir))
+        };
+        db.recents(500).iter().any(|recent| matches_root(&recent.url))
+            || db.entries(None).iter().any(|entry| matches_root(&entry.url))
     }
 
     fn manage(&self, request: &Request, host: &Host, route: &[&str]) -> Response {
@@ -348,15 +383,38 @@ impl Share {
                 Some(path) if self.allowed(&path) => list(&path, SUBTITLES, false),
                 _ => failure(403, "路径不允许访问"),
             },
-            ("GET" | "HEAD", ["subtitle"]) => match path {
-                Some(path) if self.allowed(&path) => named(
+            ("GET" | "HEAD", ["subtitle"]) => match (path, request.param("name")) {
+                (Some(path), Some(name)) if self.allowed(&path) => named(
                     request,
                     &path,
-                    request.param("name"),
+                    Some(name),
                     SUBTITLES,
                     false,
                     false,
                 ),
+                (Some(path), None)
+                    if has_extension(&path, SUBTITLES)
+                        && self.allowed_sidecar(&path, SUBTITLE_DIRS) =>
+                {
+                    stream(request, &path)
+                }
+                _ => failure(403, "路径不允许访问"),
+            },
+            ("GET" | "HEAD", ["font"]) => match (path, request.param("name")) {
+                (Some(path), Some(name)) if self.allowed(&path) => named(
+                    request,
+                    &path,
+                    Some(name),
+                    FONTS,
+                    true,
+                    false,
+                ),
+                (Some(path), None)
+                    if has_extension(&path, FONTS)
+                        && self.allowed_sidecar(&path, FONT_DIRS) =>
+                {
+                    stream(request, &path)
+                }
                 _ => failure(403, "路径不允许访问"),
             },
             _ => failure(400, "这台设备不支持此操作"),
@@ -837,8 +895,9 @@ fn content_type(path: &Path) -> &'static str {
         "ttf" => "font/ttf",
         "otf" => "font/otf",
         "ttc" => "font/collection",
-        "ass" | "ssa" => "text/plain",
-        "srt" => "application/x-subrip",
+        "ass" | "ssa" => "text/plain; charset=utf-8",
+        "srt" => "application/x-subrip; charset=utf-8",
+        "vtt" => "text/vtt; charset=utf-8",
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
         "webp" => "image/webp",
@@ -940,6 +999,11 @@ trait FileOnly {
     fn filter_file(self) -> Self;
 }
 
+fn has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
 impl FileOnly for std::io::Result<std::fs::Metadata> {
     fn filter_file(self) -> Self {
         self.and_then(|metadata| {
@@ -953,16 +1017,21 @@ impl FileOnly for std::io::Result<std::fs::Metadata> {
 }
 
 /// The files beside a video with these extensions; fonts also from the
-/// `fonts` and `font` folders there.
+/// `fonts` and `font` folders, subtitles also from `Subs` and `Subtitles`.
 fn siblings(video: &Path, known: &[&str], fonts: bool) -> Vec<(String, PathBuf)> {
     let Some(folder) = video.parent() else {
         return Vec::new();
     };
     let mut places = vec![(String::new(), folder.to_path_buf())];
-    if fonts {
-        for name in ["fonts", "font", "Fonts", "Font"] {
-            places.push((format!("{name}/"), folder.join(name)));
-        }
+    let subdirs: &[&str] = if fonts {
+        FONT_DIRS
+    } else if known.iter().any(|ext| *ext == "ass" || *ext == "srt" || *ext == "vtt") {
+        SUBTITLE_DIRS
+    } else {
+        &[]
+    };
+    for name in subdirs {
+        places.push((format!("{name}/"), folder.join(name)));
     }
     let mut found: Vec<(String, PathBuf)> = places
         .into_iter()
@@ -1092,5 +1161,29 @@ mod tests {
             "{header}"
         );
         assert!(header.contains("filename*=UTF-8''%E7%AC%AC1"), "{header}");
+    }
+
+    #[test]
+    fn subtitles_include_vtt_and_subs_folder() {
+        let dir = std::env::temp_dir().join(format!("erika-share-subs-{}", std::process::id()));
+        let subs = dir.join("Subs");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&subs).unwrap();
+        let video = dir.join("ep01.mkv");
+        let ass = dir.join("ep01.ass");
+        let vtt = subs.join("ep01.vtt");
+        std::fs::write(&video, b"").unwrap();
+        std::fs::write(&ass, b"[Script Info]").unwrap();
+        std::fs::write(&vtt, b"WEBVTT").unwrap();
+
+        let found = siblings(&video, SUBTITLES, false);
+        let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"ep01.ass"), "{names:?}");
+        assert!(names.contains(&"Subs/ep01.vtt"), "{names:?}");
+        assert_eq!(content_type(&vtt), "text/vtt; charset=utf-8");
+        assert!(has_parent_dir(Path::new("/a/../b.ass")));
+        assert!(!has_parent_dir(&ass));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

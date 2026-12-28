@@ -303,7 +303,7 @@ pub fn player_mpv_desktop_hud(
             if build.modules.danmaku && app.features.danmaku {
                 Shortcut(key: app.keys.toggle_danmaku) => app.set_preference("show_danmaku", !app.preferences.show_danmaku)
             }
-            if !window.short {
+            if !window.short || app.player.browser {
                 Shortcut(key: app.keys.fullscreen) => windows.main.toggle_fullscreen()
             }
             Row(gap: 0, align: top) {
@@ -1177,7 +1177,7 @@ pub fn player_mpv_controls(
                                 Stack(appearance: dark, tint: text.primary) { player_enhancement_menu(app: app) }
                             }
                         }
-                        if !window.short {
+                        if !window.short || app.player.browser {
                             if window.fullscreen {
                                 IconButton(id: mpv_exit_fullscreen, icon: "arrow.down.right.and.arrow.up.left", label: tr! { "zh-Hans" => "退出全屏", "en" => "Exit full screen" }) => windows.main.toggle_fullscreen()
                             } else {
@@ -1308,7 +1308,7 @@ pub fn player_controls(
                                 Stack(appearance: dark, tint: text.primary) { player_enhancement_menu(app: app) }
                             }
                         }
-                        if !window.short {
+                        if !window.short || app.player.browser {
                         if window.fullscreen {
                             IconButton(id: exit_fullscreen, icon: "arrow.down.right.and.arrow.up.left", label: tr! { "zh-Hans" => "退出全屏", "en" => "Exit full screen" }, shortcut: app.keys.fullscreen) => windows.main.toggle_fullscreen()
                         } else {

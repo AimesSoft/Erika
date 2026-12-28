@@ -399,7 +399,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 [[package]]
 name = "bern"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-agent",
  "bern-command",
@@ -414,7 +414,7 @@ dependencies = [
 [[package]]
 name = "bern-adapter-cli"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-adapter-json",
  "bern-command",
@@ -427,7 +427,7 @@ dependencies = [
 [[package]]
 name = "bern-adapter-json"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-media",
  "bern-protocol",
@@ -438,7 +438,7 @@ dependencies = [
 [[package]]
 name = "bern-agent"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-adapter-cli",
  "bern-command",
@@ -468,7 +468,7 @@ dependencies = [
 [[package]]
 name = "bern-command"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-protocol",
  "block2",
@@ -495,7 +495,7 @@ dependencies = [
 [[package]]
 name = "bern-ir"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-protocol",
  "serde",
@@ -505,7 +505,7 @@ dependencies = [
 [[package]]
 name = "bern-macros"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-ir",
  "bern-protocol",
@@ -519,7 +519,7 @@ dependencies = [
 [[package]]
 name = "bern-media"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-protocol",
 ]
@@ -527,7 +527,7 @@ dependencies = [
 [[package]]
 name = "bern-protocol"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "http",
  "serde",
@@ -537,7 +537,7 @@ dependencies = [
 [[package]]
 name = "bern-runtime"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-protocol",
 ]
@@ -545,7 +545,7 @@ dependencies = [
 [[package]]
 name = "bern-script"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-protocol",
  "cc",
@@ -556,7 +556,7 @@ dependencies = [
 [[package]]
 name = "bern-syntax"
 version = "0.7.4"
-source = "git+https://github.com/AimesSoft/Bern?rev=c47e284817412db43b3fbec96ca74eff04b7497a#c47e284817412db43b3fbec96ca74eff04b7497a"
+source = "git+https://github.com/AimesSoft/Bern?rev=8f2f7a6f021dfdf6ad224aacc04191d96d5f212d#8f2f7a6f021dfdf6ad224aacc04191d96d5f212d"
 dependencies = [
  "bern-media",
  "bern-protocol",
@@ -1472,7 +1472,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "erika"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?rev=fa173931497d1c5a09d62d63a0eb7bd08b61f398#fa173931497d1c5a09d62d63a0eb7bd08b61f398"
+source = "git+https://github.com/AimesSoft/liberika?rev=633d00b2c5d1c77dea91c9a66f4bdae6fa38fad1#633d00b2c5d1c77dea91c9a66f4bdae6fa38fad1"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
@@ -1503,6 +1503,7 @@ dependencies = [
  "pkg-config",
  "png 0.17.16",
  "pollster",
+ "quick-xml 0.41.0",
  "regex",
  "reqwest",
  "rustc-hash 2.1.3",
@@ -1905,7 +1906,7 @@ dependencies = [
 [[package]]
 name = "erika_ffmpeg_sys"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?rev=fa173931497d1c5a09d62d63a0eb7bd08b61f398#fa173931497d1c5a09d62d63a0eb7bd08b61f398"
+source = "git+https://github.com/AimesSoft/liberika?rev=633d00b2c5d1c77dea91c9a66f4bdae6fa38fad1#633d00b2c5d1c77dea91c9a66f4bdae6fa38fad1"
 dependencies = [
  "bindgen 0.72.1",
  "libc",
@@ -1915,7 +1916,7 @@ dependencies = [
 [[package]]
 name = "erika_plugin"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?rev=fa173931497d1c5a09d62d63a0eb7bd08b61f398#fa173931497d1c5a09d62d63a0eb7bd08b61f398"
+source = "git+https://github.com/AimesSoft/liberika?rev=633d00b2c5d1c77dea91c9a66f4bdae6fa38fad1#633d00b2c5d1c77dea91c9a66f4bdae6fa38fad1"
 dependencies = [
  "regex",
  "serde",
@@ -3275,7 +3276,7 @@ dependencies = [
  "futures",
  "httparse",
  "network-interface",
- "quick-xml",
+ "quick-xml 0.37.5",
  "reqwest",
  "serde",
  "tokio",
@@ -4285,6 +4286,15 @@ checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
 dependencies = [
  "memchr",
  "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

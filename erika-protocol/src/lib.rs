@@ -1638,6 +1638,8 @@ pub mod erika {
         pub exporting_gif: bool,
         pub gif_duration_seconds: i64,
         pub gif_quality: GifQuality,
+        /// True when playback runs inside a browser (WebApp or remote WebUI).
+        pub browser: bool,
     }
 
     /// An action with a keyboard shortcut, as 「设置 › 快捷键」 lists it.

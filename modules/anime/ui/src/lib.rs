@@ -485,15 +485,19 @@ pub fn details(
             Stack(under_bars: true, align: top_leading) {
                 details_wash(anime: anime)
             }
-            Adaptive(id: details_layout) {
-                Layout(size: compact) {
-                    phone_details(anime: anime)
-                }
-                Layout(size: expanded) {
-                    desktop_details(anime: anime)
-                }
-                Layout(size: tv) {
-                    desktop_details(anime: anime)
+            if window.compact || (window.short && window.medium) {
+                phone_details(anime: anime)
+            } else {
+                Adaptive(id: details_layout) {
+                    Layout(size: compact) {
+                        phone_details(anime: anime)
+                    }
+                    Layout(size: expanded) {
+                        desktop_details(anime: anime)
+                    }
+                    Layout(size: tv) {
+                        desktop_details(anime: anime)
+                    }
                 }
             }
             if anime.episode_list_open {
@@ -543,11 +547,21 @@ pub fn episode_list_modal(
                     Text(content: anime.episode_jump_error, style: caption, emphasis: secondary)
                 }
                 if anime.has_listed_episodes {
-                    Column(height: if window.short { 220.0 } else { 380.0 }) {
+                    if window.compact {
                         ScrollView(position: draft.episode_list_pos, arrival: nudge) {
                             Column(gap: 4) {
                                 ForEach(items: anime.listed_episodes, key: id) |episode| {
                                     episode_list_row(anime: anime, episode: episode)
+                                }
+                            }
+                        }
+                    } else {
+                        Column(height: if window.short { 220.0 } else { 380.0 }) {
+                            ScrollView(position: draft.episode_list_pos, arrival: nudge) {
+                                Column(gap: 4) {
+                                    ForEach(items: anime.listed_episodes, key: id) |episode| {
+                                        episode_list_row(anime: anime, episode: episode)
+                                    }
                                 }
                             }
                         }
@@ -1059,7 +1073,7 @@ pub fn tag_chip(#[content] name: String) -> impl View {
 #[component]
 pub fn new_page(app: erika::Client, anime: anime::Client) -> impl View {
     ui! {
-        if anime.opened != "" && anime.opened_from_schedule && !window.unfolded && (window.compact || window.tv) {
+        if anime.opened != "" && anime.opened_from_schedule && !window.unfolded && (window.compact || window.tv || (window.short && window.medium)) {
             Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
                 details(app: app, anime: anime)
             }
@@ -1082,13 +1096,13 @@ pub fn calendar_page(app: erika::Client, anime: anime::Client) -> impl View {
     ui! {
         Column(gap: 0) {
             Watch(value: app.features.anime) => anime.visit_calendar()
-            if window.compact {
+            if window.compact || (window.short && window.medium) {
                 Slot(id: page_header)
             }
             // On the phone the title and the season are the header's
             // (`.x-pnav` and the line under it), 14 points above the days.
-            Column(gap: 0, padding_x: if window.tv { 56 } else if window.compact { 16 } else if window.medium { 24 } else { 32 }, padding_y: if window.compact { 0 } else { 6 }) {
-                if window.compact {
+            Column(gap: 0, padding_x: if window.tv { 56 } else if window.compact { 16 } else if window.medium { 24 } else { 32 }, padding_y: if window.compact || (window.short && window.medium) { 0 } else { 6 }) {
+                if window.compact || (window.short && window.medium) {
                     Canvas(height: 14)
                 } else {
                     Row(gap: 14, align: baseline) {
@@ -1511,7 +1525,7 @@ pub fn phone_details(anime: anime::Client, #[session] draft: AnimeDraft) -> impl
                         IconButton(id: fold_back, icon: "chevron.left", font_size: 18, height: 44, label: anime.back) => anime.close()
                         Spacer
                     }
-                } else if window.compact {
+                } else if window.compact || (window.short && window.medium) {
                     Slot(id: page_header)
                 }
                 Column(gap: 0, padding_x: 16) {

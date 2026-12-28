@@ -458,6 +458,7 @@ pub fn initial() -> PlayerState {
         exporting_gif: false,
         gif_duration_seconds: 5,
         gif_quality: GifQuality::Normal,
+        browser: cfg!(target_arch = "wasm32"),
     };
     simulate_tracks(&mut player);
     player

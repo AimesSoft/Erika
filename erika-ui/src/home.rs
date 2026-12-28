@@ -23,11 +23,11 @@ pub fn home_page(
     #[cfg(feature = "bern-module-anime")] anime: anime::Client,
 ) -> impl View {
     ui! {
-        if build.modules.anime && app.modules.anime && anime.opened != "" && !anime.opened_from_schedule && anime.back == BackTo::Home && !window.unfolded && (window.compact || window.tv) {
+        if build.modules.anime && app.modules.anime && anime.opened != "" && !anime.opened_from_schedule && anime.back == BackTo::Home && !window.unfolded && (window.compact || window.tv || (window.short && window.medium)) {
             Stack(appearance: dark, tint: text.primary, appear: detail_in, disappear: detail_out) {
                 details(app: app, anime: anime)
             }
-        } else if window.compact {
+        } else if window.compact || (window.short && window.medium) {
             phone_home(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
         } else {
             desktop_home(app: app, #[cfg(feature = "bern-module-anime")] anime: anime)
