@@ -731,6 +731,8 @@ pub struct ErikaDraft {
     #[initial(MainPage::Home)]
     pub page: MainPage,
     pub sidebar_collapsed: bool,
+    /// Whether the player was expanded when the window entered full screen.
+    pub fullscreen_from_player: bool,
     /// Empty while dismissed. Each window owns its presentation and draft.
     pub assistant_context: String,
     pub query: String,
@@ -838,6 +840,13 @@ pub fn main_window(
         Stack(variant: app_window, reduce_motion: app.preferences.reduce_motion) {
             Watch(value: draft.page) => draft.assistant_context.set("")
             Watch(value: app.chat.enabled) => draft.assistant_context.set("")
+            // Track this only while windowed, so leaving the player preserves
+            // full screen chosen before playback.
+            if !window.fullscreen {
+                Watch(value: app.expanded) => draft.fullscreen_from_player.set(app.expanded)
+            } else if draft.fullscreen_from_player && !app.expanded {
+                Watch(value: app.expanded) => windows.main.toggle_fullscreen()
+            }
             Timer(interval: 0.25, enabled: app.playing || app.player.loading.active) => app.player_tick()
             // Expire transient toasts once their display duration ends so
             // newly mounted windows/overlays never replay stale notices.
