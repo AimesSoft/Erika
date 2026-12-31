@@ -276,10 +276,10 @@ Web 提供两种部署形态：`web_app` 将 Rust 引擎编译进 WASM 纯静态
 ## 从源码构建
 
 1. 安装 [Rust](https://rustup.rs/)（仓库内 `rust-toolchain.toml` 已锁定 `1.100.1`，首次运行 Cargo 会自动安装）。
-2. 安装与 Erika 匹配的 `bern` 构建工具（对应 Bern `0.8.0`）：
+2. 安装与 Erika 匹配的 `bern` 构建工具（对应 Bern `0.8.1`）：
 
 ```sh
-cargo install --locked --git https://github.com/AimesSoft/Bern --rev 781b9261bb741f4a69bc55ae5cb7c466f5bc3e9b bern-cli
+cargo install --locked --git https://github.com/AimesSoft/Bern --rev d8a06f7d3721dee5a3b3678353dbd65ba8c273a5 bern-cli
 ```
 
 3. 克隆仓库并构建 liberika 原生依赖（FFmpeg、dav1d、libass 等，仅需准备一次）：

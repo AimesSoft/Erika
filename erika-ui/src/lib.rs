@@ -538,15 +538,10 @@ style! {
     // Selected season inside the detail page's Liquid Glass season switcher.
     Stack.season_active_pill { background: fill.strong, corner: 999 }
 
-    #[target(macos, ios, tvos)]
     Stack.detail_poster {
         corner: poster,
         hover: scale(1.03, snappy) + shadow(14, y: 6, opacity: 0.18),
         settle: jelly,
-    }
-    #[target(windows, linux, android, browser)]
-    Stack.detail_poster {
-        corner: poster,
     }
 
     Button.watch_capsule {
